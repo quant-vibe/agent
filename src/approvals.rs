@@ -1361,7 +1361,6 @@ pub fn is_definitive_broker_rejection(err: &BrokerError) -> bool {
         BrokerError::OrderRejected(_)
         | BrokerError::LiveSafetyGateBlocked(_)
         | BrokerError::MissingCredentials(_)
-        | BrokerError::PaperSimDisallowed(_)
         | BrokerError::AccountUnhealthy(_)
         | BrokerError::Decimal(_) => true,
         BrokerError::Transport(_) | BrokerError::Io(_) | BrokerError::Json(_) => false,

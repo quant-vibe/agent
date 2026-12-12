@@ -79,14 +79,13 @@ push_telemetry: true
 commit_intents: true
 
 # Mandatory Protobuf Trade API Gateway:
-#   All real paper/live trades route via binary Protobuf (`application/x-protobuf`) to
-#   `quantvibe-trade-gateway`, which holds broker API keys (write-only) and enforces all
-#   trade guardrails, user trading preferences, kill switches, approvals, and alerts.
-#   `"paper_sim"` is strictly limited to `--dry-run` simulation previews.
+#   All paper/live trades route via binary Protobuf (`application/x-protobuf`) to
+#   `quantvibe-trade-gateway` (or directly to Alpaca Paper/Live via `broker: "alpaca"`),
+#   keeping broker API keys write-only and enforcing all guardrails, user trading preferences,
+#   kill switches, approvals, and alerts.
 broker: "trade_gateway"
 trade_gateway_url: "http://quantvibe-trade-gateway:8788"
 starting_cash_usd: 10000.0
-# paper_sim_state_path: "./paper_sim_state.json"
 
 # --- Stage A Hard Pre-Trade Risk & Circuit Breaker Overrides (Fixed-Point i128 Nanos) ---
 # max_single_position_pct: 0.10

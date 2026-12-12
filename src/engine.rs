@@ -13,7 +13,6 @@ use crate::approvals::{
 };
 use crate::broker::alpaca::{parse_occ_option_symbol_full, AlpacaBroker};
 use crate::broker::gateway::TradeGatewayBroker;
-use crate::broker::paper_sim::PaperSimBroker;
 use crate::broker::{
     AssetSpec, Broker, BrokerError, BrokerFill, DailyOrderStats, LiveQuote, MarketClock,
     OpenOrder, OrderSubmission, ReplaceOrderRequest,
@@ -70,7 +69,6 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
-use std::path::PathBuf;
 use std::time::Duration;
 use thiserror::Error;
 use uuid::Uuid;
@@ -289,7 +287,6 @@ pub fn build_synced_config_snapshot(
     let broker_str = match config.broker {
         Some(BrokerKind::TradeGateway) | None => "trade_gateway",
         Some(BrokerKind::Alpaca) => "alpaca",
-        Some(BrokerKind::PaperSim) => "paper_sim",
     };
 
     let autonomy_mode = match (config.execution_env, config.permission_policy.as_ref()) {
@@ -618,14 +615,9 @@ pub fn build_broker_from_config_with_secrets(
 
     let wants_gateway = config.broker == Some(BrokerKind::TradeGateway)
         || (config.broker.is_none() && gateway_url.is_some())
-        || (strict_gateway_only && !opts.dry_run);
+        || strict_gateway_only;
 
     if wants_gateway {
-        if !opts.dry_run && config.broker == Some(BrokerKind::PaperSim) {
-            return Err(BrokerError::PaperSimDisallowed(
-                "broker `paper_sim` is strictly limited to `--dry-run` simulation previews and unit tests; configure `broker: \"trade_gateway\"` with TRADE_GATEWAY_URL".into(),
-            ));
-        }
         let Some(url) = gateway_url else {
             return Err(BrokerError::MissingCredentials(
                 "TRADE_GATEWAY_URL (and TRADE_GATEWAY_TOKEN) are required: all trades must route through quantvibe-trade-gateway so broker keys and guardrails stay isolated in the gateway".into(),
@@ -643,74 +635,28 @@ pub fn build_broker_from_config_with_secrets(
         return Ok(Box::new(broker));
     }
 
-    if !opts.dry_run {
-        if config.broker == Some(BrokerKind::PaperSim) {
-            return Err(BrokerError::PaperSimDisallowed(
-                "broker `paper_sim` is strictly limited to `--dry-run` simulation previews and unit tests; configure `broker: \"alpaca\"` with ALPACA_API_KEY and ALPACA_SECRET_KEY (or `broker: \"trade_gateway\"` with trade_gateway_url)".into(),
-            ));
-        }
-        if !has_alpaca_creds {
+    if !has_alpaca_creds {
+        if has_alpaca_key != has_alpaca_secret {
             return Err(BrokerError::MissingCredentials(
-                "ALPACA_API_KEY and ALPACA_SECRET_KEY are strictly required when not running with --dry-run (no paper_sim fallback)".into(),
+                "partial Alpaca credentials detected (set both ALPACA_API_KEY and ALPACA_SECRET_KEY)".into(),
             ));
         }
-        let broker = AlpacaBroker::new_with_base_override(
-            alpaca_key,
-            alpaca_secret,
-            config.execution_env,
-            config.alpaca_paper,
-            opts.allow_live,
-            confirm_live,
-            base_override.as_deref(),
-        )?
-        .with_schedule_mode(config.effective_schedule_mode());
-        return Ok(Box::new(broker));
+        return Err(BrokerError::MissingCredentials(
+            "ALPACA_API_KEY and ALPACA_SECRET_KEY are required (or configure `broker: \"trade_gateway\"` with TRADE_GATEWAY_URL)".into(),
+        ));
     }
 
-    match config.effective_broker(true, has_alpaca_creds) {
-        BrokerKind::TradeGateway => {
-            let Some(url) = gateway_url else {
-                return Err(BrokerError::MissingCredentials(
-                    "trade_gateway_url (or TRADE_GATEWAY_URL) is required when broker is `trade_gateway`".into(),
-                ));
-            };
-            let broker = TradeGatewayBroker::new(
-                url,
-                gateway_token,
-                config.execution_env,
-                config.alpaca_paper,
-                opts.allow_live,
-                confirm_live,
-            )?
-            .with_schedule_mode(config.effective_schedule_mode());
-            Ok(Box::new(broker))
-        }
-        BrokerKind::Alpaca => {
-            let broker = AlpacaBroker::new_with_base_override(
-                alpaca_key,
-                alpaca_secret,
-                config.execution_env,
-                config.alpaca_paper,
-                opts.allow_live,
-                confirm_live,
-                base_override.as_deref(),
-            )?
-            .with_schedule_mode(config.effective_schedule_mode());
-            Ok(Box::new(broker))
-        }
-        BrokerKind::PaperSim => {
-            if has_alpaca_key != has_alpaca_secret {
-                return Err(BrokerError::MissingCredentials(
-                    "partial Alpaca credentials detected (set both ALPACA_API_KEY and ALPACA_SECRET_KEY or neither for --dry-run)".into(),
-                ));
-            }
-            let state_path = config.paper_sim_state_path.as_ref().map(PathBuf::from);
-            // P2-5: PaperSimBroker is strictly read-only during --dry-run (never writes state file).
-            let broker = PaperSimBroker::new(config.starting_cash_usd, state_path)?
-                .with_read_only(true);
-            Ok(Box::new(broker))
-        }
-    }
+    let broker = AlpacaBroker::new_with_base_override(
+        alpaca_key,
+        alpaca_secret,
+        config.execution_env,
+        config.alpaca_paper,
+        opts.allow_live,
+        confirm_live,
+        base_override.as_deref(),
+    )?
+    .with_schedule_mode(config.effective_schedule_mode());
+    Ok(Box::new(broker))
 }
 
 pub fn build_adapter_from_config(
@@ -1509,14 +1455,14 @@ pub async fn run_once_cycle(
     // while keeping authenticated telemetry writes gated on `QUANTVIBE_API_KEY`.
     let platform_enabled = client.allows_platform_reads();
 
-    // P0-7: `--dry-run` MUST NEVER push telemetry, and `PaperSimBroker` is hard-blocked from
+    // P0-7: `--dry-run` MUST NEVER push telemetry, and simulated test brokers are hard-blocked from
     // pushing telemetry to non-loopback endpoints.
     let telemetry_enabled =
         client.has_api_key() && config.push_telemetry && !opts.no_telemetry && !opts.dry_run;
     let mut subscription_warnings: Vec<String> = Vec::new();
     if telemetry_enabled && broker.is_simulated() && !client.is_loopback_target() {
         return Err(EngineError::SimulatedTelemetryBlocked(format!(
-            "PaperSimBroker cannot push telemetry to non-loopback endpoint `{}`",
+            "simulated broker cannot push telemetry to non-loopback endpoint `{}`",
             client.api_base_url()
         )));
     }
@@ -7850,7 +7796,7 @@ mod tests {
         let client = QuantVibeClient::from_config(&cfg, None)
             .unwrap()
             .with_retry_config(0, 10);
-        let broker = crate::broker::paper_sim::PaperSimBroker::new(50_000.0, None).unwrap();
+        let broker = crate::broker::test_broker::MockBroker::new(50_000.0);
         let adapter = crate::adapters::deterministic::DeterministicAdapter::new();
 
         let summary = run_once_cycle(
@@ -7888,7 +7834,7 @@ mod tests {
     #[tokio::test]
     async fn execute_order_adjustments_defers_attach_exit_when_ext_hours_disabled_or_closed() {
         let cfg = AgentConfig::default();
-        let broker = crate::broker::paper_sim::PaperSimBroker::new(50_000.0, None).unwrap();
+        let broker = crate::broker::test_broker::MockBroker::new(50_000.0);
         let caps = crate::broker::BrokerCapabilities {
             supports_extended_hours: true,
             ..Default::default()

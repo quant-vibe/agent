@@ -442,7 +442,7 @@ fn test_agent_config(dir: &std::path::Path, agent_id: &str) -> AgentConfig {
         agent_id: agent_id.to_string(),
         template_slug: "system-short-term-alpha".to_string(),
         execution_env: ExecutionEnv::Paper,
-        broker: Some(BrokerKind::PaperSim),
+        broker: Some(BrokerKind::Alpaca),
         symbols: vec!["NVDA".into(), "MSFT".into(), "AAPL".into()],
         velocity_ledger_path: Some(dir.join("velocity.json").to_string_lossy().to_string()),
         approval_queue_path: Some(dir.join("approvals.json").to_string_lossy().to_string()),

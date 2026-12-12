@@ -1,13 +1,18 @@
-use crate::broker::alpaca::parse_occ_option_symbol_full;
-use crate::broker::{
-    AssetSpec, Broker, BrokerError, BrokerFill, DailyOrderStats, MarketClock, OpenOrder,
-    OrderStatusSnapshot, OrderSubmission,
-};
-use crate::decimal::FixedDecimal;
-use crate::permission::{MarketSession, ScheduleMode};
-use crate::risk::{AccountSnapshot, AssetType, OrderIntent, OrderSide, PositionSnapshot};
+//! Integration-test-only deterministic in-memory `TestBroker`.
+//! Lives strictly under `tests/` and is never compiled into the production library or binary.
+
+#![allow(dead_code)]
+
 use async_trait::async_trait;
 use chrono::Utc;
+use quant_agent::broker::alpaca::parse_occ_option_symbol_full;
+use quant_agent::broker::{
+    AssetSpec, Broker, BrokerCapabilities, BrokerError, BrokerFill, DailyOrderStats, MarketClock,
+    OpenOrder, OrderStatusSnapshot, OrderSubmission,
+};
+use quant_agent::decimal::FixedDecimal;
+use quant_agent::permission::{MarketSession, ScheduleMode};
+use quant_agent::risk::{AccountSnapshot, AssetType, OrderIntent, OrderSide, PositionSnapshot};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -16,7 +21,7 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct SimPosition {
+struct TestPosition {
     symbol: String,
     asset_type: AssetType,
     quantity_nanos: i128,
@@ -28,19 +33,19 @@ struct SimPosition {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct PaperSimState {
+struct TestBrokerState {
     starting_cash_nanos: i128,
     peak_equity_nanos: i128,
     cash_nanos: i128,
     realized_pnl_nanos: i128,
-    positions: BTreeMap<String, SimPosition>,
+    positions: BTreeMap<String, TestPosition>,
     mark_prices_nanos: BTreeMap<String, i128>,
     fill_counter: u64,
     #[serde(default)]
     open_orders: Vec<OpenOrder>,
 }
 
-impl PaperSimState {
+impl TestBrokerState {
     fn new(starting_cash: FixedDecimal) -> Self {
         let nanos = starting_cash.scaled_nanos();
         Self {
@@ -138,18 +143,16 @@ impl PaperSimState {
     }
 }
 
-/// Zero-dependency local paper simulator with deterministic slippage, fees, and exact
-/// fixed-point accounting (`equity_nav == cash + sum(market_value)`).
 #[derive(Debug)]
-pub struct PaperSimBroker {
-    state: Mutex<PaperSimState>,
+pub struct TestBroker {
+    state: Mutex<TestBrokerState>,
     state_path: Option<PathBuf>,
     read_only: bool,
     market_clock_override: Option<MarketClock>,
     non_overnight_symbols: BTreeSet<String>,
 }
 
-impl PaperSimBroker {
+impl TestBroker {
     pub fn new(starting_cash_usd: f64, state_path: Option<PathBuf>) -> Result<Self, BrokerError> {
         let starting_cash = FixedDecimal::from_f64_checked(starting_cash_usd)?;
         let state = if let Some(ref path) = state_path {
@@ -157,10 +160,10 @@ impl PaperSimBroker {
                 let raw = fs::read_to_string(path)?;
                 serde_json::from_str(&raw)?
             } else {
-                PaperSimState::new(starting_cash)
+                TestBrokerState::new(starting_cash)
             }
         } else {
-            PaperSimState::new(starting_cash)
+            TestBrokerState::new(starting_cash)
         };
         Ok(Self {
             state: Mutex::new(state),
@@ -171,21 +174,18 @@ impl PaperSimBroker {
         })
     }
 
-    /// Configures read-only mode (used in `--dry-run`) so zero state files are written to disk.
     pub fn with_read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
         self
     }
 
-    /// Configures a deterministic `MarketClock` override for extended/overnight hours testing.
     pub fn with_market_clock(mut self, clock: MarketClock) -> Self {
         self.market_clock_override = Some(clock);
         self
     }
 
-    /// Configures whether a canonicalized symbol is `overnight_tradable` in tests (defaults `true` for equities).
     pub fn with_overnight_tradable(mut self, symbol: &str, tradable: bool) -> Self {
-        let canon = crate::symbols::canonicalize_symbol(symbol);
+        let canon = quant_agent::symbols::canonicalize_symbol(symbol);
         if !canon.is_empty() {
             if tradable {
                 self.non_overnight_symbols.remove(&canon);
@@ -196,7 +196,7 @@ impl PaperSimBroker {
         self
     }
 
-    fn persist_state(path: &Path, state: &PaperSimState) -> Result<(), BrokerError> {
+    fn persist_state(path: &Path, state: &TestBrokerState) -> Result<(), BrokerError> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)?;
@@ -206,7 +206,7 @@ impl PaperSimBroker {
             ".{}.tmp-{}",
             path.file_name()
                 .and_then(|s| s.to_str())
-                .unwrap_or("paper_sim"),
+                .unwrap_or("test_broker"),
             Uuid::new_v4()
         );
         let tmp_path = path.with_file_name(tmp_name);
@@ -218,7 +218,7 @@ impl PaperSimBroker {
 }
 
 #[async_trait]
-impl Broker for PaperSimBroker {
+impl Broker for TestBroker {
     async fn get_account_snapshot(&self) -> Result<AccountSnapshot, BrokerError> {
         let mut guard = self.state.lock().await;
         let snap = guard.snapshot()?;
@@ -296,7 +296,7 @@ impl Broker for PaperSimBroker {
     }
 
     async fn get_asset_spec(&self, symbol: &str) -> Result<AssetSpec, BrokerError> {
-        let sym = crate::symbols::canonicalize_symbol(symbol);
+        let sym = quant_agent::symbols::canonicalize_symbol(symbol);
         let is_option = parse_occ_option_symbol_full(&sym).is_some();
         let overnight_tradable = !is_option && !self.non_overnight_symbols.contains(&sym);
         Ok(AssetSpec {
@@ -328,7 +328,6 @@ impl Broker for PaperSimBroker {
         &self,
         _agent_order_prefix: Option<&str>,
     ) -> Result<Vec<BrokerFill>, BrokerError> {
-        // PaperSimBroker settles orders synchronously during submit_order.
         Ok(Vec::new())
     }
 
@@ -336,7 +335,7 @@ impl Broker for PaperSimBroker {
         let mut guard = self.state.lock().await;
         for (sym, &px) in marks {
             if px.is_positive() {
-                let key = crate::symbols::canonicalize_symbol(sym);
+                let key = quant_agent::symbols::canonicalize_symbol(sym);
                 guard.mark_prices_nanos.insert(key.clone(), px.scaled_nanos());
                 if let Some(pos) = guard.positions.get_mut(&key) {
                     pos.mark_price_nanos = px.scaled_nanos();
@@ -351,7 +350,7 @@ impl Broker for PaperSimBroker {
         spot_price: Option<FixedDecimal>,
     ) -> Result<OrderSubmission, BrokerError> {
         let mut guard = self.state.lock().await;
-        let sym = crate::symbols::canonicalize_symbol(&order.symbol);
+        let sym = quant_agent::symbols::canonicalize_symbol(&order.symbol);
 
         let ref_price = spot_price
             .or_else(|| {
@@ -368,7 +367,6 @@ impl Broker for PaperSimBroker {
                 ))
             })?;
 
-        // Deterministic slippage: 5 bps equities/ETFs, 50 bps options; honor limit prices.
         let slippage_bps = match order.asset_type {
             AssetType::Option => FixedDecimal::from_str_exact("0.005")?,
             AssetType::Equity | AssetType::Etf => FixedDecimal::from_str_exact("0.0005")?,
@@ -412,7 +410,7 @@ impl Broker for PaperSimBroker {
                 let total_cost = notional.checked_add(fee)?;
                 if total_cost > current_cash {
                     return Err(BrokerError::OrderRejected(format!(
-                        "insufficient simulated cash: need {total_cost}, have {current_cash}"
+                        "insufficient test cash: need {total_cost}, have {current_cash}"
                     )));
                 }
                 let new_cash = current_cash.checked_sub(total_cost)?;
@@ -444,7 +442,6 @@ impl Broker for PaperSimBroker {
                         existing.mark_price_nanos = ref_price.scaled_nanos();
                         realized_pnl = fee.neg()?;
                     } else {
-                        // Covering short position (possibly flipping net long)
                         let cover_qty = order.quantity.min(old_qty.abs()?);
                         realized_pnl = old_avg
                             .checked_sub(raw_fill_price)?
@@ -461,7 +458,7 @@ impl Broker for PaperSimBroker {
                     realized_pnl = fee.neg()?;
                     guard.positions.insert(
                         sym.clone(),
-                        SimPosition {
+                        TestPosition {
                             symbol: sym.clone(),
                             asset_type: order.asset_type,
                             quantity_nanos: order.quantity.scaled_nanos(),
@@ -491,7 +488,6 @@ impl Broker for PaperSimBroker {
                             .checked_mul(mult)?
                             .checked_sub(fee)?;
                     } else {
-                        // Adding to an existing short position: realize entry fee & update weighted avg cost
                         realized_pnl = fee.neg()?;
                     }
                     if new_qty.is_zero() {
@@ -512,11 +508,10 @@ impl Broker for PaperSimBroker {
                         existing.mark_price_nanos = ref_price.scaled_nanos();
                     }
                 } else {
-                    // Opening short position
                     realized_pnl = fee.neg()?;
                     guard.positions.insert(
                         sym.clone(),
-                        SimPosition {
+                        TestPosition {
                             symbol: sym.clone(),
                             asset_type: order.asset_type,
                             quantity_nanos: order.quantity.neg()?.scaled_nanos(),
@@ -537,9 +532,11 @@ impl Broker for PaperSimBroker {
                 .scaled_nanos();
         }
 
-        guard.mark_prices_nanos.insert(sym.clone(), ref_price.scaled_nanos());
+        guard
+            .mark_prices_nanos
+            .insert(sym.clone(), ref_price.scaled_nanos());
         guard.fill_counter += 1;
-        let broker_order_ref = format!("paper-sim-{:06}", guard.fill_counter);
+        let broker_order_ref = format!("test-ord-{:06}", guard.fill_counter);
 
         let _ = guard.snapshot()?;
         if !self.read_only {
@@ -571,15 +568,15 @@ impl Broker for PaperSimBroker {
     async fn health_check(&self) -> Result<String, BrokerError> {
         let snap = self.get_account_snapshot().await?;
         Ok(format!(
-            "paper_sim (equity={}, cash={}, positions={})",
+            "test_broker (equity={}, cash={}, positions={})",
             snap.equity_nav,
             snap.cash,
             snap.positions.len()
         ))
     }
 
-    fn capabilities(&self) -> crate::broker::BrokerCapabilities {
-        crate::broker::BrokerCapabilities {
+    fn capabilities(&self) -> BrokerCapabilities {
+        BrokerCapabilities {
             supports_equities: true,
             supports_options: true,
             supports_short: true,
@@ -594,7 +591,7 @@ impl Broker for PaperSimBroker {
     }
 
     fn format_symbol(&self, symbol: &str) -> String {
-        crate::symbols::canonicalize_symbol(symbol)
+        quant_agent::symbols::canonicalize_symbol(symbol)
     }
 
     fn validate_order_for_broker(
@@ -602,11 +599,11 @@ impl Broker for PaperSimBroker {
         order: &OrderIntent,
         _snapshot: &AccountSnapshot,
     ) -> Result<(), String> {
-        if crate::symbols::canonicalize_symbol(&order.symbol).is_empty() {
-            return Err("paper_sim order symbol cannot be empty".into());
+        if quant_agent::symbols::canonicalize_symbol(&order.symbol).is_empty() {
+            return Err("test_broker order symbol cannot be empty".into());
         }
         if !order.quantity.is_positive() {
-            return Err("paper_sim order quantity must be strictly positive".into());
+            return Err("test_broker order quantity must be strictly positive".into());
         }
         Ok(())
     }
@@ -616,251 +613,6 @@ impl Broker for PaperSimBroker {
     }
 
     fn name(&self) -> &'static str {
-        "paper_sim"
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::risk::OrderType;
-
-    fn fd(s: &str) -> FixedDecimal {
-        FixedDecimal::from_str_exact(s).unwrap()
-    }
-
-    #[tokio::test]
-    async fn paper_sim_buy_mark_sell_maintains_exact_accounting_identity() {
-        let broker = PaperSimBroker::new(10_000.0, None).unwrap();
-
-        let buy = OrderIntent {
-            client_order_id: "ord-1".into(),
-            symbol: "NVDA".into(),
-            asset_type: AssetType::Equity,
-            side: OrderSide::Buy,
-            order_type: OrderType::Limit,
-            quantity: fd("10"),
-            limit_price: Some(fd("101")),
-            stop_price: None,
-            option_type: None,
-            strike: None,
-            expiration: None,
-            position_intent: None,
-            extended_hours: false,
-            time_in_force: None,
-            order_class: None,
-            take_profit_price: None,
-            stop_loss_price: None,
-            stop_loss_limit_price: None,
-            rationale: "entry".into(),
-        };
-
-        let OrderSubmission::Filled(fill) = broker.submit_order(&buy, Some(fd("100"))).await.unwrap()
-        else {
-            panic!("expected Filled");
-        };
-        // 5 bps slippage on $100 = $100.05 (<= $101 limit)
-        assert_eq!(fill.fill_price, fd("100.05"));
-        assert_eq!(fill.notional, fd("1000.5"));
-        assert_eq!(fill.fee, FixedDecimal::ZERO);
-
-        // Mark price rises to $110 -> unrealized gain = (110 - 100.05) * 10 = $99.50
-        let mut marks = BTreeMap::new();
-        marks.insert("NVDA".into(), fd("110"));
-        broker.update_mark_prices(&marks).await;
-
-        let snap = broker.get_account_snapshot().await.unwrap();
-        assert_eq!(snap.cash, fd("8999.5"));
-        assert_eq!(snap.positions[0].market_value, fd("1100"));
-        assert_eq!(snap.equity_nav, fd("10099.5"));
-        assert_eq!(snap.unrealized_pnl, fd("99.5"));
-
-        // Sell all 10 shares at spot $110 (5 bps slippage => $109.945)
-        let sell = OrderIntent {
-            client_order_id: "ord-2".into(),
-            symbol: "NVDA".into(),
-            asset_type: AssetType::Equity,
-            side: OrderSide::Sell,
-            order_type: OrderType::Limit,
-            quantity: fd("10"),
-            limit_price: Some(fd("109")),
-            stop_price: None,
-            option_type: None,
-            strike: None,
-            expiration: None,
-            position_intent: None,
-            extended_hours: false,
-            time_in_force: None,
-            order_class: None,
-            take_profit_price: None,
-            stop_loss_price: None,
-            stop_loss_limit_price: None,
-            rationale: "exit".into(),
-        };
-        let OrderSubmission::Filled(sell_fill) =
-            broker.submit_order(&sell, Some(fd("110"))).await.unwrap()
-        else {
-            panic!("expected Filled");
-        };
-        assert_eq!(sell_fill.fill_price, fd("109.945"));
-        assert_eq!(sell_fill.realized_pnl, fd("98.95"));
-
-        let final_snap = broker.get_account_snapshot().await.unwrap();
-        assert!(final_snap.positions.is_empty());
-        assert_eq!(final_snap.cash, fd("10098.95"));
-        assert_eq!(final_snap.equity_nav, fd("10098.95"));
-        assert_eq!(final_snap.realized_pnl, fd("98.95"));
-    }
-
-    #[tokio::test]
-    async fn paper_sim_applies_options_slippage_and_contract_fee() {
-        let broker = PaperSimBroker::new(10_000.0, None).unwrap();
-        let opt_buy = OrderIntent {
-            client_order_id: "opt-1".into(),
-            symbol: "SPY260619C00550000".into(),
-            asset_type: AssetType::Option,
-            side: OrderSide::Buy,
-            order_type: OrderType::Limit,
-            quantity: fd("2"),
-            limit_price: Some(fd("10.50")),
-            stop_price: None,
-            option_type: Some("CALL".into()),
-            strike: Some(fd("550")),
-            expiration: Some("2026-06-19".into()),
-            position_intent: None,
-            extended_hours: false,
-            time_in_force: None,
-            order_class: None,
-            take_profit_price: None,
-            stop_loss_price: None,
-            stop_loss_limit_price: None,
-            rationale: "call".into(),
-        };
-        let OrderSubmission::Filled(fill) = broker
-            .submit_order(&opt_buy, Some(fd("10")))
-            .await
-            .unwrap()
-        else {
-            panic!("expected Filled");
-        };
-        // 50 bps slippage on $10 => $10.05; 2 contracts * $10.05 * 100 = $2,010; fee = 2 * $0.65 = $1.30
-        assert_eq!(fill.fill_price, fd("10.05"));
-        assert_eq!(fill.notional, fd("2010"));
-        assert_eq!(fill.fee, fd("1.3"));
-        assert_eq!(fill.realized_pnl, fd("-1.3"));
-
-        // Verify exact accounting identity after opening option buy:
-        // equity_nav == starting_cash + realized_pnl + unrealized_pnl
-        let snap1 = broker.get_account_snapshot().await.unwrap();
-        assert_eq!(
-            snap1.equity_nav,
-            fd("10000")
-                .checked_add(snap1.realized_pnl)
-                .unwrap()
-                .checked_add(snap1.unrealized_pnl)
-                .unwrap()
-        );
-
-        // Close option at spot $10 (50 bps sell slippage => $9.95, fee $1.30)
-        let opt_sell = OrderIntent {
-            client_order_id: "opt-2".into(),
-            side: OrderSide::Sell,
-            limit_price: Some(fd("9.50")),
-            ..opt_buy
-        };
-        broker
-            .submit_order(&opt_sell, Some(fd("10")))
-            .await
-            .unwrap();
-        let snap2 = broker.get_account_snapshot().await.unwrap();
-        assert!(snap2.positions.is_empty());
-        assert_eq!(
-            snap2.equity_nav,
-            fd("10000").checked_add(snap2.realized_pnl).unwrap()
-        );
-        assert_eq!(snap2.realized_pnl, fd("-22.6"));
-    }
-
-    #[tokio::test]
-    async fn paper_sim_short_averaging_and_covering_preserves_exact_accounting_identity() {
-        let broker = PaperSimBroker::new(10_000.0, None).unwrap();
-        let short1 = OrderIntent {
-            client_order_id: "s-1".into(),
-            symbol: "AAPL".into(),
-            asset_type: AssetType::Equity,
-            side: OrderSide::Sell,
-            order_type: OrderType::Limit,
-            quantity: fd("10"),
-            limit_price: Some(fd("100")),
-            stop_price: None,
-            option_type: None,
-            strike: None,
-            expiration: None,
-            position_intent: None,
-            extended_hours: false,
-            time_in_force: None,
-            order_class: None,
-            take_profit_price: None,
-            stop_loss_price: None,
-            stop_loss_limit_price: None,
-            rationale: "short 1".into(),
-        };
-        // Short 10 @ $100 exact (limit clamps below-spot slippage to $100)
-        broker.submit_order(&short1, Some(fd("100"))).await.unwrap();
-
-        // Add 10 more short @ $120 exact -> avg_cost MUST become $110!
-        let short2 = OrderIntent {
-            client_order_id: "s-2".into(),
-            limit_price: Some(fd("120")),
-            ..short1.clone()
-        };
-        broker.submit_order(&short2, Some(fd("120"))).await.unwrap();
-
-        let snap_mid = broker.get_account_snapshot().await.unwrap();
-        assert_eq!(snap_mid.positions[0].quantity, fd("-20"));
-        assert_eq!(snap_mid.positions[0].avg_cost, fd("110"));
-        assert_eq!(
-            snap_mid.equity_nav,
-            fd("10000")
-                .checked_add(snap_mid.realized_pnl)
-                .unwrap()
-                .checked_add(snap_mid.unrealized_pnl)
-                .unwrap()
-        );
-
-        // Cover all 20 @ $110 exact -> realized_pnl MUST be exactly $0!
-        let cover = OrderIntent {
-            client_order_id: "c-1".into(),
-            side: OrderSide::Buy,
-            quantity: fd("20"),
-            limit_price: Some(fd("110")),
-            ..short1
-        };
-        let OrderSubmission::Filled(cover_fill) =
-            broker.submit_order(&cover, Some(fd("110"))).await.unwrap()
-        else {
-            panic!("expected Filled");
-        };
-        assert_eq!(cover_fill.realized_pnl, FixedDecimal::ZERO);
-
-        let snap_end = broker.get_account_snapshot().await.unwrap();
-        assert!(snap_end.positions.is_empty());
-        assert_eq!(snap_end.cash, fd("10000"));
-        assert_eq!(snap_end.equity_nav, fd("10000"));
-        assert_eq!(snap_end.realized_pnl, FixedDecimal::ZERO);
-    }
-
-    #[tokio::test]
-    async fn paper_sim_read_only_mode_does_not_write_state_file_on_dry_run() {
-        let dir = tempfile::tempdir().unwrap();
-        let state_path = dir.path().join("dry_run_state.json");
-        let broker = PaperSimBroker::new(10_000.0, Some(state_path.clone()))
-            .unwrap()
-            .with_read_only(true);
-        let _ = broker.get_account_snapshot().await.unwrap();
-        assert!(
-            !state_path.exists(),
-            "PaperSimBroker in read-only (--dry-run) mode must never write state file"
-        );
+        "test_broker"
     }
 }

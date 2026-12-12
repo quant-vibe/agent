@@ -1601,7 +1601,7 @@ pub struct RiskEvalContext<'a> {
     pub managed_symbols_allowlist: Option<&'a BTreeSet<String>>,
     pub schedule_mode: ScheduleMode,
     /// Whether the active broker plugin supports atomic broker-native bracket orders.
-    /// Defaults to `true` (Alpaca/PaperSim); set to `false` for non-bracket brokers (e.g. Robinhood)
+    /// Defaults to `true` (Alpaca); set to `false` for non-bracket brokers (e.g. Robinhood)
     /// where `auto_place_exit_orders` attaches exits automatically upon entry fill.
     pub broker_supports_bracket_orders: bool,
     /// Active IRS 30-day realized-loss wash-sale cooldowns reconstructed from broker fill history.

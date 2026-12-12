@@ -4,7 +4,7 @@ use crate::approvals::ApprovalQueue;
 use crate::broker::alpaca::resolve_alpaca_endpoint;
 use crate::broker::Broker;
 use crate::config::{
-    load_effective_config, AdapterKind, AgentConfig, BrokerKind, ExecutionEnv, UploadPolicy,
+    load_effective_config, AdapterKind, AgentConfig, ExecutionEnv, UploadPolicy,
     DEFAULT_TEMPLATE_SLUG, DEFAULT_UI_BIND,
 };
 use crate::dlp::{redact_secrets, scan_text, DlpScanMode};
@@ -713,7 +713,7 @@ async fn handle_doctor(args: DoctorArgs) -> Result<()> {
         );
     }
 
-    // 8. Local broker check (strictly requires real Alpaca credentials; no paper_sim fallback)
+    // 8. Local broker check (strictly requires real broker credentials / gateway)
     let doctor_opts = CycleOptions {
         dry_run: false,
         no_telemetry: true,
@@ -909,13 +909,6 @@ async fn run_daemon_loop(
         no_telemetry,
         allow_live,
     };
-
-    // Fail-closed paper_sim rejection ALWAYS applies regardless of wait_for_setup.
-    if initial_cfg.broker == Some(BrokerKind::PaperSim) {
-        bail!(
-            "broker `paper_sim` is strictly limited to `--dry-run` simulation previews and unit tests; configure `broker: \"trade_gateway\"` with TRADE_GATEWAY_URL"
-        );
-    }
 
     // Standard CLI fail-closed startup verification when NOT in interactive Web UI setup-wait mode.
     if !wait_for_setup {

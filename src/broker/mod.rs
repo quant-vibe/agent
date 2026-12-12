@@ -1,6 +1,7 @@
 pub mod alpaca;
 pub mod gateway;
-pub mod paper_sim;
+#[cfg(test)]
+pub(crate) mod test_broker;
 
 use crate::decimal::{DecimalError, FixedDecimal};
 use crate::risk::{AccountSnapshot, AssetType, OrderIntent, OrderSide, OrderType};
@@ -15,8 +16,6 @@ pub enum BrokerError {
     LiveSafetyGateBlocked(String),
     #[error("missing or mismatched broker credentials: {0}")]
     MissingCredentials(String),
-    #[error("paper_sim broker disallowed in runtime execution: {0}")]
-    PaperSimDisallowed(String),
     #[error("account health check failed: {0}")]
     AccountUnhealthy(String),
     #[error("broker HTTP error ({status}): {body}")]

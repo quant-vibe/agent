@@ -10,7 +10,7 @@
 #      Defaults to `$0` `deterministic` mode out of the box (no LLM key required) or switch
 #      to `openai_compatible` in the Control UI with your own OpenAI-compatible API key.
 #   2. `quantvibe-trade-gateway` (Distroless Rust + localhost Web UI `http://127.0.0.1:8788`):
-#      Holds ONLY your broker API keys (Alpaca / Robinhood / PaperSim, write-only `0600` vault)
+#      Holds ONLY your broker API keys (Alpaca Paper/Live / Robinhood, write-only `0600` vault)
 #      and enforces ALL trade guardrails, mandatory broker-native GTC brackets on opening
 #      equity entries, user trading preferences, kill switches, approvals, and alerts.
 #

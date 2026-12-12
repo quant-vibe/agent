@@ -1,3 +1,6 @@
+mod common;
+
+use common::TestBroker;
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{TimeZone, Utc};
@@ -13,7 +16,6 @@ use quant_agent::adapters::{
     CycleContext, DecisionAdapter, OrderAdjustment,
 };
 use quant_agent::approvals::{ApprovalError, ApprovalQueue};
-use quant_agent::broker::paper_sim::PaperSimBroker;
 use quant_agent::broker::{
     AssetSpec, Broker, BrokerCapabilities, BrokerError, BrokerFill, LiveQuote, MarketClock,
     OpenOrder, OrderStatusSnapshot, OrderSubmission,
@@ -1189,7 +1191,7 @@ async fn market_cycle_fetch_ground_truth_503_blocking_and_template_version_pinni
     // 2. Market cycle fetched once + prompt injected; then 503 ground truth blocks opening BUY
     //    while allowing closing SELL + order_adjustment!
     struct BrokerWithLiveQuotes {
-        inner: PaperSimBroker,
+        inner: TestBroker,
         quotes: BTreeMap<String, LiveQuote>,
     }
 
@@ -1248,11 +1250,11 @@ async fn market_cycle_fetch_ground_truth_503_blocking_and_template_version_pinni
             true
         }
         fn name(&self) -> &'static str {
-            "paper_sim_with_quotes"
+            "test_broker_with_quotes"
         }
     }
 
-    let inner_broker = PaperSimBroker::new(100_000.0, None).unwrap();
+    let inner_broker = TestBroker::new(100_000.0, None).unwrap();
     let broker = BrokerWithLiveQuotes {
         inner: inner_broker,
         quotes: BTreeMap::from([
@@ -1854,7 +1856,7 @@ async fn approval_queue_hydrates_option_iv_delta_regime_and_ground_truth() {
     let mut policy =
         RiskPolicy::from_template_and_overrides_with_env(&tpl.risk_profile, &RiskOverrides::default(), false)
             .unwrap();
-    // Keep filled options open in PaperSimBroker instead of immediately closing via synchronous auto-exit.
+    // Keep filled options open in TestBroker instead of immediately closing via synchronous auto-exit.
     policy.auto_place_exit_orders = false;
 
     let (occ_hi_iv, exp) = future_occ("NVDA", "CALL", 100.0);
@@ -1971,7 +1973,7 @@ async fn approval_queue_hydrates_option_iv_delta_regime_and_ground_truth() {
     .unwrap();
 
     struct ApprovalTestBroker {
-        inner: PaperSimBroker,
+        inner: TestBroker,
         quotes: BTreeMap<String, LiveQuote>,
     }
 
@@ -2048,7 +2050,7 @@ async fn approval_queue_hydrates_option_iv_delta_regime_and_ground_truth() {
     }
 
     let inner_broker =
-        PaperSimBroker::new(50_000.0, Some(tmp.path().join("paper_state.json"))).unwrap();
+        TestBroker::new(50_000.0, Some(tmp.path().join("test_broker_state.json"))).unwrap();
     let broker = ApprovalTestBroker {
         inner: inner_broker,
         quotes: BTreeMap::from([
@@ -2264,7 +2266,7 @@ async fn live_approval_queue_resolves_live_policy_and_enforces_inverse_etf_only(
     assert_eq!(synced_rp.bear_short_instrument_mode, BearShortInstrumentMode::InverseEtfOnly);
 
     struct LiveTestBroker {
-        inner: PaperSimBroker,
+        inner: TestBroker,
         quotes: BTreeMap<String, LiveQuote>,
     }
 
@@ -2331,7 +2333,7 @@ async fn live_approval_queue_resolves_live_policy_and_enforces_inverse_etf_only(
     }
 
     let broker = LiveTestBroker {
-        inner: PaperSimBroker::new(50_000.0, Some(tmp.path().join("paper_live.json"))).unwrap(),
+        inner: TestBroker::new(50_000.0, Some(tmp.path().join("test_broker_live.json"))).unwrap(),
         quotes: BTreeMap::from([
             (
                 "NVDA".into(),

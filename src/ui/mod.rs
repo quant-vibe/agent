@@ -1012,7 +1012,6 @@ async fn handle_get_state(ctl: Arc<UiControlState>) -> Response<Full<Bytes>> {
     let broker_str = match cfg.broker {
         Some(BrokerKind::TradeGateway) => "trade_gateway",
         Some(BrokerKind::Alpaca) => "alpaca",
-        Some(BrokerKind::PaperSim) => "paper_sim",
         None => "trade_gateway",
     };
     let ui_adapter_str = match cfg.adapter {
@@ -2115,17 +2114,8 @@ async fn handle_update_config(
                     "direct broker execution (`alpaca`) is disabled in quant-agent; all trades must route via `trade_gateway` (quantvibe-trade-gateway) so broker keys, user preferences, guardrails, and alerts are enforced in the gateway",
                 );
             }
-            Ok(BrokerKind::PaperSim) => {
-                return json_error(
-                    StatusCode::BAD_REQUEST,
-                    "paper_sim cannot be selected as runtime broker (all trades route via trade_gateway)",
-                );
-            }
-            Err(_) => {
-                return json_error(
-                    StatusCode::BAD_REQUEST,
-                    &format!("invalid broker `{broker_str}` (expected trade_gateway)"),
-                );
+            Err(reason) => {
+                return json_error(StatusCode::BAD_REQUEST, &reason);
             }
         }
     }
