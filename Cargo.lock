@@ -10,8 +10,8 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "agent-swarm-client"
-version = "0.2.0"
-source = "git+https://github.com/omnisolo-llc/agent-swarm?tag=v0.2.0#a828293b5896e8d40b8c8d9fda7029af903d5bd5"
+version = "0.3.0"
+source = "git+https://github.com/omnisolo-llc/agent-swarm?tag=v0.3.1#1d94bd2fc328d38e73f693a689168b4c47a2f7a9"
 dependencies = [
  "agent-swarm-core",
  "agent-swarm-proto",
@@ -27,8 +27,8 @@ dependencies = [
 
 [[package]]
 name = "agent-swarm-core"
-version = "0.2.0"
-source = "git+https://github.com/omnisolo-llc/agent-swarm?tag=v0.2.0#a828293b5896e8d40b8c8d9fda7029af903d5bd5"
+version = "0.3.0"
+source = "git+https://github.com/omnisolo-llc/agent-swarm?tag=v0.3.1#1d94bd2fc328d38e73f693a689168b4c47a2f7a9"
 dependencies = [
  "serde",
  "serde_json",
@@ -38,8 +38,8 @@ dependencies = [
 
 [[package]]
 name = "agent-swarm-proto"
-version = "0.2.0"
-source = "git+https://github.com/omnisolo-llc/agent-swarm?tag=v0.2.0#a828293b5896e8d40b8c8d9fda7029af903d5bd5"
+version = "0.3.0"
+source = "git+https://github.com/omnisolo-llc/agent-swarm?tag=v0.3.1#1d94bd2fc328d38e73f693a689168b4c47a2f7a9"
 dependencies = [
  "agent-swarm-core",
  "prost",
@@ -54,6 +54,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c982642fa9e8606056828ee9a8505737230110bb1099153c79efe865c59d12ba"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "alpaca-markets"
+version = "0.2.0"
+source = "git+https://github.com/quant-vibe/alpaca.git?tag=v0.2.0#b11294a18adfcca7e907a58d3c2bce97184314cf"
+dependencies = [
+ "chrono",
+ "percent-encoding",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "url",
 ]
 
 [[package]]
@@ -651,6 +665,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower-service",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -1219,6 +1234,7 @@ dependencies = [
  "agent-swarm-client",
  "agent-swarm-core",
  "agent-swarm-proto",
+ "alpaca-markets",
  "anyhow",
  "async-trait",
  "bytes",
@@ -1418,6 +1434,7 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -2150,6 +2167,15 @@ checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "1.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
+dependencies = [
+ "rustls-pki-types",
 ]
 
 [[package]]
