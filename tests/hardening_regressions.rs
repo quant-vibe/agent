@@ -1606,7 +1606,7 @@ async fn p1_7_remote_custom_template_wrapper_latest_and_canonical_sha_e2e() {
     let qv = MockQvServer::start(qv_st).await;
     let mut cfg = base_config(qv.base_url(), &dir, "ag-custom-tpl", ExecutionEnv::Paper);
     cfg.template_slug = "my-custom-strategy".into();
-    cfg.broker = Some(BrokerKind::PaperSim);
+    cfg.broker = Some(BrokerKind::Alpaca);
     let client = QuantVibeClient::new(qv.base_url(), Some("qv_test_mock_token".into())).unwrap();
 
     let resolved = resolve_template(&cfg, &client).await.unwrap();

@@ -165,7 +165,7 @@ cp .env.example .env
 #     API keys into a write-only 0600 local vault that can never be viewed again!)
 ../target/release/quant-agent ui --config ./agent_config.txtpb
 
-# 4. Run a single dry-run simulation preview locally (read-only PaperSimBroker; zero telemetry pushed!)
+# 4. Run a single read-only dry-run preview against your configured broker paper/live account (zero orders submitted, zero telemetry pushed!)
 ../target/release/quant-agent run --once --config ./agent_config.txtpb --dry-run
 
 # 5. Verify and run against Alpaca Paper or external Protobuf Trade API Gateway
@@ -215,8 +215,7 @@ cp .env.example .env
 |  | - AlpacaBroker    |   | - ZERO broker credentials ever sent          |   |
 |  | - TradeGateway    |   | - Read-only market data & templates          |   |
 |  |   (Protobuf/HTTP) |   | - Optional QUANTVIBE_LOCAL_ONLY=1 isolation  |   |
-|  | - PaperSim (--dry)|   +----------------------------------------------+   |
-|  +-------------------+                                                      |
+|  +-------------------+   +----------------------------------------------+   |
 +-----------------------------------------------------------------------------+
 ```
 

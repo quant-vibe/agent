@@ -316,7 +316,7 @@ fn base_config(api_url: &str, state_dir: &std::path::Path, agent_id: &str) -> Ag
     AgentConfig {
         agent_id: agent_id.to_string(),
         api_base_url: api_url.to_string(),
-        broker: Some(BrokerKind::PaperSim),
+        broker: Some(BrokerKind::Alpaca),
         execution_env: ExecutionEnv::Paper,
         template_slug: "system-short-term-alpha".to_string(),
         upload_policy: UploadPolicy::LocalOnly,

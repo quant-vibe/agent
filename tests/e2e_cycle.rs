@@ -1,3 +1,6 @@
+mod common;
+
+use common::TestBroker;
 use async_trait::async_trait;
 use chrono::{Duration as ChronoDuration, Utc};
 use quant_agent::adapters::codex::CodexCliAdapter;
@@ -7,7 +10,6 @@ use quant_agent::adapters::openai::OpenAiCompatibleAdapter;
 use quant_agent::adapters::{AdapterDecision, AdapterError, CycleContext, DecisionAdapter};
 use quant_agent::approvals::{ApprovalError, ApprovalQueue, PendingApprovalStatus};
 use quant_agent::broker::alpaca::AlpacaBroker;
-use quant_agent::broker::paper_sim::PaperSimBroker;
 use quant_agent::broker::{Broker, BrokerError, OrderSubmission};
 use quant_agent::cli::{publish_template_file, PublishTemplateOptions, PublishTemplateOutcome};
 use quant_agent::config::{AdapterKind, AgentConfig, BrokerKind, ExecutionEnv, UploadPolicy};
@@ -655,9 +657,8 @@ fn make_deterministic_config(base_url: String) -> AgentConfig {
         strategy_file: None,
         push_telemetry: true,
         commit_intents: true,
-        broker: Some(BrokerKind::PaperSim),
+        broker: Some(BrokerKind::Alpaca),
         starting_cash_usd: 10_000.0,
-        paper_sim_state_path: None,
         approval_queue_path: Some(
             state_dir
                 .join("approvals.json")
@@ -705,7 +706,7 @@ async fn full_e2e_deterministic_cycle_verifies_wire_parity_idempotency_and_zero_
     .unwrap()
     .with_retry_config(2, 10);
 
-    let broker = PaperSimBroker::new(10_000.0, None).unwrap();
+    let broker = TestBroker::new(10_000.0, None).unwrap();
     let adapter = DeterministicAdapter::new();
 
     let summary = run_once_cycle(&cfg, &client, &broker, &adapter, CycleOptions::default())
@@ -848,7 +849,7 @@ async fn no_telemetry_flag_sends_zero_telemetry_posts() {
     let server = MockQuantVibeServer::start().await;
     let cfg = make_deterministic_config(server.base_url());
     let client = QuantVibeClient::new(&cfg.api_base_url, Some("qv_test_mock_token".into())).unwrap();
-    let broker = PaperSimBroker::new(10_000.0, None).unwrap();
+    let broker = TestBroker::new(10_000.0, None).unwrap();
     let adapter = DeterministicAdapter::new();
 
     let summary = run_once_cycle(
@@ -885,7 +886,7 @@ async fn dry_run_executes_zero_broker_fills() {
     let server = MockQuantVibeServer::start().await;
     let cfg = make_deterministic_config(server.base_url());
     let client = QuantVibeClient::new(&cfg.api_base_url, Some("qv_test_mock_token".into())).unwrap();
-    let broker = PaperSimBroker::new(10_000.0, None).unwrap();
+    let broker = TestBroker::new(10_000.0, None).unwrap();
     let adapter = DeterministicAdapter::new();
 
     let summary = run_once_cycle(
@@ -959,7 +960,7 @@ async fn dlp_failure_blocks_telemetry_push_before_any_http_post_is_sent() {
     let server = MockQuantVibeServer::start().await;
     let cfg = make_deterministic_config(server.base_url());
     let client = QuantVibeClient::new(&cfg.api_base_url, Some("qv_test_mock_token".into())).unwrap();
-    let broker = PaperSimBroker::new(10_000.0, None).unwrap();
+    let broker = TestBroker::new(10_000.0, None).unwrap();
 
     let res = run_once_cycle(
         &cfg,
@@ -1035,7 +1036,7 @@ async fn dexter_grounding_failure_blocks_ungrounded_order_execution() {
     let server = MockQuantVibeServer::start().await;
     let cfg = make_deterministic_config(server.base_url());
     let client = QuantVibeClient::new(&cfg.api_base_url, Some("qv_test_mock_token".into())).unwrap();
-    let broker = PaperSimBroker::new(10_000.0, None).unwrap();
+    let broker = TestBroker::new(10_000.0, None).unwrap();
 
     let summary = run_once_cycle(
         &cfg,
@@ -1195,7 +1196,7 @@ async fn openai_compatible_adapter_works_against_mock_chat_completions_endpoint(
     cfg.openai_model = "gpt-4.1".to_string();
 
     let client = QuantVibeClient::new(&cfg.api_base_url, Some("qv_test_mock_token".into())).unwrap();
-    let broker = PaperSimBroker::new(10_000.0, None).unwrap();
+    let broker = TestBroker::new(10_000.0, None).unwrap();
     let adapter =
         OpenAiCompatibleAdapter::new(&cfg.openai_base_url, &cfg.openai_model, "sk-test-mock-key")
             .unwrap();
@@ -1228,7 +1229,7 @@ async fn mcp_external_adapter_reads_local_decision_file_cleanly() {
     let server = MockQuantVibeServer::start().await;
     let cfg = make_deterministic_config(server.base_url());
     let client = QuantVibeClient::new(&cfg.api_base_url, Some("qv_test_mock_token".into())).unwrap();
-    let broker = PaperSimBroker::new(10_000.0, None).unwrap();
+    let broker = TestBroker::new(10_000.0, None).unwrap();
 
     let dir = test_cache_dir();
     let dec_path = dir.join("decision.json");
@@ -1300,60 +1301,11 @@ async fn example_config_and_all_bundled_templates_pass_strict_dlp_and_validation
 }
 
 #[tokio::test]
-async fn paper_sim_broker_persists_and_reloads_state_exactly() {
-    use quant_agent::broker::Broker;
-
-    let dir = test_cache_dir();
-    let state_path = dir.join("paper_sim_state.json");
-
-    {
-        let broker = PaperSimBroker::new(10_000.0, Some(state_path.clone())).unwrap();
-        let buy = OrderIntent {
-            client_order_id: "persist-1".into(),
-            symbol: "AAPL".into(),
-            asset_type: AssetType::Equity,
-            side: OrderSide::Buy,
-            order_type: OrderType::Limit,
-            quantity: FixedDecimal::from_str_exact("5").unwrap(),
-            limit_price: Some(FixedDecimal::from_str_exact("201").unwrap()),
-            stop_price: None,
-            option_type: None,
-            strike: None,
-            expiration: None,
-            position_intent: None,
-            extended_hours: false,
-            time_in_force: Some("gtc".into()),
-            order_class: Some(quant_agent::risk::OrderClass::Bracket),
-            take_profit_price: Some(FixedDecimal::from_str_exact("241.20").unwrap()),
-            stop_loss_price: Some(FixedDecimal::from_str_exact("180.90").unwrap()),
-            stop_loss_limit_price: None,
-            rationale: "persistence test".into(),
-        };
-        broker
-            .submit_order(&buy, Some(FixedDecimal::from_str_exact("200").unwrap()))
-            .await
-            .unwrap();
-    }
-
-    let reloaded = PaperSimBroker::new(10_000.0, Some(state_path.clone())).unwrap();
-    let snap = reloaded.get_account_snapshot().await.unwrap();
-    assert_eq!(snap.positions.len(), 1);
-    assert_eq!(snap.positions[0].symbol, "AAPL");
-    assert_eq!(
-        snap.positions[0].quantity,
-        FixedDecimal::from_str_exact("5").unwrap()
-    );
-    assert_eq!(snap.cash, FixedDecimal::from_str_exact("8999.5").unwrap());
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
 async fn mcp_external_adapter_serves_loopback_context_and_accepts_decision_post() {
     let server = MockQuantVibeServer::start().await;
     let cfg = make_deterministic_config(server.base_url());
     let client = QuantVibeClient::new(&cfg.api_base_url, Some("qv_test_mock_token".into())).unwrap();
-    let broker = PaperSimBroker::new(10_000.0, None).unwrap();
+    let broker = TestBroker::new(10_000.0, None).unwrap();
 
     // Reserve an ephemeral free loopback port
     let temp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2151,7 +2103,7 @@ async fn dlp_blocks_secret_hidden_in_cited_metrics_before_any_post_or_broker_fil
     let server = MockQuantVibeServer::start().await;
     let cfg = make_deterministic_config(server.base_url());
     let client = QuantVibeClient::new(&cfg.api_base_url, Some("qv_test_mock_token".into())).unwrap();
-    let broker = PaperSimBroker::new(10_000.0, None).unwrap();
+    let broker = TestBroker::new(10_000.0, None).unwrap();
 
     let res = run_once_cycle(
         &cfg,
@@ -2176,7 +2128,7 @@ async fn codex_cli_adapter_executes_stub_subprocess_with_stripped_broker_env_and
     let server = MockQuantVibeServer::start().await;
     let cfg = make_deterministic_config(server.base_url());
     let client = QuantVibeClient::new(&cfg.api_base_url, Some("qv_test_mock_token".into())).unwrap();
-    let broker = PaperSimBroker::new(10_000.0, None).unwrap();
+    let broker = TestBroker::new(10_000.0, None).unwrap();
 
     let dir = test_cache_dir();
     let stub_script = dir.join("fake-codex.sh");
@@ -2326,8 +2278,9 @@ velocity_ledger_path: "{}"
     );
     fs::write(&cfg_path, cfg_body).unwrap();
 
-    // 1. `quant-agent run --once --dry-run` works with PaperSim preview and zero Alpaca keys
-    let dry_out = tokio::process::Command::new(bin)
+    // 1. `quant-agent run --once --dry-run` runs read-only against the configured Alpaca paper
+    //    broker without submitting any orders, and fails closed when Alpaca creds are missing.
+    let dry_missing_out = tokio::process::Command::new(bin)
         .arg("run")
         .arg("--once")
         .arg("--dry-run")
@@ -2341,13 +2294,39 @@ velocity_ledger_path: "{}"
         .await
         .unwrap();
     assert!(
+        !dry_missing_out.status.success(),
+        "run --once --dry-run without broker credentials must fail closed"
+    );
+
+    let dry_out = tokio::process::Command::new(bin)
+        .arg("run")
+        .arg("--once")
+        .arg("--dry-run")
+        .arg("--no-telemetry")
+        .arg("--config")
+        .arg(&cfg_path)
+        .env_remove("OPENAI_API_KEY")
+        .env("ALPACA_API_KEY", "PKMOCKKEY1234567890")
+        .env("ALPACA_SECRET_KEY", "MOCK_ALPACA_SECRET_999")
+        .env("ALPACA_BASE_URL", alpaca_server.base_url())
+        .output()
+        .await
+        .unwrap();
+    assert!(
         dry_out.status.success(),
         "run --once --dry-run failed: stderr={}",
         String::from_utf8_lossy(&dry_out.stderr)
     );
     let dry_json: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
-    assert_eq!(dry_json["broker"], "paper_sim");
+    assert_eq!(dry_json["broker"], "alpaca_paper");
     assert_eq!(dry_json["dry_run"], true);
+    assert!(
+        !alpaca_server
+            .recorded()
+            .iter()
+            .any(|r| r.method == "POST" && r.path.starts_with("/v2/orders")),
+        "--dry-run must never submit orders to the real broker"
+    );
 
     // 2. `quant-agent doctor` passes when real/mock Alpaca credentials + QuantVibe API are valid
     let doc_out = tokio::process::Command::new(bin)
@@ -2542,7 +2521,7 @@ async fn openai_compatible_e2e_handles_quirky_llm_json_telemetry_and_response_fo
 
     let client = QuantVibeClient::new(&cfg.api_base_url, Some("qv_test_llm_e2e_12345".into()))
         .unwrap();
-    let broker = PaperSimBroker::new(10_000.0, None).unwrap();
+    let broker = TestBroker::new(10_000.0, None).unwrap();
     let adapter =
         OpenAiCompatibleAdapter::new(&cfg.openai_base_url, &cfg.openai_model, "sk-test-mock-key")
             .unwrap();
@@ -2648,7 +2627,7 @@ async fn telemetry_cited_metrics_strips_accounting_fields_and_fetches_traded_sym
 
     let client =
         QuantVibeClient::new(&cfg.api_base_url, Some("qv_test_multisym_12345".into())).unwrap();
-    let broker = PaperSimBroker::new(10_000.0, None).unwrap();
+    let broker = TestBroker::new(10_000.0, None).unwrap();
 
     let summary = run_once_cycle(
         &cfg,
@@ -2686,7 +2665,7 @@ async fn telemetry_cited_metrics_strips_accounting_fields_and_fetches_traded_sym
 
 #[tokio::test]
 async fn bug1_regression_no_paper_sim_fallback_and_fail_closed_alpaca_enforcement() {
-    // 1. Direct build_broker_from_config checks (missing creds + explicit paper_sim)
+    // 1. Direct build_broker_from_config checks (missing creds fail closed for both normal and --dry-run)
     {
         let _guard = env_lock().lock().await;
         let _scoped = ScopedEnv::set(&[("ALPACA_API_KEY", ""), ("ALPACA_SECRET_KEY", "")]);
@@ -2697,6 +2676,17 @@ async fn bug1_regression_no_paper_sim_fallback_and_fail_closed_alpaca_enforcemen
             .err()
             .expect("omitted broker without Alpaca creds must fail closed");
         assert!(matches!(err_missing_omitted, BrokerError::MissingCredentials(_)));
+
+        let err_missing_dry_run = build_broker_from_config(
+            &cfg,
+            CycleOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .err()
+        .expect("omitted broker without Alpaca creds must fail closed even under --dry-run");
+        assert!(matches!(err_missing_dry_run, BrokerError::MissingCredentials(_)));
 
         cfg.broker = Some(BrokerKind::Alpaca);
         let err_missing_alpaca = build_broker_from_config(&cfg, CycleOptions::default())
@@ -2713,13 +2703,8 @@ async fn bug1_regression_no_paper_sim_fallback_and_fail_closed_alpaca_enforcemen
         ]);
 
         let mut cfg = make_deterministic_config("http://127.0.0.1:1".into());
-        cfg.broker = Some(BrokerKind::PaperSim);
-        let err_papersim = build_broker_from_config(&cfg, CycleOptions::default())
-            .err()
-            .expect("explicit paper_sim outside --dry-run must fail closed");
-        assert!(matches!(err_papersim, BrokerError::PaperSimDisallowed(_)));
-
-        // --dry-run explicitly allows PaperSim preview
+        cfg.broker = Some(BrokerKind::Alpaca);
+        // --dry-run uses the real configured Alpaca paper broker (never a local simulator)
         let dry_broker = build_broker_from_config(
             &cfg,
             CycleOptions {
@@ -2727,11 +2712,12 @@ async fn bug1_regression_no_paper_sim_fallback_and_fail_closed_alpaca_enforcemen
                 ..Default::default()
             },
         )
-        .expect("paper_sim is allowed under --dry-run");
-        assert_eq!(dry_broker.name(), "paper_sim");
+        .expect("alpaca broker is used under --dry-run when credentials are configured");
+        assert_eq!(dry_broker.name(), "alpaca_paper");
+        assert!(!dry_broker.is_simulated());
     }
 
-    // 2. Subprocess CLI tests for run, daemon, and doctor fail closed (exit non-zero)
+    // 2. Subprocess CLI tests for run, run --dry-run, daemon, and doctor fail closed (exit non-zero)
     let bin = env!("CARGO_BIN_EXE_quant-agent");
     let alpaca_server = MockAlpacaServer::start().await;
     let dir = test_cache_dir();
@@ -2788,7 +2774,7 @@ broker: "paper_sim"
         .unwrap();
     assert!(!daemon_missing.status.success());
 
-    // Explicit broker: "paper_sim" in run & daemon (even with Alpaca keys present) -> non-zero
+    // Explicit broker: "paper_sim" in run, run --dry-run & daemon -> rejected at config parse time
     let run_papersim = tokio::process::Command::new(bin)
         .args(["run", "--once", "--config"])
         .arg(&cfg_paper_sim)
@@ -2798,7 +2784,20 @@ broker: "paper_sim"
         .await
         .unwrap();
     assert!(!run_papersim.status.success());
-    assert!(String::from_utf8_lossy(&run_papersim.stderr).contains("paper_sim"));
+    assert!(String::from_utf8_lossy(&run_papersim.stderr)
+        .contains("unsupported broker; local paper_sim was removed"));
+
+    let dry_run_papersim = tokio::process::Command::new(bin)
+        .args(["run", "--once", "--dry-run", "--config"])
+        .arg(&cfg_paper_sim)
+        .env("ALPACA_API_KEY", "PKMOCKKEY1234567890")
+        .env("ALPACA_SECRET_KEY", "MOCK_ALPACA_SECRET_999")
+        .output()
+        .await
+        .unwrap();
+    assert!(!dry_run_papersim.status.success());
+    assert!(String::from_utf8_lossy(&dry_run_papersim.stderr)
+        .contains("unsupported broker; local paper_sim was removed"));
 
     let daemon_papersim = tokio::process::Command::new(bin)
         .args(["daemon", "--config"])
@@ -3734,7 +3733,7 @@ async fn p0_6_dexter_blocks_empty_unknown_expired_and_nan_cited_metrics_e2e() {
 
     for (label, cited, force_expired) in cases {
         server.overrides.lock().unwrap().force_expired_gt = force_expired;
-        let broker = PaperSimBroker::new(10_000.0, None).unwrap();
+        let broker = TestBroker::new(10_000.0, None).unwrap();
         let adapter = CustomCitedAdapter { cited };
         let summary = run_once_cycle(
             &cfg,
@@ -3762,11 +3761,11 @@ async fn p0_6_dexter_blocks_empty_unknown_expired_and_nan_cited_metrics_e2e() {
 }
 
 #[tokio::test]
-async fn p0_7_paper_sim_blocks_telemetry_to_non_loopback_endpoint() {
+async fn p0_7_simulated_broker_blocks_telemetry_to_non_loopback_endpoint() {
     let mut cfg = make_deterministic_config("https://api.quantvibe.app".into());
     cfg.push_telemetry = true;
     let client = QuantVibeClient::new(&cfg.api_base_url, Some("qv_test_mock_token".into())).unwrap();
-    let broker = PaperSimBroker::new(10_000.0, None).unwrap();
+    let broker = TestBroker::new(10_000.0, None).unwrap();
     let adapter = DeterministicAdapter::new();
 
     let res = run_once_cycle(
@@ -3952,7 +3951,7 @@ async fn p0_9_p0_10_p0_11_live_account_health_clock_asset_preflight_and_kill_swi
     fs::write(&ks_file, "emergency halt").unwrap();
     let mut ks_cfg = cfg.clone();
     ks_cfg.kill_switch_file = Some(ks_file.to_string_lossy().to_string());
-    let ks_broker = PaperSimBroker::new(50_000.0, None).unwrap();
+    let ks_broker = TestBroker::new(50_000.0, None).unwrap();
     let s_ks = run_once_cycle(
         &ks_cfg,
         &client,
@@ -4193,7 +4192,7 @@ async fn protocol_per_order_intent_commit_sha256_candlestick_params_and_no_redir
         &[],
     )
     .unwrap();
-    let broker = PaperSimBroker::new(50_000.0, None).unwrap();
+    let broker = TestBroker::new(50_000.0, None).unwrap();
 
     // 1. Multi-order cycle produces TWO distinct per-order intent commits matching server SHA256(agent|SYM|SIDE|nonce)
     let summary = run_once_cycle(
@@ -4421,7 +4420,7 @@ async fn p1_1_p1_4_p1_5_p1_7_partial_fill_canceled_fill_dlp_40char_template_clam
     let dlp_res = {
         let _guard = env_lock().lock().await;
         let _scoped = ScopedEnv::set(&[("ALPACA_SECRET_KEY", raw_40_secret)]);
-        let sim_broker = PaperSimBroker::new(10_000.0, None).unwrap();
+        let sim_broker = TestBroker::new(10_000.0, None).unwrap();
         run_once_cycle(
             &cfg,
             &client,
@@ -5346,7 +5345,7 @@ trade_permission_policy {{
 #[tokio::test]
 async fn cloud_subscriber_telemetry_opt_out_fails_closed_and_pushes_complete_account_metrics() {
     let quantvibe = MockQuantVibeServer::start().await;
-    let sim = PaperSimBroker::new(100_000.0, None).unwrap();
+    let sim = TestBroker::new(100_000.0, None).unwrap();
 
     let cloud_client = QuantVibeClient::new_with_policy(
         quantvibe.base_url(),
@@ -5368,7 +5367,7 @@ async fn cloud_subscriber_telemetry_opt_out_fails_closed_and_pushes_complete_acc
         openai_base_url: String::new(),
         openai_model: String::new(),
         symbols: vec!["NVDA".into()],
-        broker: Some(BrokerKind::PaperSim),
+        broker: Some(BrokerKind::Alpaca),
         ..AgentConfig::default()
     };
 
@@ -5512,7 +5511,7 @@ async fn handles_402_intel_subscription_required_cleanly_without_retries() {
         &[],
     )
     .unwrap();
-    let sim = PaperSimBroker::new(100_000.0, None).unwrap();
+    let sim = TestBroker::new(100_000.0, None).unwrap();
     let cfg = AgentConfig {
         agent_id: "intel-402-agent".into(),
         template_slug: "system-value-core-quant".into(),
@@ -5524,7 +5523,7 @@ async fn handles_402_intel_subscription_required_cleanly_without_retries() {
         openai_base_url: String::new(),
         openai_model: String::new(),
         symbols: vec!["NVDA".into(), "SPY".into()],
-        broker: Some(BrokerKind::PaperSim),
+        broker: Some(BrokerKind::Alpaca),
         ..AgentConfig::default()
     };
 
@@ -5826,7 +5825,7 @@ async fn agent_swarm_protobuf_orchestrator_end_to_end_and_doctor_probe() {
     .unwrap()
     .with_poll_interval(std::time::Duration::from_millis(10));
 
-    let sim = PaperSimBroker::new(100_000.0, None).unwrap();
+    let sim = TestBroker::new(100_000.0, None).unwrap();
     let client = QuantVibeClient::new_with_policy(
         quantvibe.base_url(),
         Some("qv_test_mock_token".into()),
@@ -5847,7 +5846,7 @@ async fn agent_swarm_protobuf_orchestrator_end_to_end_and_doctor_probe() {
         openai_base_url: String::new(),
         openai_model: String::new(),
         symbols: vec!["NVDA".into()],
-        broker: Some(BrokerKind::PaperSim),
+        broker: Some(BrokerKind::Alpaca),
         ..AgentConfig::default()
     };
 

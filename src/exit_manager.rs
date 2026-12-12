@@ -1834,7 +1834,7 @@ mod tests {
             })
             .unwrap();
 
-        let broker = crate::broker::paper_sim::PaperSimBroker::new(50_000.0, None).unwrap();
+        let broker = crate::broker::test_broker::MockBroker::new(50_000.0);
         let snap = AccountSnapshot {
             equity_nav: FixedDecimal::from_i64(50_000).unwrap(),
             cash: FixedDecimal::from_i64(48_000).unwrap(),
@@ -1917,8 +1917,7 @@ mod tests {
             now.clone(),
             now.clone(),
         );
-        let broker = crate::broker::paper_sim::PaperSimBroker::new(50_000.0, None)
-            .unwrap()
+        let broker = crate::broker::test_broker::MockBroker::new(50_000.0)
             .with_market_clock(ah_clock);
         let entry_ord = OrderIntent {
             client_order_id: "cid-fill-sl-only".to_string(),
@@ -1944,14 +1943,14 @@ mod tests {
         broker
             .submit_order(&entry_ord, Some(FixedDecimal::from_i64(200).unwrap()))
             .await
-            .expect("after-hours entry fill should succeed on PaperSimBroker");
+            .expect("after-hours entry fill should succeed on MockBroker");
         let policy = RiskPolicy::default();
         let ev = OrderFillCallbackEvent {
             fill_id: "fill-ah-sl-1".to_string(),
             order_id: "ent-fill-sl-only".to_string(),
             client_order_id: "cid-fill-sl-only".to_string(),
             parent_order_id: None,
-            plugin_id: "papersim".to_string(),
+            plugin_id: "mock".to_string(),
             symbol: "AAPL".to_string(),
             asset_type: "equity".to_string(),
             side: "buy".to_string(),

@@ -692,7 +692,7 @@ async fn wash_sale_cooldown_recovers_from_broker_fills_after_local_state_db_wipe
         agent_id: "ag-ws-wipe".into(),
         template_slug: "system-short-term-alpha".into(),
         execution_env: ExecutionEnv::Paper,
-        broker: Some(BrokerKind::PaperSim),
+        broker: Some(BrokerKind::Alpaca),
         symbols: vec!["NVDA".into()],
         velocity_ledger_path: Some(dir.path().join("vel.json").to_string_lossy().into_owned()),
         approval_queue_path: Some(dir.path().join("appr.json").to_string_lossy().into_owned()),

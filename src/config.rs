@@ -218,7 +218,6 @@ impl fmt::Display for ExecutionEnv {
 pub enum BrokerKind {
     Alpaca,
     TradeGateway,
-    PaperSim,
 }
 
 impl BrokerKind {
@@ -226,7 +225,6 @@ impl BrokerKind {
         match self {
             Self::Alpaca => "alpaca",
             Self::TradeGateway => "trade_gateway",
-            Self::PaperSim => "paper_sim",
         }
     }
 
@@ -234,9 +232,12 @@ impl BrokerKind {
         match s.trim().to_ascii_lowercase().as_str() {
             "alpaca" => Ok(Self::Alpaca),
             "trade_gateway" | "trade-gateway" | "gateway" => Ok(Self::TradeGateway),
-            "paper_sim" | "paper-sim" | "sim" => Ok(Self::PaperSim),
+            "paper_sim" | "paper-sim" | "sim" => Err(
+                "unsupported broker; local paper_sim was removed — configure a broker paper/live account via alpaca or trade_gateway"
+                    .to_string(),
+            ),
             other => Err(format!(
-                "unsupported broker `{other}`; expected alpaca, trade_gateway, or paper_sim"
+                "unsupported broker `{other}`; expected alpaca or trade_gateway"
             )),
         }
     }
@@ -328,7 +329,7 @@ pub struct AgentConfig {
     pub strategy_file: Option<String>,
     pub push_telemetry: bool,
     pub commit_intents: bool,
-    /// Explicit broker backend (`"alpaca"` default; `"trade_gateway"` for external Trade API Gateway; `"paper_sim"` allowed strictly for `--dry-run` / tests).
+    /// Explicit broker backend (`"alpaca"` default; `"trade_gateway"` for external Trade API Gateway).
     pub broker: Option<BrokerKind>,
     /// External Trade API Gateway base URL (used when `broker == Some(BrokerKind::TradeGateway)`).
     pub trade_gateway_url: Option<String>,
@@ -355,7 +356,6 @@ pub struct AgentConfig {
     /// Optional user-defined custom system prompt override or addendum (zero secrets).
     pub custom_system_prompt: Option<String>,
     pub starting_cash_usd: f64,
-    pub paper_sim_state_path: Option<String>,
     pub mcp_external_bind: String,
     pub swarm_endpoint: Option<String>,
     pub swarm_harness: Option<String>,
@@ -446,7 +446,6 @@ impl fmt::Debug for AgentConfig {
                 &self.custom_system_prompt.as_ref().map(String::len),
             )
             .field("starting_cash_usd", &self.starting_cash_usd)
-            .field("paper_sim_state_path", &self.paper_sim_state_path)
             .field("mcp_external_bind", &self.mcp_external_bind)
             .field("swarm_endpoint", &self.swarm_endpoint)
             .field("swarm_harness", &self.swarm_harness)
@@ -501,7 +500,6 @@ impl Default for AgentConfig {
             enabled_prompt_modules: Vec::new(),
             custom_system_prompt: None,
             starting_cash_usd: DEFAULT_STARTING_CASH_USD,
-            paper_sim_state_path: None,
             mcp_external_bind: DEFAULT_MCP_EXTERNAL_BIND.to_string(),
             swarm_endpoint: None,
             swarm_harness: None,
@@ -547,25 +545,9 @@ impl AgentConfig {
         Self::normalize_template_slug(&self.template_slug)
     }
 
-    /// Resolves effective broker selection:
-    /// - When `dry_run == false`: NEVER silently falls back to `PaperSim`. Defaults to `Alpaca`,
-    ///   and preserves explicit `PaperSim` so runtime callers fail closed explicitly.
-    /// - When `dry_run == true`: uses `PaperSim` if explicitly configured or when Alpaca
-    ///   credentials are absent; uses `Alpaca` (read-only preview) when credentials are present.
-    pub fn effective_broker(&self, dry_run: bool, has_alpaca_creds: bool) -> BrokerKind {
-        if dry_run {
-            return match self.broker {
-                Some(BrokerKind::PaperSim) => BrokerKind::PaperSim,
-                Some(BrokerKind::TradeGateway) => BrokerKind::TradeGateway,
-                None | Some(BrokerKind::Alpaca) => {
-                    if has_alpaca_creds {
-                        BrokerKind::Alpaca
-                    } else {
-                        BrokerKind::PaperSim
-                    }
-                }
-            };
-        }
+    /// Resolves effective real broker selection (`alpaca` default or `trade_gateway`).
+    /// Both normal execution and `--dry-run` always connect to a real broker paper/live account.
+    pub fn effective_broker(&self, _dry_run: bool, _has_alpaca_creds: bool) -> BrokerKind {
         self.broker.unwrap_or(BrokerKind::Alpaca)
     }
 
@@ -713,10 +695,6 @@ impl AgentConfig {
                     cfg.custom_system_prompt = if s.trim().is_empty() { None } else { Some(s) };
                 }
                 "starting_cash_usd" => cfg.starting_cash_usd = value.expect_f64(&key)?,
-                "paper_sim_state_path" => {
-                    let s = value.expect_string(&key)?;
-                    cfg.paper_sim_state_path = if s.trim().is_empty() { None } else { Some(s) };
-                }
                 "mcp_external_bind" => {
                     let s = value.expect_string(&key)?;
                     if !s.trim().is_empty() {
@@ -2839,7 +2817,8 @@ mod tests {
             benchmark_symbol: "spy"
             push_telemetry: true
             commit_intents: true
-            broker: "paper_sim"
+            broker: "trade_gateway"
+            trade_gateway_url: "http://127.0.0.1:8788"
             starting_cash_usd: 25000.5
             mcp_external_bind: "127.0.0.1:8790"
             max_single_position_pct: 0.15
@@ -2873,7 +2852,7 @@ mod tests {
         assert!(cfg.openai_model.is_empty());
         assert_eq!(cfg.symbols, vec!["NVDA", "AAPL", "MSFT"]);
         assert_eq!(cfg.benchmark_symbol, "SPY");
-        assert_eq!(cfg.broker, Some(BrokerKind::PaperSim));
+        assert_eq!(cfg.broker, Some(BrokerKind::TradeGateway));
         assert!((cfg.starting_cash_usd - 25000.5).abs() < 1e-9);
         assert_eq!(cfg.risk_overrides.max_single_position_pct, Some(0.15));
         assert_eq!(cfg.risk_overrides.max_orders_per_cycle, Some(3));
@@ -3007,17 +2986,17 @@ mod tests {
         env.insert("QUANTVIBE_ADAPTER".into(), "deterministic".into());
         env.insert("QUANTVIBE_PUSH_TELEMETRY".into(), "0".into());
         env.insert("QUANTVIBE_INTERVAL_SECONDS".into(), "600".into());
-        env.insert("QUANT_AGENT_BROKER".into(), "paper_sim".into());
+        env.insert("QUANT_AGENT_BROKER".into(), "trade_gateway".into());
         cfg.apply_env_map(&env).unwrap();
         assert_eq!(cfg.agent_id, "env-agent");
         assert_eq!(cfg.adapter, AdapterKind::Deterministic);
         assert!(!cfg.push_telemetry);
         assert_eq!(cfg.interval_seconds, 600);
-        assert_eq!(cfg.broker, Some(BrokerKind::PaperSim));
+        assert_eq!(cfg.broker, Some(BrokerKind::TradeGateway));
     }
 
     #[test]
-    fn broker_defaults_to_alpaca_and_never_falls_back_to_paper_sim_outside_dry_run() {
+    fn broker_defaults_to_alpaca_and_rejects_removed_local_sim() {
         let cfg = AgentConfig::parse_txtpb(
             r#"
             agent_id: "alpaca-default"
@@ -3029,12 +3008,26 @@ mod tests {
         assert_eq!(cfg.broker, Some(BrokerKind::Alpaca));
         assert_eq!(cfg.effective_broker(false, false), BrokerKind::Alpaca);
         assert_eq!(cfg.effective_broker(false, true), BrokerKind::Alpaca);
-        assert_eq!(cfg.effective_broker(true, false), BrokerKind::PaperSim);
+        assert_eq!(cfg.effective_broker(true, false), BrokerKind::Alpaca);
         assert_eq!(cfg.effective_broker(true, true), BrokerKind::Alpaca);
 
         let mut omitted = cfg.clone();
         omitted.broker = None;
         assert_eq!(omitted.effective_broker(false, false), BrokerKind::Alpaca);
+        assert_eq!(omitted.effective_broker(true, false), BrokerKind::Alpaca);
+
+        for removed in ["paper_sim", "paper-sim", "sim"] {
+            let err = BrokerKind::parse(removed).unwrap_err();
+            assert!(
+                err.contains("unsupported broker; local paper_sim was removed"),
+                "unexpected error for {removed}: {err}"
+            );
+            let txt = format!("agent_id: \"bad\"\nbroker: \"{removed}\"\n");
+            assert!(matches!(
+                AgentConfig::parse_txtpb(&txt),
+                Err(ConfigError::InvalidField { .. })
+            ));
+        }
     }
 
     #[test]
