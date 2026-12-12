@@ -4,29 +4,37 @@ use crate::broker::{
 };
 use crate::config::ExecutionEnv;
 use crate::decimal::FixedDecimal;
-use crate::dlp::redact_secrets;
 use crate::permission::{
     infer_us_market_session_with_mode, resolve_effective_schedule_mode, MarketSession, ScheduleMode,
 };
-use crate::risk::{AccountSnapshot, AssetType, OrderIntent, OrderSide, OrderType, PositionSnapshot};
+use crate::risk::{
+    AccountSnapshot, AssetType, OrderIntent, OrderSide, OrderType, PositionSnapshot,
+};
 use crate::symbols::{canonicalize_symbol, to_alpaca_symbol};
+use alpaca_markets::{
+    is_real_alpaca_host, validate_key_prefix, validate_trading_url_parsed, Account, AlpacaClient,
+    AlpacaClientConfig, AlpacaCredentials, AlpacaEnvironment, AlpacaError, Asset, AssetClass,
+    CreateOrderRequest, ListFillActivitiesParams, ListOrdersParams, Order,
+    OrderClass as WireOrderClass, OrderSide as WireOrderSide, OrderType as WireOrderType,
+    QueryOrderStatus, StopLossSpec, TakeProfitSpec, TimeInForce,
+};
 use async_trait::async_trait;
-use chrono::Utc;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE, RETRY_AFTER};
-use reqwest::StatusCode;
-use serde::{Deserialize, Deserializer, Serialize};
+use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt;
+use std::future::Future;
 use std::time::Duration;
 use tokio::sync::Mutex;
 use url::{Host, Url};
 
-pub const ALPACA_PAPER_BASE_URL: &str = "https://paper-api.alpaca.markets";
-pub const ALPACA_LIVE_BASE_URL: &str = "https://api.alpaca.markets";
-pub const ALPACA_DATA_BASE_URL: &str = "https://data.alpaca.markets";
+pub use alpaca_markets::{ALPACA_DATA_BASE_URL, ALPACA_LIVE_BASE_URL, ALPACA_PAPER_BASE_URL};
+
+/// Canonical Alpaca Trading API v2 order payload re-exported from `alpaca-markets`.
+pub type AlpacaOrderResponse = Order;
+
 const MAX_SYNCED_FILL_CACHE: usize = 2000;
 const MAX_ORDER_PAGES: usize = 5;
-const ORDER_PAGE_LIMIT: usize = 500;
+const ORDER_PAGE_LIMIT: u16 = 500;
 const DEFAULT_MAX_RETRIES: usize = 3;
 const DEFAULT_INITIAL_BACKOFF_MS: u64 = 250;
 const MAX_BACKOFF_MS: u64 = 5_000;
@@ -69,6 +77,14 @@ pub fn resolve_alpaca_endpoint(
     }
 }
 
+fn alpaca_env(is_live: bool) -> AlpacaEnvironment {
+    if is_live {
+        AlpacaEnvironment::Live
+    } else {
+        AlpacaEnvironment::Paper
+    }
+}
+
 fn is_strict_loopback(url: &Url) -> bool {
     match url.host() {
         Some(Host::Ipv4(ip)) => ip.is_loopback(),
@@ -78,34 +94,15 @@ fn is_strict_loopback(url: &Url) -> bool {
     }
 }
 
-fn is_real_alpaca_host(base_url: &str) -> bool {
-    Url::parse(base_url).ok().is_some_and(|u| {
-        u.host_str().is_some_and(|h| {
-            h.eq_ignore_ascii_case("api.alpaca.markets")
-                || h.eq_ignore_ascii_case("paper-api.alpaca.markets")
-        })
-    })
-}
-
 /// Strictly validates Alpaca API key prefix (`PK*` paper vs `AK*` live).
 pub fn validate_alpaca_key_prefix(api_key: &str, is_live: bool) -> Result<(), BrokerError> {
-    let upper = api_key.trim().to_ascii_uppercase();
-    if !is_live && upper.starts_with("AK") {
-        return Err(BrokerError::MissingCredentials(
-            "refusing live Alpaca key (AK...) in paper mode".into(),
-        ));
-    }
-    if is_live && upper.starts_with("PK") {
-        return Err(BrokerError::MissingCredentials(
-            "refusing paper Alpaca key (PK...) in live mode".into(),
-        ));
-    }
-    Ok(())
+    validate_key_prefix(api_key, alpaca_env(is_live))
+        .map_err(|e| BrokerError::MissingCredentials(e.to_string()))
 }
 
-/// Resolves and strictly validates the Alpaca API endpoint using `url::Url::parse`.
-/// Rejects userinfo (`@`), trailing dots, query/fragment/custom paths, non-443 HTTPS ports,
-/// and arbitrary hosts: allows ONLY `https://api.alpaca.markets` in live and ONLY
+/// Resolves and strictly validates the Alpaca API endpoint using `alpaca-markets`:
+/// rejects userinfo (`@`), trailing dots, query/fragment/custom paths, non-443 HTTPS ports,
+/// and arbitrary hosts; allows ONLY `https://api.alpaca.markets` in live and ONLY
 /// `https://paper-api.alpaca.markets` or strict loopback `http://` in paper.
 pub fn resolve_alpaca_endpoint_with_base_override(
     execution_env: ExecutionEnv,
@@ -125,68 +122,75 @@ pub fn resolve_alpaca_endpoint_with_base_override(
     };
 
     let clean = raw.trim_end_matches('/');
-    let parsed = Url::parse(clean).map_err(|e| {
-        BrokerError::LiveSafetyGateBlocked(format!(
-            "malformed ALPACA_BASE_URL: {}",
-            redact_secrets(&e.to_string(), &[])
-        ))
-    })?;
+    let parsed = validate_trading_url_parsed(clean, alpaca_env(is_live), !is_live)
+        .map_err(|e| BrokerError::LiveSafetyGateBlocked(e.to_string()))?;
 
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(BrokerError::LiveSafetyGateBlocked(
-            "ALPACA_BASE_URL must not embed userinfo credentials (`@`)".into(),
-        ));
-    }
-    if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err(BrokerError::LiveSafetyGateBlocked(
-            "ALPACA_BASE_URL must not contain query or fragment".into(),
-        ));
-    }
-
-    let scheme = parsed.scheme().to_ascii_lowercase();
-    let Some(host_str) = parsed.host_str() else {
-        return Err(BrokerError::LiveSafetyGateBlocked(
-            "ALPACA_BASE_URL missing host".into(),
-        ));
-    };
-    let host_lower = host_str.to_ascii_lowercase();
-    if host_lower.ends_with('.') {
-        return Err(BrokerError::LiveSafetyGateBlocked(
-            "ALPACA_BASE_URL host must not end with a trailing dot".into(),
-        ));
-    }
     let path = parsed.path().trim_end_matches('/');
     if !path.is_empty() {
         return Err(BrokerError::LiveSafetyGateBlocked(format!(
             "ALPACA_BASE_URL must not contain a custom path prefix (`{path}`)"
         )));
     }
+    if parsed.scheme().eq_ignore_ascii_case("https") {
+        let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+        return Ok((format!("https://{host}"), is_live));
+    }
+    Ok((clean.to_string(), false))
+}
 
-    let expected_host = if is_live {
-        "api.alpaca.markets"
-    } else {
-        "paper-api.alpaca.markets"
-    };
+fn parse_http_status_from_msg(msg: &str) -> Option<u16> {
+    let rest = msg.trim_start().strip_prefix("HTTP ")?;
+    let digits = rest.split_whitespace().next()?;
+    digits.parse::<u16>().ok()
+}
 
-    if scheme == "https" && host_lower == expected_host {
-        if let Some(port) = parsed.port() {
-            if port != 443 {
-                return Err(BrokerError::LiveSafetyGateBlocked(format!(
-                    "unexpected port {port} for Alpaca HTTPS endpoint"
-                )));
+fn map_alpaca_error(err: AlpacaError) -> BrokerError {
+    match err {
+        AlpacaError::LiveExecutionLocked(m) | AlpacaError::InvalidEndpoint(m) => {
+            BrokerError::LiveSafetyGateBlocked(m)
+        }
+        AlpacaError::Auth(m) => {
+            if let Some(status) = parse_http_status_from_msg(&m) {
+                BrokerError::HttpStatus { status, body: m }
+            } else {
+                BrokerError::MissingCredentials(m)
             }
         }
-        return Ok((format!("https://{expected_host}"), is_live));
+        AlpacaError::NotFound(m) => BrokerError::HttpStatus {
+            status: 404,
+            body: m,
+        },
+        AlpacaError::RateLimited { message, .. } => BrokerError::HttpStatus {
+            status: 429,
+            body: message,
+        },
+        AlpacaError::OrderRejected { status, message } => BrokerError::HttpStatus {
+            status,
+            body: message,
+        },
+        AlpacaError::Validation(m) | AlpacaError::Parse(m) => BrokerError::OrderRejected(m),
+        AlpacaError::Http(m) => {
+            if let Some(status) = parse_http_status_from_msg(&m) {
+                BrokerError::HttpStatus { status, body: m }
+            } else {
+                BrokerError::Io(std::io::Error::other(m))
+            }
+        }
     }
+}
 
-    if !is_live && scheme == "http" && is_strict_loopback(&parsed) {
-        return Ok((clean.to_string(), false));
+fn is_retryable_alpaca_error(err: &AlpacaError) -> (bool, Option<u64>) {
+    match err {
+        AlpacaError::RateLimited {
+            retry_after_secs, ..
+        } => (true, *retry_after_secs),
+        AlpacaError::Http(msg) => match parse_http_status_from_msg(msg) {
+            Some(status) => (status >= 500 || status == 429, None),
+            // Transport / connection error without HTTP status
+            None => (true, None),
+        },
+        _ => (false, None),
     }
-
-    Err(BrokerError::LiveSafetyGateBlocked(format!(
-        "untrusted or mismatched ALPACA_BASE_URL for {} mode (scheme={scheme:?}, host={host_lower:?}; expected https://{expected_host})",
-        if is_live { "live" } else { "paper" }
-    )))
 }
 
 #[derive(Default)]
@@ -214,14 +218,13 @@ impl SyncedFillCache {
     }
 }
 
-/// Strictly local Alpaca execution broker.
-/// Credentials are private fields never exposed to adapters or `QuantVibeClient`.
+/// Strictly local Alpaca execution broker backed by `alpaca-markets::AlpacaClient`.
+/// Credentials are kept inside `AlpacaClient` and never exposed to adapters or `QuantVibeClient`.
 pub struct AlpacaBroker {
-    api_key: String,
-    secret_key: String,
+    client: AlpacaClient,
     base_url: String,
     is_live: bool,
-    http: reqwest::Client,
+    has_data_endpoint: bool,
     synced_fill_ids: Mutex<SyncedFillCache>,
     max_retries: usize,
     initial_backoff_ms: u64,
@@ -290,18 +293,32 @@ impl AlpacaBroker {
             ));
         }
         validate_alpaca_key_prefix(&api_key, is_live)?;
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent(format!("quant-agent/{}", env!("CARGO_PKG_VERSION")))
-            .build()?;
+        let env = alpaca_env(is_live);
+        let creds = AlpacaCredentials::new(env, api_key, secret_key)
+            .map_err(|e| BrokerError::MissingCredentials(e.to_string()))?;
+
+        let clean_base = base_url.trim().trim_end_matches('/').to_string();
+        let is_loopback = Url::parse(&clean_base)
+            .ok()
+            .is_some_and(|u| u.scheme().eq_ignore_ascii_case("http") && is_strict_loopback(&u));
+        let real_host = is_real_alpaca_host(&clean_base);
+
+        let mut cfg = AlpacaClientConfig::for_environment(env, creds, is_live);
+        cfg.connect_timeout = Duration::from_secs(10);
+        cfg.request_timeout = Duration::from_secs(30);
+        if is_loopback {
+            cfg = cfg.with_loopback_urls(clean_base.clone(), clean_base.clone());
+        } else {
+            cfg.trading_base_url = clean_base.clone();
+            cfg.data_base_url = ALPACA_DATA_BASE_URL.to_string();
+        }
+        let client = AlpacaClient::new(cfg).map_err(map_alpaca_error)?;
+
         Ok(Self {
-            api_key: api_key.trim().to_string(),
-            secret_key: secret_key.trim().to_string(),
-            base_url: base_url.trim().trim_end_matches('/').to_string(),
+            client,
+            base_url: clean_base,
             is_live,
-            http,
+            has_data_endpoint: real_host || is_loopback,
             synced_fill_ids: Mutex::new(SyncedFillCache::default()),
             max_retries: DEFAULT_MAX_RETRIES,
             initial_backoff_ms: DEFAULT_INITIAL_BACKOFF_MS,
@@ -328,43 +345,9 @@ impl AlpacaBroker {
         &self.base_url
     }
 
-    /// Resolves the Alpaca Market Data base URL without opening an arbitrary-host SSRF surface:
-    /// real Alpaca hosts map strictly to `https://data.alpaca.markets`, while loopback test mocks
-    /// resolve to `self.base_url`.
-    fn data_base_url(&self) -> Option<&str> {
-        if is_real_alpaca_host(&self.base_url) {
-            Some(ALPACA_DATA_BASE_URL)
-        } else if Url::parse(&self.base_url).ok().is_some_and(|u| is_strict_loopback(&u)) {
-            Some(&self.base_url)
-        } else {
-            None
-        }
-    }
-
-    fn auth_headers(&self) -> Result<HeaderMap, BrokerError> {
-        let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        let mut key_val = HeaderValue::from_str(&self.api_key)
-            .map_err(|e| BrokerError::MissingCredentials(e.to_string()))?;
-        key_val.set_sensitive(true);
-        headers.insert(HeaderName::from_static("apca-api-key-id"), key_val);
-
-        let mut sec_val = HeaderValue::from_str(&self.secret_key)
-            .map_err(|e| BrokerError::MissingCredentials(e.to_string()))?;
-        sec_val.set_sensitive(true);
-        headers.insert(HeaderName::from_static("apca-api-secret-key"), sec_val);
-        Ok(headers)
-    }
-
-    fn redact_body(&self, body: &str) -> String {
-        redact_secrets(body, &[&self.api_key, &self.secret_key])
-    }
-
-    fn retry_backoff(&self, attempt: usize, retry_after_header: Option<&HeaderValue>) -> Duration {
-        if let Some(hdr) = retry_after_header.and_then(|v| v.to_str().ok()) {
-            if let Ok(secs) = hdr.trim().parse::<u64>() {
-                return Duration::from_millis((secs * 1000).min(MAX_BACKOFF_MS));
-            }
+    fn retry_backoff(&self, attempt: usize, retry_after_secs: Option<u64>) -> Duration {
+        if let Some(secs) = retry_after_secs {
+            return Duration::from_millis(secs.saturating_mul(1000).min(MAX_BACKOFF_MS));
         }
         let ms = self
             .initial_backoff_ms
@@ -373,182 +356,90 @@ impl AlpacaBroker {
         Duration::from_millis(ms)
     }
 
-    /// Idempotent GET with exponential backoff on HTTP 429/5xx and transient transport errors.
-    async fn get_json<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T, BrokerError> {
-        let url = format!("{}{}", self.base_url, path);
+    /// Idempotent retry wrapper for GET calls on HTTP 429/5xx and transient transport errors.
+    async fn retry_get<T, F, Fut>(&self, mut op: F) -> Result<T, BrokerError>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T, AlpacaError>>,
+    {
         let attempts = self.max_retries + 1;
         for attempt in 0..attempts {
-            let headers = self.auth_headers()?;
-            match self.http.get(&url).headers(headers).send().await {
-                Ok(resp) => {
-                    let status = resp.status();
-                    let retry_after = resp.headers().get(RETRY_AFTER).cloned();
-                    let body = resp.text().await.unwrap_or_default();
-                    if status.is_success() {
-                        return Ok(serde_json::from_str(&body)?);
-                    }
-                    let should_retry = attempt + 1 < attempts
-                        && (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error());
-                    if should_retry {
-                        tokio::time::sleep(self.retry_backoff(attempt, retry_after.as_ref())).await;
-                        continue;
-                    }
-                    return Err(BrokerError::HttpStatus {
-                        status: status.as_u16(),
-                        body: self.redact_body(&body),
-                    });
-                }
+            match op().await {
+                Ok(val) => return Ok(val),
                 Err(err) => {
-                    if attempt + 1 < attempts {
-                        tokio::time::sleep(self.retry_backoff(attempt, None)).await;
+                    let (retryable, retry_after) = is_retryable_alpaca_error(&err);
+                    if attempt + 1 < attempts && retryable {
+                        tokio::time::sleep(self.retry_backoff(attempt, retry_after)).await;
                         continue;
                     }
-                    return Err(BrokerError::Transport(err.without_url()));
+                    return Err(map_alpaca_error(err));
                 }
             }
         }
         unreachable!("retry loop always returns")
     }
 
-    async fn post_json<B: Serialize, T: for<'de> Deserialize<'de>>(
-        &self,
-        path: &str,
-        payload: &B,
-    ) -> Result<T, BrokerError> {
-        let url = format!("{}{}", self.base_url, path);
-        let resp = self
-            .http
-            .post(&url)
-            .headers(self.auth_headers()?)
-            .json(payload)
-            .send()
-            .await
-            .map_err(|e| e.without_url())?;
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(BrokerError::HttpStatus {
-                status: status.as_u16(),
-                body: self.redact_body(&body),
-            });
-        }
-        Ok(serde_json::from_str(&body)?)
-    }
-
-    async fn delete_request(&self, path: &str) -> Result<(), BrokerError> {
-        let url = format!("{}{}", self.base_url, path);
-        let resp = self
-            .http
-            .delete(&url)
-            .headers(self.auth_headers()?)
-            .send()
-            .await
-            .map_err(|e| e.without_url())?;
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(BrokerError::HttpStatus {
-                status: status.as_u16(),
-                body: self.redact_body(&body),
-            });
-        }
-        Ok(())
-    }
-
     pub async fn get_order(&self, order_id: &str) -> Result<AlpacaOrderResponse, BrokerError> {
-        self.get_json(&format!("/v2/orders/{}", encode_path_segment(order_id)))
-            .await
+        self.retry_get(|| self.client.get_order(order_id)).await
     }
 
     pub async fn get_order_by_client_order_id(
         &self,
         client_order_id: &str,
     ) -> Result<AlpacaOrderResponse, BrokerError> {
-        self.get_json(&format!(
-            "/v2/orders:by_client_order_id?client_order_id={}",
-            encode_path_segment(client_order_id)
-        ))
-        .await
+        self.retry_get(|| self.client.get_order_by_client_id(client_order_id))
+            .await
     }
 
-    fn verify_account_health(&self, acct: &AlpacaAccountResponse) -> Result<(), BrokerError> {
-        let status_upper = acct.status.trim().to_ascii_uppercase();
-        if status_upper != "ACTIVE" {
-            return Err(BrokerError::AccountUnhealthy(format!(
-                "Alpaca account status is `{}` (must be ACTIVE)",
-                acct.status
-            )));
+    fn verify_account_health(&self, acct: &Account) -> Result<(), BrokerError> {
+        acct.verify_health(alpaca_env(self.is_live), &self.base_url)
+            .map_err(|e| BrokerError::AccountUnhealthy(e.to_string()))?;
+        if acct.transfers_blocked {
+            return Err(BrokerError::AccountUnhealthy(
+                "Alpaca account blocked/suspended (transfers_blocked=true)".into(),
+            ));
         }
-        if acct.account_blocked
-            || acct.trading_blocked
-            || acct.transfers_blocked
-            || acct.trade_suspended_by_user
-        {
-            return Err(BrokerError::AccountUnhealthy(format!(
-                "Alpaca account blocked/suspended (account_blocked={}, trading_blocked={}, transfers_blocked={}, trade_suspended_by_user={})",
-                acct.account_blocked,
-                acct.trading_blocked,
-                acct.transfers_blocked,
-                acct.trade_suspended_by_user
-            )));
-        }
-
-        let acct_num = acct.account_number.trim().to_ascii_uppercase();
-        let real_host = is_real_alpaca_host(&self.base_url);
-        if self.is_live {
-            if acct_num.starts_with("PA") {
-                return Err(BrokerError::AccountUnhealthy(
-                    "live Alpaca broker received a paper account_number (`PA*`); aborting fail-closed"
-                        .into(),
-                ));
-            }
-            if real_host && acct_num.is_empty() {
-                return Err(BrokerError::AccountUnhealthy(
-                    "live Alpaca /v2/account response missing account_number".into(),
-                ));
-            }
-        } else {
-            if !acct_num.is_empty() && !acct_num.starts_with("PA") {
-                return Err(BrokerError::AccountUnhealthy(format!(
-                    "paper Alpaca broker received non-paper account_number `{acct_num}` (expected `PA*`)"
-                )));
-            }
-            if real_host && acct_num.is_empty() {
-                return Err(BrokerError::AccountUnhealthy(
-                    "paper Alpaca /v2/account response missing `PA*` account_number".into(),
-                ));
-            }
+        let acct_num = acct.account_number.trim();
+        if !self.is_live && is_real_alpaca_host(&self.base_url) && acct_num.is_empty() {
+            return Err(BrokerError::AccountUnhealthy(
+                "paper Alpaca /v2/account response missing `PA*` account_number".into(),
+            ));
         }
         Ok(())
     }
 
     async fn fetch_paginated_orders(
         &self,
-        status: &str,
+        status: QueryOrderStatus,
         after: Option<&str>,
-    ) -> Result<Vec<AlpacaOrderResponse>, BrokerError> {
+    ) -> Result<Vec<Order>, BrokerError> {
+        let after_dt: Option<DateTime<Utc>> = after
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc));
+
         let mut all = Vec::new();
         let mut seen_ids: HashSet<String> = HashSet::new();
-        let mut until: Option<String> = None;
+        let mut until: Option<DateTime<Utc>> = None;
 
         for _page in 0..MAX_ORDER_PAGES {
-            let mut path = format!(
-                "/v2/orders?status={status}&limit={ORDER_PAGE_LIMIT}&direction=desc"
-            );
-            if let Some(a) = after.filter(|s| !s.trim().is_empty()) {
-                path.push_str(&format!("&after={}", encode_path_segment(a)));
-            }
-            if let Some(ref u) = until {
-                path.push_str(&format!("&until={}", encode_path_segment(u)));
-            }
-            let batch: Vec<AlpacaOrderResponse> = self.get_json(&path).await?;
+            let params = ListOrdersParams {
+                status,
+                limit: ORDER_PAGE_LIMIT,
+                after: after_dt,
+                until,
+                direction: Some("desc".to_string()),
+                nested: false,
+                symbols: Vec::new(),
+            };
+            let batch = self.retry_get(|| self.client.list_orders(&params)).await?;
             let batch_len = batch.len();
-            let mut last_ts: Option<String> = None;
+            let mut last_ts: Option<DateTime<Utc>> = None;
             let mut new_in_page = 0usize;
 
             for o in batch {
-                let ts = o.created_at.clone().or_else(|| o.submitted_at.clone());
-                if let Some(t) = ts {
+                if let Some(t) = o.created_at.or(o.submitted_at) {
                     last_ts = Some(t);
                 }
                 if seen_ids.insert(o.id.clone()) {
@@ -556,13 +447,13 @@ impl AlpacaBroker {
                     new_in_page += 1;
                 }
             }
-            if batch_len < ORDER_PAGE_LIMIT || new_in_page == 0 {
+            if batch_len < usize::from(ORDER_PAGE_LIMIT) || new_in_page == 0 {
                 break;
             }
             let Some(next_until) = last_ts else {
                 break;
             };
-            if until.as_deref() == Some(next_until.as_str()) {
+            if until == Some(next_until) {
                 break;
             }
             until = Some(next_until);
@@ -575,38 +466,24 @@ impl AlpacaBroker {
         known_order_ids: &HashSet<String>,
         synced_guard: &SyncedFillCache,
     ) -> Result<Vec<BrokerFill>, BrokerError> {
-        #[derive(Debug, Deserialize)]
-        struct AlpacaFillActivity {
-            #[serde(default)]
-            id: String,
-            #[serde(default)]
-            order_id: String,
-            #[serde(default)]
-            symbol: String,
-            #[serde(default)]
-            side: String,
-            #[serde(default)]
-            qty: String,
-            #[serde(default)]
-            price: String,
-            #[serde(default)]
-            transaction_time: String,
-        }
-
         let mut out = Vec::new();
         let mut page_token: Option<String> = None;
         let mut seen_activity_ids: HashSet<String> = HashSet::new();
         const MAX_ACTIVITY_PAGES: usize = 3;
-        const ACTIVITY_PAGE_SIZE: usize = 100;
+        const ACTIVITY_PAGE_SIZE: u16 = 100;
 
         for _ in 0..MAX_ACTIVITY_PAGES {
-            let mut path = format!(
-                "/v2/account/activities/FILL?direction=desc&page_size={ACTIVITY_PAGE_SIZE}"
-            );
-            if let Some(ref token) = page_token {
-                path.push_str(&format!("&page_token={}", encode_path_segment(token)));
-            }
-            let batch: Vec<AlpacaFillActivity> = match self.get_json(&path).await {
+            let params = ListFillActivitiesParams {
+                direction: Some("desc".to_string()),
+                page_size: Some(ACTIVITY_PAGE_SIZE),
+                page_token: page_token.clone(),
+                after: None,
+                until: None,
+            };
+            let batch = match self
+                .retry_get(|| self.client.list_fill_activities(&params))
+                .await
+            {
                 Ok(b) => b,
                 Err(_) => break,
             };
@@ -627,7 +504,7 @@ impl AlpacaBroker {
                     continue;
                 }
                 // Always key FILL activity records by unique activity ID (`alpaca-act-{act_id}`)
-                // so multiple partial fills sharing the same `order_id` never collide or drop!
+                // so multiple partial fills sharing the same `order_id` never collide or drop.
                 let client_fill_id = format!("alpaca-act-{act_id}");
                 if synced_guard.contains(&client_fill_id) {
                     continue;
@@ -659,7 +536,8 @@ impl AlpacaBroker {
                 else {
                     continue;
                 };
-                let (option_type, strike, expiration) = resolve_option_metadata(&symbol, asset_type);
+                let (option_type, strike, expiration) =
+                    resolve_option_metadata(&symbol, asset_type);
                 let executed_at_utc = if act.transaction_time.trim().is_empty() {
                     Utc::now().to_rfc3339()
                 } else {
@@ -693,7 +571,7 @@ impl AlpacaBroker {
                     ),
                 });
             }
-            if batch_len < ACTIVITY_PAGE_SIZE || new_in_page == 0 {
+            if batch_len < usize::from(ACTIVITY_PAGE_SIZE) || new_in_page == 0 {
                 break;
             }
             if page_token == last_id {
@@ -719,7 +597,6 @@ pub fn is_agent_owned_client_order_id(client_order_id: &str, agent_prefix: &str)
     if cid.starts_with(agent_prefix) {
         return true;
     }
-    // Reject any `qv-<8hex>-` ID belonging to a different agent!
     if let Some(after_qv) = cid.strip_prefix("qv-") {
         if after_qv.len() >= 9
             && after_qv.as_bytes()[8] == b'-'
@@ -728,13 +605,11 @@ pub fn is_agent_owned_client_order_id(client_order_id: &str, agent_prefix: &str)
             return false;
         }
     }
-    // Legacy `quant-agent` LLM format: `ord-<36-char-uuid>`
     if let Some(rest) = cid.strip_prefix("ord-") {
         if uuid::Uuid::parse_str(rest).is_ok() {
             return true;
         }
     }
-    // Legacy `quant-agent` deterministic format: `det-<ticker>-<8hex>`
     if let Some(rest) = cid.strip_prefix("det-") {
         if let Some((sym_part, hex_part)) = rest.rsplit_once('-') {
             if !sym_part.is_empty()
@@ -745,7 +620,6 @@ pub fn is_agent_owned_client_order_id(client_order_id: &str, agent_prefix: &str)
             }
         }
     }
-    // Legacy QuantVibe auto-trader format: `quantvibe-*`
     cid.starts_with("quantvibe-")
 }
 
@@ -759,7 +633,6 @@ pub fn compute_chronological_realized_pnl(fills: &mut [BrokerFill]) {
             .then_with(|| a.client_fill_id.cmp(&b.client_fill_id))
     });
 
-    // Per canonical symbol: (signed_qty, weighted_avg_cost)
     let mut positions: BTreeMap<String, (FixedDecimal, FixedDecimal)> = BTreeMap::new();
 
     for fill in fills.iter_mut() {
@@ -775,7 +648,10 @@ pub fn compute_chronological_realized_pnl(fills: &mut [BrokerFill]) {
                 if cur_qty.is_negative() {
                     let abs_short = cur_qty.abs().unwrap_or(FixedDecimal::ZERO);
                     let cover_qty = fill.quantity.min(abs_short);
-                    if fill.realized_pnl.is_zero() && cover_qty.is_positive() && cur_avg.is_positive() {
+                    if fill.realized_pnl.is_zero()
+                        && cover_qty.is_positive()
+                        && cur_avg.is_positive()
+                    {
                         if let Ok(pnl) = cur_avg
                             .checked_sub(fill.fill_price)
                             .and_then(|diff| diff.checked_mul(cover_qty))
@@ -784,7 +660,9 @@ pub fn compute_chronological_realized_pnl(fills: &mut [BrokerFill]) {
                             fill.realized_pnl = pnl;
                         }
                     }
-                    let new_qty = cur_qty.checked_add(fill.quantity).unwrap_or(FixedDecimal::ZERO);
+                    let new_qty = cur_qty
+                        .checked_add(fill.quantity)
+                        .unwrap_or(FixedDecimal::ZERO);
                     let new_avg = if new_qty.is_positive() {
                         fill.fill_price
                     } else if new_qty.is_zero() {
@@ -816,7 +694,10 @@ pub fn compute_chronological_realized_pnl(fills: &mut [BrokerFill]) {
             OrderSide::Sell => {
                 if cur_qty.is_positive() {
                     let close_qty = fill.quantity.min(cur_qty);
-                    if fill.realized_pnl.is_zero() && close_qty.is_positive() && cur_avg.is_positive() {
+                    if fill.realized_pnl.is_zero()
+                        && close_qty.is_positive()
+                        && cur_avg.is_positive()
+                    {
                         if let Ok(pnl) = fill
                             .fill_price
                             .checked_sub(cur_avg)
@@ -826,7 +707,9 @@ pub fn compute_chronological_realized_pnl(fills: &mut [BrokerFill]) {
                             fill.realized_pnl = pnl;
                         }
                     }
-                    let new_qty = cur_qty.checked_sub(fill.quantity).unwrap_or(FixedDecimal::ZERO);
+                    let new_qty = cur_qty
+                        .checked_sub(fill.quantity)
+                        .unwrap_or(FixedDecimal::ZERO);
                     let new_avg = if new_qty.is_negative() {
                         fill.fill_price
                     } else if new_qty.is_zero() {
@@ -837,7 +720,9 @@ pub fn compute_chronological_realized_pnl(fills: &mut [BrokerFill]) {
                     positions.insert(sym, (new_qty, new_avg));
                 } else {
                     let abs_short = cur_qty.abs().unwrap_or(FixedDecimal::ZERO);
-                    let new_abs = abs_short.checked_add(fill.quantity).unwrap_or(fill.quantity);
+                    let new_abs = abs_short
+                        .checked_add(fill.quantity)
+                        .unwrap_or(fill.quantity);
                     let new_avg = if abs_short.is_zero() {
                         fill.fill_price
                     } else if new_abs.is_positive() {
@@ -861,214 +746,8 @@ pub fn compute_chronological_realized_pnl(fills: &mut [BrokerFill]) {
     }
 }
 
-fn encode_path_segment(raw: &str) -> String {
-    raw.bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                (b as char).to_string()
-            }
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
-}
-
-fn default_true() -> bool {
-    true
-}
-
-fn default_usd() -> String {
-    "USD".to_string()
-}
-
-#[derive(Debug, Deserialize)]
-struct AlpacaAccountResponse {
-    #[serde(default)]
-    account_number: String,
-    #[serde(default)]
-    status: String,
-    #[serde(default)]
-    equity: String,
-    #[serde(default)]
-    cash: String,
-    #[serde(default)]
-    buying_power: String,
-    #[serde(default)]
-    non_marginable_buying_power: Option<String>,
-    #[serde(default)]
-    last_equity: String,
-    #[serde(default)]
-    trading_blocked: bool,
-    #[serde(default)]
-    account_blocked: bool,
-    #[serde(default)]
-    transfers_blocked: bool,
-    #[serde(default)]
-    trade_suspended_by_user: bool,
-    #[serde(default = "default_true")]
-    shorting_enabled: bool,
-    #[serde(default)]
-    pattern_day_trader: bool,
-    #[serde(default)]
-    daytrade_count: u32,
-    #[serde(default)]
-    options_trading_level: Option<u8>,
-    #[serde(default)]
-    multiplier: Option<String>,
-    #[serde(default = "default_usd")]
-    currency: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct AlpacaPositionResponse {
-    symbol: String,
-    #[serde(default)]
-    asset_class: String,
-    #[serde(default)]
-    qty: String,
-    #[serde(default)]
-    avg_entry_price: String,
-    #[serde(default)]
-    current_price: String,
-    #[serde(default)]
-    market_value: String,
-    #[serde(default)]
-    unrealized_pl: String,
-}
-
-fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    T: Default + Deserialize<'de>,
-    D: Deserializer<'de>,
-{
-    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
-}
-
-#[derive(Debug, Deserialize)]
-struct AlpacaClockResponse {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    timestamp: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    is_open: bool,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    next_open: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    next_close: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    session_phase: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    can_trade_equities: bool,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    can_trade_options: bool,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    is_extended_hours: bool,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    schedule_mode: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct AlpacaAssetResponse {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    symbol: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    status: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    tradable: bool,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    marginable: bool,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    shortable: bool,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    easy_to_borrow: bool,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    fractionable: bool,
-    #[serde(default, alias = "class", deserialize_with = "deserialize_null_default")]
-    asset_class: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    name: String,
-    #[serde(default)]
-    overnight_tradable: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    attributes: Vec<String>,
-}
-
-#[derive(Debug, Serialize)]
-struct AlpacaTakeProfitRequest {
-    limit_price: String,
-}
-
-#[derive(Debug, Serialize)]
-struct AlpacaStopLossRequest {
-    stop_price: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    limit_price: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-struct AlpacaOrderRequest {
-    symbol: String,
-    qty: String,
-    side: &'static str,
-    #[serde(rename = "type")]
-    order_type: &'static str,
-    time_in_force: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    order_class: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    limit_price: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    stop_price: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    take_profit: Option<AlpacaTakeProfitRequest>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    stop_loss: Option<AlpacaStopLossRequest>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    extended_hours: Option<bool>,
-    client_order_id: String,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct AlpacaOrderResponse {
-    pub id: String,
-    #[serde(default)]
-    pub client_order_id: String,
-    #[serde(default)]
-    pub symbol: String,
-    #[serde(default)]
-    pub asset_class: String,
-    #[serde(default)]
-    pub side: String,
-    #[serde(default, rename = "type")]
-    pub order_type: String,
-    #[serde(default)]
-    pub order_class: Option<String>,
-    #[serde(default)]
-    pub time_in_force: Option<String>,
-    #[serde(default)]
-    pub qty: Option<String>,
-    #[serde(default)]
-    pub notional: Option<String>,
-    #[serde(default)]
-    pub limit_price: Option<String>,
-    #[serde(default)]
-    pub stop_price: Option<String>,
-    #[serde(default)]
-    pub status: String,
-    #[serde(default)]
-    pub filled_qty: String,
-    #[serde(default)]
-    pub filled_avg_price: Option<String>,
-    #[serde(default)]
-    pub filled_at: Option<String>,
-    #[serde(default)]
-    pub submitted_at: Option<String>,
-    #[serde(default)]
-    pub created_at: Option<String>,
-    #[serde(default)]
-    pub updated_at: Option<String>,
-}
-
-/// Fail-closed Alpaca decimal parser (P1-6): supports scientific notation via `FixedDecimal::from_str_rounded`,
-/// rejects corrupt non-empty values instead of silently returning `0`.
+/// Fail-closed Alpaca decimal parser (P1-6): supports scientific notation via
+/// `FixedDecimal::from_str_rounded`, rejects corrupt non-empty values instead of silently returning `0`.
 pub fn parse_alpaca_decimal(field: &str, raw: &str) -> Result<FixedDecimal, BrokerError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1098,8 +777,8 @@ fn parse_optional_positive_decimal(
     Ok(parse_optional_decimal(field, raw)?.filter(|d| d.is_positive()))
 }
 
-fn parse_alpaca_asset_type(asset_class: &str) -> AssetType {
-    if asset_class.trim().eq_ignore_ascii_case("us_option") {
+fn asset_type_from_class(asset_class: Option<&AssetClass>) -> AssetType {
+    if matches!(asset_class, Some(AssetClass::UsOption)) {
         AssetType::Option
     } else {
         AssetType::Equity
@@ -1124,6 +803,24 @@ fn parse_alpaca_order_type(order_type: &str) -> OrderType {
     }
 }
 
+fn parse_wire_time_in_force(raw: &str) -> Result<TimeInForce, BrokerError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "day" => Ok(TimeInForce::Day),
+        "gtc" => Ok(TimeInForce::Gtc),
+        "opg" => Ok(TimeInForce::Opg),
+        "cls" => Ok(TimeInForce::Cls),
+        "ioc" => Ok(TimeInForce::Ioc),
+        "fok" => Ok(TimeInForce::Fok),
+        other => Err(BrokerError::OrderRejected(format!(
+            "unsupported Alpaca time_in_force `{other}`"
+        ))),
+    }
+}
+
+fn format_opt_dt(dt: Option<DateTime<Utc>>) -> Option<String> {
+    dt.map(|t| t.to_rfc3339())
+}
+
 fn resolve_option_metadata(
     symbol: &str,
     asset_type: AssetType,
@@ -1138,51 +835,22 @@ fn resolve_option_metadata(
 }
 
 /// Parses an OCC option symbol (e.g. `NVDA260619C00150000`) into
-/// `(underlying_root, option_type, strike, expiration_yyyy_mm_dd)`.
+/// `(underlying_root, option_type, strike, expiration_yyyy_mm_dd)` using `alpaca-markets`.
 pub fn parse_occ_option_symbol_full(
     symbol: &str,
 ) -> Option<(String, String, FixedDecimal, String)> {
-    let trimmed = symbol.trim().to_ascii_uppercase();
-    if trimmed.len() < 16 {
-        return None;
-    }
-    let suffix_start = trimmed.len() - 15;
-    let root = &trimmed[..suffix_start];
-    if root.is_empty() || root.len() > 6 || !root.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        return None;
-    }
-    let suffix = &trimmed[suffix_start..];
-    let yy = &suffix[0..2];
-    let mm = &suffix[2..4];
-    let dd = &suffix[4..6];
-    let cp = &suffix[6..7];
-    let strike_raw = &suffix[7..15];
-
-    if !yy.bytes().all(|b| b.is_ascii_digit())
-        || !mm.bytes().all(|b| b.is_ascii_digit())
-        || !dd.bytes().all(|b| b.is_ascii_digit())
-        || !strike_raw.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let month: u32 = mm.parse().ok()?;
-    let day: u32 = dd.parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-    let option_type = match cp {
-        "C" => "CALL".to_string(),
-        "P" => "PUT".to_string(),
-        _ => return None,
-    };
-    let strike_millis: i128 = strike_raw.parse().ok()?;
-    // OCC encodes strike * 1000 -> nanos = strike_millis * 1_000_000
-    let strike = FixedDecimal::from_scaled_nanos(strike_millis.checked_mul(1_000_000)?);
+    let parsed = alpaca_markets::parse_occ_option_symbol(symbol).ok()?;
+    let strike_nanos = i128::from(parsed.strike_mills).checked_mul(1_000_000)?;
+    let strike = FixedDecimal::from_scaled_nanos(strike_nanos);
     if !strike.is_positive() {
         return None;
     }
-    let expiration = format!("20{yy}-{mm}-{dd}");
-    Some((root.to_string(), option_type, strike, expiration))
+    Some((
+        parsed.raw_root,
+        parsed.option_type,
+        strike,
+        parsed.expiration,
+    ))
 }
 
 /// Parses an OCC option symbol (e.g. `NVDA260619C00150000`) into
@@ -1191,43 +859,74 @@ pub fn parse_occ_option_symbol(symbol: &str) -> Option<(String, FixedDecimal, St
     parse_occ_option_symbol_full(symbol).map(|(_, ot, st, exp)| (ot, st, exp))
 }
 
+fn resolve_asset_overnight_tradable(raw: &Asset, canonical_sym: &str) -> bool {
+    let is_option = raw.asset_class == AssetClass::UsOption
+        || parse_occ_option_symbol_full(canonical_sym).is_some();
+    let has_overnight_halted = raw
+        .attributes
+        .iter()
+        .any(|a| a.trim().eq_ignore_ascii_case("overnight_halted"));
+    if is_option || !raw.tradable || has_overnight_halted {
+        return false;
+    }
+    if raw.is_overnight_tradable() {
+        return true;
+    }
+    match raw.overnight_tradable {
+        Some(explicit) => explicit,
+        None => raw.attributes.iter().any(|a| {
+            let low = a.trim().to_ascii_lowercase();
+            low == "overnight_tradable" || low == "24_5" || low == "overnight"
+        }),
+    }
+}
+
 #[async_trait]
 impl Broker for AlpacaBroker {
     async fn get_account_snapshot(&self) -> Result<AccountSnapshot, BrokerError> {
-        let acct: AlpacaAccountResponse = self.get_json("/v2/account").await?;
+        let acct = self.retry_get(|| self.client.get_account()).await?;
         self.verify_account_health(&acct)?;
-        let raw_positions: Vec<AlpacaPositionResponse> = self.get_json("/v2/positions").await?;
+        let raw_positions = self.retry_get(|| self.client.list_positions()).await?;
 
         let equity_nav = parse_alpaca_decimal("account.equity", &acct.equity)?;
         let cash = parse_alpaca_decimal("account.cash", &acct.cash)?;
         let buying_power = parse_alpaca_decimal("account.buying_power", &acct.buying_power)?;
-        let last_equity = parse_alpaca_decimal("account.last_equity", &acct.last_equity)?;
+        let last_equity = parse_alpaca_decimal(
+            "account.last_equity",
+            acct.last_equity.as_deref().unwrap_or(""),
+        )?;
         let non_marginable_buying_power = parse_optional_decimal(
             "account.non_marginable_buying_power",
             acct.non_marginable_buying_power.as_deref(),
         )?;
-        let multiplier = parse_optional_decimal("account.multiplier", acct.multiplier.as_deref())?;
+        let multiplier =
+            parse_optional_decimal("account.multiplier", Some(acct.multiplier.as_str()))?;
 
         let mut unrealized_pnl = FixedDecimal::ZERO;
         let mut positions = Vec::with_capacity(raw_positions.len());
 
         for p in raw_positions {
-            let asset_type = if p.asset_class.eq_ignore_ascii_case("us_option") {
-                AssetType::Option
-            } else {
-                AssetType::Equity
-            };
+            let asset_type = asset_type_from_class(Some(&p.asset_class));
             let symbol_up = canonicalize_symbol(&p.symbol);
             let (option_type, strike, expiration) = resolve_option_metadata(&symbol_up, asset_type);
-            let upl = parse_alpaca_decimal("position.unrealized_pl", &p.unrealized_pl)?;
+            let upl = parse_alpaca_decimal(
+                "position.unrealized_pl",
+                p.unrealized_pl.as_deref().unwrap_or(""),
+            )?;
             unrealized_pnl = unrealized_pnl.checked_add(upl).unwrap_or(unrealized_pnl);
             positions.push(PositionSnapshot {
                 symbol: symbol_up,
                 asset_type,
                 quantity: parse_alpaca_decimal("position.qty", &p.qty)?,
                 avg_cost: parse_alpaca_decimal("position.avg_entry_price", &p.avg_entry_price)?,
-                mark_price: parse_alpaca_decimal("position.current_price", &p.current_price)?,
-                market_value: parse_alpaca_decimal("position.market_value", &p.market_value)?,
+                mark_price: parse_alpaca_decimal(
+                    "position.current_price",
+                    p.current_price.as_deref().unwrap_or(""),
+                )?,
+                market_value: parse_alpaca_decimal(
+                    "position.market_value",
+                    p.market_value.as_deref().unwrap_or(""),
+                )?,
                 unrealized_pnl: upl,
                 option_type,
                 strike,
@@ -1244,7 +943,6 @@ impl Broker for AlpacaBroker {
             FixedDecimal::ZERO
         };
 
-        // P0-11: Compute real daily drawdown_pct (non-negative percentage points when equity < last_equity)
         let drawdown_pct = if last_equity.is_positive() && equity_nav < last_equity {
             last_equity
                 .checked_sub(equity_nav)
@@ -1253,6 +951,8 @@ impl Broker for AlpacaBroker {
         } else {
             FixedDecimal::ZERO
         };
+
+        let daytrade_count = u32::try_from(acct.daytrade_count.max(0)).unwrap_or(u32::MAX);
 
         Ok(AccountSnapshot {
             as_of_utc: Utc::now().to_rfc3339(),
@@ -1275,7 +975,7 @@ impl Broker for AlpacaBroker {
             trade_suspended_by_user: acct.trade_suspended_by_user,
             shorting_enabled: acct.shorting_enabled,
             pattern_day_trader: acct.pattern_day_trader,
-            daytrade_count: acct.daytrade_count,
+            daytrade_count,
             options_trading_level: acct.options_trading_level,
             multiplier,
             currency: if acct.currency.trim().is_empty() {
@@ -1287,7 +987,9 @@ impl Broker for AlpacaBroker {
     }
 
     async fn list_open_orders(&self) -> Result<Vec<OpenOrder>, BrokerError> {
-        let raw_orders = self.fetch_paginated_orders("open", None).await?;
+        let raw_orders = self
+            .fetch_paginated_orders(QueryOrderStatus::Open, None)
+            .await?;
         let mut out = Vec::with_capacity(raw_orders.len());
         for o in raw_orders {
             let symbol = canonicalize_symbol(&o.symbol);
@@ -1297,12 +999,14 @@ impl Broker for AlpacaBroker {
             let Some(side) = parse_alpaca_side(&o.side) else {
                 continue;
             };
-            let asset_type = parse_alpaca_asset_type(&o.asset_class);
+            let asset_type = asset_type_from_class(o.asset_class.as_ref());
             let order_type = parse_alpaca_order_type(&o.order_type);
-            let quantity =
-                parse_optional_positive_decimal("order.qty", o.qty.as_deref())?.unwrap_or(FixedDecimal::ZERO);
-            let notional = parse_optional_positive_decimal("order.notional", o.notional.as_deref())?;
-            let filled_quantity = parse_alpaca_decimal("order.filled_qty", &o.filled_qty)?;
+            let quantity = parse_optional_positive_decimal("order.qty", o.qty.as_deref())?
+                .unwrap_or(FixedDecimal::ZERO);
+            let notional =
+                parse_optional_positive_decimal("order.notional", o.notional.as_deref())?;
+            let filled_quantity =
+                parse_alpaca_decimal("order.filled_qty", o.filled_qty.as_deref().unwrap_or(""))?;
             let remaining_quantity = quantity
                 .checked_sub(filled_quantity)
                 .unwrap_or(FixedDecimal::ZERO)
@@ -1328,12 +1032,9 @@ impl Broker for AlpacaBroker {
                 )?,
                 status: o.status,
                 order_class: o.order_class.filter(|s| !s.trim().is_empty()),
-                time_in_force: o.time_in_force.filter(|s| !s.trim().is_empty()),
-                submitted_at_utc: o
-                    .submitted_at
-                    .or(o.created_at)
-                    .filter(|s| !s.trim().is_empty()),
-                parent_order_id: None,
+                time_in_force: (!o.time_in_force.trim().is_empty()).then_some(o.time_in_force),
+                submitted_at_utc: format_opt_dt(o.submitted_at.or(o.created_at)),
+                parent_order_id: o.parent_order_id,
             });
         }
         Ok(out)
@@ -1344,8 +1045,10 @@ impl Broker for AlpacaBroker {
         if clean.is_empty() {
             return Ok(());
         }
-        self.delete_request(&format!("/v2/orders/{}", encode_path_segment(clean)))
+        self.client
+            .cancel_order(clean)
             .await
+            .map_err(map_alpaca_error)
     }
 
     async fn get_order_status(
@@ -1355,7 +1058,8 @@ impl Broker for AlpacaBroker {
         let o = self.get_order(broker_order_ref).await?;
         let quantity = parse_optional_positive_decimal("order.qty", o.qty.as_deref())?
             .unwrap_or(FixedDecimal::ZERO);
-        let filled_quantity = parse_alpaca_decimal("order.filled_qty", &o.filled_qty)?;
+        let filled_quantity =
+            parse_alpaca_decimal("order.filled_qty", o.filled_qty.as_deref().unwrap_or(""))?;
         let filled_avg_price = parse_optional_positive_decimal(
             "order.filled_avg_price",
             o.filled_avg_price.as_deref(),
@@ -1368,39 +1072,41 @@ impl Broker for AlpacaBroker {
             quantity,
             filled_quantity,
             filled_avg_price,
-            filled_at_utc: o.filled_at.filter(|s| !s.trim().is_empty()),
+            filled_at_utc: format_opt_dt(o.filled_at),
         })
     }
 
     async fn get_market_clock(&self) -> Result<MarketClock, BrokerError> {
-        let raw: AlpacaClockResponse = self.get_json("/v2/clock").await?;
+        let raw = self.retry_get(|| self.client.get_clock()).await?;
         let now_fallback = Utc::now();
         let ts_str = if raw.timestamp.trim().is_empty() {
             now_fallback.to_rfc3339()
         } else {
             raw.timestamp
         };
-        let clock_dt = chrono::DateTime::parse_from_rfc3339(ts_str.trim())
+        let clock_dt = DateTime::parse_from_rfc3339(ts_str.trim())
             .map(|dt| dt.with_timezone(&Utc))
             .unwrap_or(now_fallback);
+        let next_open = raw.next_open.unwrap_or_default();
+        let next_close = raw.next_close.unwrap_or_default();
         let raw_clock = MarketClock {
             timestamp_utc: ts_str.clone(),
             is_open: raw.is_open,
-            next_open_utc: raw.next_open.clone(),
-            next_close_utc: raw.next_close.clone(),
-            session_phase: raw.session_phase,
-            can_trade_equities: raw.can_trade_equities,
-            can_trade_options: raw.can_trade_options,
-            is_extended_hours: raw.is_extended_hours,
-            schedule_mode: raw.schedule_mode,
+            next_open_utc: next_open.clone(),
+            next_close_utc: next_close.clone(),
+            session_phase: String::new(),
+            can_trade_equities: false,
+            can_trade_options: false,
+            is_extended_hours: false,
+            schedule_mode: String::new(),
         };
         let effective_mode = resolve_effective_schedule_mode(self.schedule_mode, Some(&raw_clock));
         let session = infer_us_market_session_with_mode(clock_dt, Some(&raw_clock), effective_mode);
         Ok(MarketClock {
             timestamp_utc: ts_str,
             is_open: raw.is_open || session == MarketSession::Regular,
-            next_open_utc: raw.next_open,
-            next_close_utc: raw.next_close,
+            next_open_utc: next_open,
+            next_close_utc: next_close,
             session_phase: session.as_phase_str().to_string(),
             can_trade_equities: session.can_trade_equities(),
             can_trade_options: session.can_trade_options(),
@@ -1411,36 +1117,18 @@ impl Broker for AlpacaBroker {
 
     async fn get_asset_spec(&self, symbol: &str) -> Result<AssetSpec, BrokerError> {
         let clean = to_alpaca_symbol(symbol);
-        // For OCC option symbols, check underlying equity spec via /v2/assets/{root}
         let lookup_sym = parse_occ_option_symbol_full(&clean)
             .map(|(root, _, _, _)| to_alpaca_symbol(&root))
             .unwrap_or_else(|| clean.clone());
-        let raw: AlpacaAssetResponse = self
-            .get_json(&format!("/v2/assets/{}", encode_path_segment(&lookup_sym)))
+        let raw = self
+            .retry_get(|| self.client.get_asset(&lookup_sym))
             .await?;
         let canonical_sym = if raw.symbol.trim().is_empty() {
             canonicalize_symbol(&lookup_sym)
         } else {
             canonicalize_symbol(&raw.symbol)
         };
-        let is_option = raw.asset_class.trim().eq_ignore_ascii_case("us_option")
-            || parse_occ_option_symbol_full(&canonical_sym).is_some();
-        let has_overnight_halted = raw
-            .attributes
-            .iter()
-            .any(|a| a.trim().eq_ignore_ascii_case("overnight_halted"));
-        let has_overnight_attr = raw.attributes.iter().any(|a| {
-            let low = a.trim().to_ascii_lowercase();
-            low == "overnight_tradable" || low == "24_5" || low == "overnight"
-        });
-        let overnight_tradable = if is_option || !raw.tradable || has_overnight_halted {
-            false
-        } else {
-            match raw.overnight_tradable {
-                Some(explicit) => explicit,
-                None => has_overnight_attr,
-            }
-        };
+        let overnight_tradable = resolve_asset_overnight_tradable(&raw, &canonical_sym);
         Ok(AssetSpec {
             symbol: canonical_sym,
             status: raw.status,
@@ -1449,7 +1137,7 @@ impl Broker for AlpacaBroker {
             shortable: raw.shortable,
             easy_to_borrow: raw.easy_to_borrow,
             fractionable: raw.fractionable,
-            asset_class: raw.asset_class,
+            asset_class: raw.asset_class.as_str().to_string(),
             name: raw.name,
             overnight_tradable,
         })
@@ -1460,7 +1148,7 @@ impl Broker for AlpacaBroker {
         session_start_utc: &str,
     ) -> Result<DailyOrderStats, BrokerError> {
         let raw_orders = self
-            .fetch_paginated_orders("all", Some(session_start_utc))
+            .fetch_paginated_orders(QueryOrderStatus::All, Some(session_start_utc))
             .await?;
         let mut orders_submitted_today = 0usize;
         let mut gross_notional_today_usd = FixedDecimal::ZERO;
@@ -1470,15 +1158,24 @@ impl Broker for AlpacaBroker {
                 continue;
             }
             orders_submitted_today += 1;
-            let asset_type = parse_alpaca_asset_type(&o.asset_class);
+            let asset_type = asset_type_from_class(o.asset_class.as_ref());
             let mult = asset_type.contract_multiplier();
-            let filled_q = parse_alpaca_decimal("order.filled_qty", &o.filled_qty)
-                .unwrap_or(FixedDecimal::ZERO);
+            let filled_q =
+                parse_alpaca_decimal("order.filled_qty", o.filled_qty.as_deref().unwrap_or(""))
+                    .unwrap_or(FixedDecimal::ZERO);
             let ord_notional = if filled_q.is_positive() {
-                parse_optional_positive_decimal("order.filled_avg_price", o.filled_avg_price.as_deref())
-                    .ok()
-                    .flatten()
-                    .and_then(|px| filled_q.checked_mul(px).and_then(|v| v.checked_mul(mult)).ok())
+                parse_optional_positive_decimal(
+                    "order.filled_avg_price",
+                    o.filled_avg_price.as_deref(),
+                )
+                .ok()
+                .flatten()
+                .and_then(|px| {
+                    filled_q
+                        .checked_mul(px)
+                        .and_then(|v| v.checked_mul(mult))
+                        .ok()
+                })
             } else {
                 parse_optional_positive_decimal("order.notional", o.notional.as_deref())
                     .ok()
@@ -1512,7 +1209,9 @@ impl Broker for AlpacaBroker {
         &self,
         agent_order_prefix: Option<&str>,
     ) -> Result<Vec<BrokerFill>, BrokerError> {
-        let raw_orders = self.fetch_paginated_orders("closed", None).await?;
+        let raw_orders = self
+            .fetch_paginated_orders(QueryOrderStatus::Closed, None)
+            .await?;
         let synced_guard = self.synced_fill_ids.lock().await;
         let mut fills = Vec::new();
         for o in raw_orders {
@@ -1520,17 +1219,11 @@ impl Broker for AlpacaBroker {
             if order_id.is_empty() {
                 continue;
             }
-            // P1-1: Never upload foreign/manual historical trades when agent prefix is supplied!
-            // Recognizes current agent-scoped `qv-{hash8}-*` plus legacy quant-agent v0
-            // `ord-<uuid>` / `det-<sym>-<hex>` / `quantvibe-*` IDs while rejecting manual
-            // user orders and other agents' `qv-<otherhash8>-*` IDs.
             if let Some(prefix) = agent_order_prefix.filter(|p| !p.is_empty()) {
                 if !is_agent_owned_client_order_id(&o.client_order_id, prefix) {
                     continue;
                 }
             }
-            // P1-1: Only sync terminal orders (handles `filled`, `canceled` with partial fill, `expired`, `done_for_day`).
-            // Non-terminal `partially_filled` orders wait until terminal so remaining shares are never lost.
             let status_lower = o.status.trim().to_ascii_lowercase();
             if !matches!(
                 status_lower.as_str(),
@@ -1538,7 +1231,8 @@ impl Broker for AlpacaBroker {
             ) {
                 continue;
             }
-            let filled_qty = parse_alpaca_decimal("order.filled_qty", &o.filled_qty)?;
+            let filled_qty =
+                parse_alpaca_decimal("order.filled_qty", o.filled_qty.as_deref().unwrap_or(""))?;
             if !filled_qty.is_positive() {
                 continue;
             }
@@ -1566,7 +1260,7 @@ impl Broker for AlpacaBroker {
                 );
                 continue;
             };
-            let asset_type = parse_alpaca_asset_type(&o.asset_class);
+            let asset_type = asset_type_from_class(o.asset_class.as_ref());
             let order_type = parse_alpaca_order_type(&o.order_type);
             let notional = match filled_qty
                 .checked_mul(fill_price)
@@ -1576,13 +1270,13 @@ impl Broker for AlpacaBroker {
                 _ => continue,
             };
             let (option_type, strike, expiration) = resolve_option_metadata(&symbol, asset_type);
-            let executed_at_utc = o
-                .filled_at
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| o.updated_at.filter(|s| !s.trim().is_empty()))
-                .or_else(|| o.submitted_at.filter(|s| !s.trim().is_empty()))
-                .or_else(|| o.created_at.filter(|s| !s.trim().is_empty()))
-                .unwrap_or_else(|| Utc::now().to_rfc3339());
+            let executed_at_utc = format_opt_dt(
+                o.filled_at
+                    .or(o.updated_at)
+                    .or(o.submitted_at)
+                    .or(o.created_at),
+            )
+            .unwrap_or_else(|| Utc::now().to_rfc3339());
             let rationale = format!(
                 "Synced Alpaca {} fill ({}): {} {} @ {}",
                 order_type.as_wire_str(),
@@ -1610,14 +1304,9 @@ impl Broker for AlpacaBroker {
                 rationale,
             });
         }
-        // When syncing an entire dedicated single-agent account (`agent_order_prefix == None`),
-        // also check `/v2/account/activities/FILL` (with page_token pagination) for any fills
-        // not present in the closed-orders window, degrading cleanly on 404/403.
         if agent_order_prefix.is_none() {
-            let known_order_ids: HashSet<String> = fills
-                .iter()
-                .map(|f| f.broker_order_ref.clone())
-                .collect();
+            let known_order_ids: HashSet<String> =
+                fills.iter().map(|f| f.broker_order_ref.clone()).collect();
             if let Ok(extra) = self
                 .fetch_fill_activities_fallback(&known_order_ids, &synced_guard)
                 .await
@@ -1631,7 +1320,9 @@ impl Broker for AlpacaBroker {
     }
 
     async fn list_fills_for_wash_sale(&self) -> Result<Vec<BrokerFill>, BrokerError> {
-        let raw_orders = self.fetch_paginated_orders("closed", None).await?;
+        let raw_orders = self
+            .fetch_paginated_orders(QueryOrderStatus::Closed, None)
+            .await?;
         let mut fills = Vec::new();
         for o in raw_orders {
             let order_id = o.id.trim();
@@ -1645,7 +1336,8 @@ impl Broker for AlpacaBroker {
             ) {
                 continue;
             }
-            let filled_qty = parse_alpaca_decimal("order.filled_qty", &o.filled_qty)?;
+            let filled_qty =
+                parse_alpaca_decimal("order.filled_qty", o.filled_qty.as_deref().unwrap_or(""))?;
             if !filled_qty.is_positive() {
                 continue;
             }
@@ -1663,7 +1355,7 @@ impl Broker for AlpacaBroker {
             else {
                 continue;
             };
-            let asset_type = parse_alpaca_asset_type(&o.asset_class);
+            let asset_type = asset_type_from_class(o.asset_class.as_ref());
             let order_type = parse_alpaca_order_type(&o.order_type);
             let notional = match filled_qty
                 .checked_mul(fill_price)
@@ -1673,13 +1365,13 @@ impl Broker for AlpacaBroker {
                 _ => continue,
             };
             let (option_type, strike, expiration) = resolve_option_metadata(&symbol, asset_type);
-            let executed_at_utc = o
-                .filled_at
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| o.updated_at.filter(|s| !s.trim().is_empty()))
-                .or_else(|| o.submitted_at.filter(|s| !s.trim().is_empty()))
-                .or_else(|| o.created_at.filter(|s| !s.trim().is_empty()))
-                .unwrap_or_else(|| Utc::now().to_rfc3339());
+            let executed_at_utc = format_opt_dt(
+                o.filled_at
+                    .or(o.updated_at)
+                    .or(o.submitted_at)
+                    .or(o.created_at),
+            )
+            .unwrap_or_else(|| Utc::now().to_rfc3339());
             fills.push(BrokerFill {
                 client_fill_id: format!("alpaca-{order_id}"),
                 broker_order_ref: order_id.to_string(),
@@ -1719,38 +1411,13 @@ impl Broker for AlpacaBroker {
         &self,
         symbols: &[String],
     ) -> Result<BTreeMap<String, LiveQuote>, BrokerError> {
-        #[derive(Debug, Deserialize)]
-        struct LatestQuotesEnvelope {
-            #[serde(default)]
-            quotes: BTreeMap<String, LatestQuoteItem>,
-        }
-        #[derive(Debug, Deserialize)]
-        struct LatestQuoteItem {
-            #[serde(default)]
-            bp: Option<serde_json::Value>,
-            #[serde(default)]
-            ap: Option<serde_json::Value>,
-            #[serde(default)]
-            t: Option<String>,
-        }
-        fn parse_num_opt(v: Option<&serde_json::Value>) -> Option<FixedDecimal> {
-            let val = v?;
-            if let Some(f) = val.as_f64() {
-                FixedDecimal::from_f64_checked(f).ok().filter(|p| p.is_positive())
-            } else if let Some(s) = val.as_str() {
-                FixedDecimal::from_str_rounded(s).ok().filter(|p| p.is_positive())
-            } else {
-                None
-            }
-        }
-
-        let Some(data_base) = self.data_base_url() else {
+        if !self.has_data_endpoint {
             return Ok(BTreeMap::new());
-        };
+        }
         let equity_syms: Vec<String> = symbols
             .iter()
             .map(|s| to_alpaca_symbol(s))
-            .filter(|s| !s.is_empty() && resolve_option_metadata(s, AssetType::Equity).0.is_none())
+            .filter(|s| !s.is_empty() && parse_occ_option_symbol_full(s).is_none())
             .collect();
         if equity_syms.is_empty() {
             return Ok(BTreeMap::new());
@@ -1758,34 +1425,27 @@ impl Broker for AlpacaBroker {
 
         let mut out = BTreeMap::new();
         for chunk in equity_syms.chunks(25) {
-            let joined = chunk.join(",");
-            let url = format!("{data_base}/v2/stocks/quotes/latest?symbols={joined}");
-            let headers = self.auth_headers()?;
-            let Ok(resp) = self.http.get(&url).headers(headers).send().await else {
-                continue;
+            let refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
+            let quotes = match self.client.get_stock_latest_quotes(&refs, None).await {
+                Ok(q) => q,
+                Err(err) => {
+                    tracing::debug!(
+                        error = %err,
+                        "Alpaca latest quotes endpoint unavailable; falling back to platform quotes"
+                    );
+                    continue;
+                }
             };
-            if !resp.status().is_success() {
-                tracing::debug!(
-                    status = resp.status().as_u16(),
-                    "Alpaca latest quotes endpoint unavailable; falling back to platform quotes"
-                );
-                continue;
-            }
-            let Ok(body) = resp.text().await else {
-                continue;
-            };
-            let Ok(env) = serde_json::from_str::<LatestQuotesEnvelope>(&body) else {
-                continue;
-            };
-            for (sym, q) in env.quotes {
+            for (sym, q) in quotes {
                 let sym_up = canonicalize_symbol(&sym);
-                let bid_price = parse_num_opt(q.bp.as_ref());
-                let ask_price = parse_num_opt(q.ap.as_ref());
-                let timestamp_utc = q
-                    .t
-                    .map(|t| t.trim().to_string())
-                    .filter(|t| !t.is_empty());
-                if bid_price.is_none() && ask_price.is_none() && timestamp_utc.is_none() {
+                let bid_price = FixedDecimal::from_f64_checked(q.bid_price)
+                    .ok()
+                    .filter(|p| p.is_positive());
+                let ask_price = FixedDecimal::from_f64_checked(q.ask_price)
+                    .ok()
+                    .filter(|p| p.is_positive());
+                let timestamp_utc = Some(q.timestamp.to_rfc3339());
+                if bid_price.is_none() && ask_price.is_none() {
                     continue;
                 }
                 let last_price = match (bid_price, ask_price) {
@@ -1818,103 +1478,127 @@ impl Broker for AlpacaBroker {
         _spot_price: Option<FixedDecimal>,
     ) -> Result<OrderSubmission, BrokerError> {
         let side = match order.side {
-            OrderSide::Buy => "buy",
-            OrderSide::Sell => "sell",
+            OrderSide::Buy => WireOrderSide::Buy,
+            OrderSide::Sell => WireOrderSide::Sell,
         };
         let order_type = match order.order_type {
-            OrderType::Limit => "limit",
-            OrderType::StopLimit => "stop_limit",
-            OrderType::Market => "market",
-            OrderType::Stop => "stop",
+            OrderType::Limit => WireOrderType::Limit,
+            OrderType::StopLimit => WireOrderType::StopLimit,
+            OrderType::Market => WireOrderType::Market,
+            OrderType::Stop => WireOrderType::Stop,
         };
         let default_tif = if order.order_class == Some(crate::risk::OrderClass::Bracket) {
             "gtc"
         } else {
             "day"
         };
-        let tif = order
+        let tif_str = order
             .time_in_force
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(default_tif)
-            .to_ascii_lowercase();
+            .unwrap_or(default_tif);
+        let time_in_force = parse_wire_time_in_force(tif_str)?;
         let order_class = order
             .order_class
             .filter(|c| *c != crate::risk::OrderClass::Simple)
-            .map(crate::risk::OrderClass::as_wire_str);
+            .map(|c| match c {
+                crate::risk::OrderClass::Simple => WireOrderClass::Simple,
+                crate::risk::OrderClass::Bracket => WireOrderClass::Bracket,
+                crate::risk::OrderClass::Oco => WireOrderClass::Oco,
+                crate::risk::OrderClass::Oto => WireOrderClass::Oto,
+            });
         let alpaca_symbol = to_alpaca_symbol(&order.symbol);
         let attach_wire_legs = order_class.is_some();
-        let req = AlpacaOrderRequest {
+
+        let client_order_id = Some(order.client_order_id.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let req = CreateOrderRequest {
             symbol: alpaca_symbol.clone(),
-            qty: order.quantity.to_string(),
+            qty: Some(order.quantity.to_string()),
+            notional: None,
             side,
             order_type,
-            time_in_force: tif,
-            order_class,
+            time_in_force,
             limit_price: order.limit_price.map(|p| p.to_string()),
             stop_price: order.stop_price.map(|p| p.to_string()),
+            trail_price: None,
+            trail_percent: None,
+            extended_hours: order.extended_hours.then_some(true),
+            client_order_id: client_order_id.clone(),
+            order_class,
             take_profit: if attach_wire_legs {
-                order.take_profit_price.map(|tp| AlpacaTakeProfitRequest {
+                order.take_profit_price.map(|tp| TakeProfitSpec {
                     limit_price: tp.to_string(),
                 })
             } else {
                 None
             },
             stop_loss: if attach_wire_legs {
-                order.stop_loss_price.map(|sl| AlpacaStopLossRequest {
+                order.stop_loss_price.map(|sl| StopLossSpec {
                     stop_price: sl.to_string(),
                     limit_price: order.stop_loss_limit_price.map(|p| p.to_string()),
                 })
             } else {
                 None
             },
-            extended_hours: order.extended_hours.then_some(true),
-            client_order_id: order.client_order_id.clone(),
+            position_intent: None,
+            prediction_market: false,
         };
 
-        // P1-7: On POST transport/timeout or 429/5xx error, check by_client_order_id before declaring failure!
-        let created: AlpacaOrderResponse = match self.post_json("/v2/orders", &req).await {
+        // P1-7: On POST 429/5xx or transport error, probe by_client_order_id before retrying or failing.
+        let created: Order = match self.client.submit_order(&req).await {
             Ok(resp) => resp,
-            Err(BrokerError::Transport(err)) => {
-                tracing::warn!(
-                    client_order_id = %order.client_order_id,
-                    symbol = %order.symbol,
-                    "POST /v2/orders transport/timeout error; querying by_client_order_id for idempotent recovery"
-                );
-                match self
-                    .get_order_by_client_order_id(&order.client_order_id)
-                    .await
-                {
+            Err(err @ AlpacaError::RateLimited { .. }) => {
+                let Some(ref cid) = client_order_id else {
+                    return Err(map_alpaca_error(err));
+                };
+                let (_, retry_after) = is_retryable_alpaca_error(&err);
+                tokio::time::sleep(self.retry_backoff(0, retry_after)).await;
+                match self.get_order_by_client_order_id(cid).await {
                     Ok(recovered) => recovered,
-                    Err(_) => return Err(BrokerError::Transport(err)),
+                    Err(BrokerError::HttpStatus { status: 404, .. }) => self
+                        .client
+                        .submit_order(&req)
+                        .await
+                        .map_err(map_alpaca_error)?,
+                    Err(_) => return Err(map_alpaca_error(err)),
                 }
             }
-            Err(BrokerError::HttpStatus { status, body })
-                if status == 429 || status >= 500 =>
+            Err(AlpacaError::Http(msg))
+                if parse_http_status_from_msg(&msg).is_some_and(|s| s >= 500) =>
             {
+                let Some(ref cid) = client_order_id else {
+                    return Err(map_alpaca_error(AlpacaError::Http(msg)));
+                };
                 tokio::time::sleep(self.retry_backoff(0, None)).await;
-                match self
-                    .get_order_by_client_order_id(&order.client_order_id)
-                    .await
-                {
+                match self.get_order_by_client_order_id(cid).await {
                     Ok(recovered) => recovered,
-                    Err(BrokerError::HttpStatus { status: 404, .. }) => {
-                        self.post_json("/v2/orders", &req).await?
-                    }
-                    Err(_) => return Err(BrokerError::HttpStatus { status, body }),
+                    Err(BrokerError::HttpStatus { status: 404, .. }) => self
+                        .client
+                        .submit_order(&req)
+                        .await
+                        .map_err(map_alpaca_error)?,
+                    Err(_) => return Err(map_alpaca_error(AlpacaError::Http(msg))),
                 }
             }
-            Err(other) => return Err(other),
+            Err(other) => return Err(map_alpaca_error(other)),
         };
 
         let created_status_lower = created.status.trim().to_ascii_lowercase();
         let is_created_terminal = matches!(
             created_status_lower.as_str(),
-            "filled" | "rejected" | "canceled" | "cancelled" | "expired" | "suspended" | "done_for_day"
+            "filled"
+                | "rejected"
+                | "canceled"
+                | "cancelled"
+                | "expired"
+                | "suspended"
+                | "done_for_day"
         );
         let final_order = if !is_created_terminal {
-            // Brief poll to capture immediate marketable fills if available.
             tokio::time::sleep(Duration::from_millis(250)).await;
             self.get_order(&created.id).await.unwrap_or(created)
         } else {
@@ -1924,17 +1608,24 @@ impl Broker for AlpacaBroker {
         let status_lower = final_order.status.trim().to_ascii_lowercase();
         let is_final_terminal = matches!(
             status_lower.as_str(),
-            "filled" | "rejected" | "canceled" | "cancelled" | "expired" | "suspended" | "done_for_day"
+            "filled"
+                | "rejected"
+                | "canceled"
+                | "cancelled"
+                | "expired"
+                | "suspended"
+                | "done_for_day"
         );
-        let filled_qty = parse_alpaca_decimal("order.filled_qty", &final_order.filled_qty)?;
+        let filled_qty = parse_alpaca_decimal(
+            "order.filled_qty",
+            final_order.filled_qty.as_deref().unwrap_or(""),
+        )?;
         let client_id = if final_order.client_order_id.is_empty() {
             order.client_order_id.clone()
         } else {
             final_order.client_order_id.clone()
         };
 
-        // P1-1: Non-terminal states (including `partially_filled`!) MUST return `Pending`
-        // so `client_fill_id` (`alpaca-{id}`) is NEVER burned prematurely before final fill completes!
         if !is_final_terminal {
             return Ok(OrderSubmission::Pending {
                 client_order_id: client_id,
@@ -1950,7 +1641,6 @@ impl Broker for AlpacaBroker {
             )));
         }
 
-        // P1-1: NEVER fabricate fill_price from limit_price or spot_price when filled_avg_price is null!
         let fill_price = parse_optional_positive_decimal(
             "order.filled_avg_price",
             final_order.filled_avg_price.as_deref(),
@@ -1972,11 +1662,7 @@ impl Broker for AlpacaBroker {
             format!("alpaca-{}", final_order.id.trim())
         };
 
-        // P2-5: Reject empty-string filled_at cleanly
-        let executed_at_utc = final_order
-            .filled_at
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| final_order.updated_at.filter(|s| !s.trim().is_empty()))
+        let executed_at_utc = format_opt_dt(final_order.filled_at.or(final_order.updated_at))
             .unwrap_or_else(|| Utc::now().to_rfc3339());
 
         Ok(OrderSubmission::Filled(Box::new(BrokerFill {
@@ -2000,7 +1686,7 @@ impl Broker for AlpacaBroker {
     }
 
     async fn health_check(&self) -> Result<String, BrokerError> {
-        let acct: AlpacaAccountResponse = self.get_json("/v2/account").await?;
+        let acct = self.retry_get(|| self.client.get_account()).await?;
         self.verify_account_health(&acct)?;
         let banner = if self.is_live {
             "[LIVE REAL-MONEY]"
@@ -2068,7 +1754,9 @@ impl Broker for AlpacaBroker {
                 return Err("Alpaca does not support fractional option contracts".into());
             }
             if order.extended_hours {
-                return Err("Alpaca does not support fractional orders during extended hours".into());
+                return Err(
+                    "Alpaca does not support fractional orders during extended hours".into(),
+                );
             }
             if tif != "day" {
                 return Err(format!(
@@ -2124,10 +1812,10 @@ impl Broker for AlpacaBroker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alpaca_markets::Clock;
 
     #[test]
     fn live_safety_four_lock_gate_covers_all_combinations() {
-        // Paper combinations
         assert_eq!(
             resolve_alpaca_endpoint(ExecutionEnv::Paper, true, false, false).unwrap(),
             (ALPACA_PAPER_BASE_URL, false)
@@ -2136,14 +1824,11 @@ mod tests {
             resolve_alpaca_endpoint(ExecutionEnv::Paper, true, true, true).unwrap(),
             (ALPACA_PAPER_BASE_URL, false)
         );
-
-        // Live ONLY succeeds when ALL FOUR locks are satisfied
         assert_eq!(
             resolve_alpaca_endpoint(ExecutionEnv::Live, false, true, true).unwrap(),
             (ALPACA_LIVE_BASE_URL, true)
         );
 
-        // All mismatched or unlocked combinations MUST fail closed
         for (env, paper, allow, confirm) in [
             (ExecutionEnv::Paper, false, false, false),
             (ExecutionEnv::Paper, false, true, true),
@@ -2165,7 +1850,6 @@ mod tests {
 
     #[test]
     fn p0_8_strict_url_parse_blocks_trailing_dot_userinfo_and_arbitrary_hosts() {
-        // Paper mode allows exact paper-api.alpaca.markets and strict loopback http
         assert_eq!(
             resolve_alpaca_endpoint_with_base_override(
                 ExecutionEnv::Paper,
@@ -2189,7 +1873,6 @@ mod tests {
             ("http://127.0.0.1:18080".to_string(), false)
         );
 
-        // ALL bypass / exfiltration vectors MUST be rejected fail-closed!
         for bad_paper in [
             "https://api.alpaca.markets",
             "https://api.alpaca.markets.",
@@ -2219,7 +1902,6 @@ mod tests {
             );
         }
 
-        // Live mode allows ONLY exact https://api.alpaca.markets
         assert_eq!(
             resolve_alpaca_endpoint_with_base_override(
                 ExecutionEnv::Live,
@@ -2256,7 +1938,6 @@ mod tests {
 
     #[test]
     fn p0_9_key_prefix_and_account_health_strict_allowlist() {
-        // AK* rejected in paper; PK* rejected in live
         assert!(validate_alpaca_key_prefix("AKLIVE1234567890ABCD", false).is_err());
         assert!(validate_alpaca_key_prefix("PKPAPER1234567890ABC", true).is_err());
         assert!(validate_alpaca_key_prefix("PKPAPER1234567890ABC", false).is_ok());
@@ -2272,35 +1953,31 @@ mod tests {
         )
         .unwrap();
 
-        let pending_acct = AlpacaAccountResponse {
-            account_number: "PA123456".into(),
-            status: "APPROVAL_PENDING".into(),
-            equity: "10000".into(),
-            cash: "10000".into(),
-            buying_power: "10000".into(),
-            non_marginable_buying_power: None,
-            last_equity: "10000".into(),
-            trading_blocked: false,
-            account_blocked: false,
-            transfers_blocked: false,
-            trade_suspended_by_user: false,
-            shorting_enabled: true,
-            pattern_day_trader: false,
-            daytrade_count: 0,
-            options_trading_level: None,
-            multiplier: None,
-            currency: "USD".into(),
-        };
+        let pending_acct: Account = serde_json::from_str(
+            r#"{
+                "account_number": "PA123456",
+                "status": "APPROVAL_PENDING",
+                "equity": "10000",
+                "cash": "10000",
+                "buying_power": "10000",
+                "last_equity": "10000",
+                "shorting_enabled": true,
+                "currency": "USD"
+            }"#,
+        )
+        .unwrap();
         assert!(paper_broker.verify_account_health(&pending_acct).is_err());
 
-        let transfers_blocked = AlpacaAccountResponse {
+        let transfers_blocked = Account {
             status: "ACTIVE".into(),
             transfers_blocked: true,
             ..pending_acct
         };
-        assert!(paper_broker.verify_account_health(&transfers_blocked).is_err());
+        assert!(paper_broker
+            .verify_account_health(&transfers_blocked)
+            .is_err());
 
-        let non_pa_acct = AlpacaAccountResponse {
+        let non_pa_acct = Account {
             account_number: "LIVE999999".into(),
             status: "ACTIVE".into(),
             transfers_blocked: false,
@@ -2308,7 +1985,7 @@ mod tests {
         };
         assert!(paper_broker.verify_account_health(&non_pa_acct).is_err());
 
-        let good_pa = AlpacaAccountResponse {
+        let good_pa = Account {
             account_number: "PA123456".into(),
             ..non_pa_acct
         };
@@ -2331,7 +2008,6 @@ mod tests {
         assert!(!dbg.contains("SUPER_SECRET_ALPACA_KEY_999"));
         assert!(dbg.contains("[REDACTED]"));
 
-        // P1-6: Scientific notation parses, corrupt decimal fails closed
         assert_eq!(
             parse_alpaca_decimal("qty", "1.5e-4").unwrap(),
             FixedDecimal::from_str_exact("0.00015").unwrap()
@@ -2357,8 +2033,7 @@ mod tests {
 
     #[test]
     fn alpaca_asset_and_clock_wire_handle_json_nulls_and_explicit_overnight_false() {
-        // Real Alpaca payloads frequently emit JSON `null` for optional fields & `attributes`.
-        let null_asset: AlpacaAssetResponse = serde_json::from_str(
+        let null_asset: Asset = serde_json::from_str(
             r#"{
                 "symbol": "NVDA",
                 "status": "active",
@@ -2367,12 +2042,11 @@ mod tests {
                 "attributes": null
             }"#,
         )
-        .expect("JSON nulls in AlpacaAssetResponse must deserialize cleanly");
+        .expect("JSON nulls in Asset must deserialize cleanly");
         assert!(null_asset.overnight_tradable.is_none());
         assert!(null_asset.attributes.is_empty());
 
-        // Explicit `overnight_tradable: false` must NOT be overridden by stale `attributes`.
-        let explicit_false: AlpacaAssetResponse = serde_json::from_str(
+        let explicit_false: Asset = serde_json::from_str(
             r#"{
                 "symbol": "FOO",
                 "status": "active",
@@ -2384,21 +2058,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(explicit_false.overnight_tradable, Some(false));
+        assert!(!resolve_asset_overnight_tradable(&explicit_false, "FOO"));
 
-        let null_clock: AlpacaClockResponse = serde_json::from_str(
+        let null_clock: Clock = serde_json::from_str(
             r#"{
                 "timestamp": "2026-12-07T02:41:50Z",
                 "is_open": false,
                 "next_open": "2026-12-07T14:30:00Z",
-                "next_close": "2026-12-07T21:00:00Z",
-                "session_phase": null,
-                "schedule_mode": null,
-                "can_trade_equities": null
+                "next_close": "2026-12-07T21:00:00Z"
             }"#,
         )
-        .expect("JSON nulls in AlpacaClockResponse must deserialize cleanly");
+        .expect("Clock must deserialize cleanly");
         assert_eq!(null_clock.timestamp, "2026-12-07T02:41:50Z");
-        assert!(null_clock.session_phase.is_empty());
     }
 
     #[test]
@@ -2450,6 +2121,115 @@ mod tests {
                 err.contains("extended_hours=true"),
                 "expected extended_hours rejection for {cls:?}, got {err}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn submit_order_omits_blank_client_order_id_over_loopback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::with_capacity(4096);
+            let mut chunk = [0u8; 1024];
+            let header_end = loop {
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "eof before headers");
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let hdr_str = String::from_utf8_lossy(&buf[..header_end]);
+            let content_len: usize = hdr_str
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while buf.len() < header_end + content_len {
+                let n = stream.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let body = String::from_utf8_lossy(
+                &buf[header_end..(header_end + content_len).min(buf.len())],
+            )
+            .to_string();
+            let resp_body = r#"{
+                "id": "alp-blank-cid-1",
+                "client_order_id": null,
+                "symbol": "NVDA",
+                "asset_class": "us_equity",
+                "qty": "2",
+                "filled_qty": "2",
+                "filled_avg_price": "125.00",
+                "side": "buy",
+                "type": "limit",
+                "limit_price": "125.00",
+                "status": "filled",
+                "filled_at": "2026-12-12T15:00:00Z"
+            }"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+            body
+        });
+
+        let broker = AlpacaBroker::new_with_base_url(
+            "PKTEST1234567890".to_string(),
+            "secret-test-value".to_string(),
+            format!("http://{addr}"),
+            false,
+        )
+        .unwrap();
+        let ord = OrderIntent {
+            client_order_id: String::new(),
+            symbol: "NVDA".to_string(),
+            asset_type: AssetType::Equity,
+            side: OrderSide::Buy,
+            order_type: OrderType::Limit,
+            quantity: FixedDecimal::from_i64(2).unwrap(),
+            limit_price: Some(FixedDecimal::from_i64(125).unwrap()),
+            stop_price: None,
+            option_type: None,
+            strike: None,
+            expiration: None,
+            position_intent: None,
+            extended_hours: false,
+            time_in_force: Some("day".to_string()),
+            order_class: None,
+            take_profit_price: None,
+            stop_loss_price: None,
+            stop_loss_limit_price: None,
+            rationale: "blank cid regression".to_string(),
+        };
+
+        let submission = broker.submit_order(&ord, None).await.unwrap();
+        let raw_body = server.await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw_body).unwrap();
+        assert!(
+            parsed.get("client_order_id").is_none(),
+            "blank client_order_id must be omitted on the wire, got {parsed}"
+        );
+        match submission {
+            OrderSubmission::Filled(fill) => {
+                assert_eq!(fill.broker_order_ref, "alp-blank-cid-1");
+                assert_eq!(fill.client_fill_id, "alpaca-alp-blank-cid-1");
+            }
+            other => panic!("expected Filled submission, got {other:?}"),
         }
     }
 }
