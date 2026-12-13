@@ -101,7 +101,7 @@ sudo chown "$(id -u):$(id -g)" "${STACK_DIR}"
 
 # 1. Clone into the empty STACK_DIR first
 cd "${STACK_DIR}"
-git clone https://github.com/quant-vibe/quantvibe-agent.git .
+git clone https://github.com/quant-vibe/agent.git .
 
 # 2. Create the locked-down OAuth credential directory (owned by container UID/GID 1000:1000)
 #    (Note: docker-compose.byoa.yml stores agent & gateway state in Docker named volumes
