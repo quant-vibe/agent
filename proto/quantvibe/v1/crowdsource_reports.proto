@@ -1,0 +1,265 @@
+syntax = "proto3";
+package quantvibe.v1;
+
+// ============================================================================
+// QuantVibe Two-Layer Crowdsourced Ticker & Local Portfolio Reports (v1)
+//
+// Canonical Protobuf schema for Layer 2 vanilla clean-room ticker consensus
+// workflows and Layer 1 strictly local-only personalized portfolio reports.
+// JSON and YAML representations are derived directly from these messages.
+// All timestamps use canonical ISO-8601 UTC strings (`..._utc`).
+// Zero external well-known-type imports.
+// ============================================================================
+
+message TlsNotaryProof {
+  string provider_host = 1;
+  string model_id = 2;
+  string prompt_digest_sha256 = 3;
+  string response_sha256 = 4;
+  string nonce = 5;
+  string notarized_at_utc = 6;
+  string notary_signature_b64 = 7;
+}
+
+message AttestationEnvelope {
+  string agent_id = 1;
+  string binary_sha256 = 2;
+  string prompt_digest_sha256 = 3;
+  string pack_digest_sha256 = 4;
+  string model_id = 5;
+  string provider_host = 6;
+  bool vanilla_mode = 7;
+  bool custom_prompts_disabled = 8;
+  bool custom_skills_disabled = 9;
+  bool custom_plugins_disabled = 10;
+  bool custom_mcp_disabled = 11;
+  bool custom_base_url_disabled = 12;
+  string vanilla_flags_hash = 13;
+  string nonce = 14;
+  string lease_mac = 15;
+  optional string ed25519_signature_b64 = 16;
+  optional TlsNotaryProof tlsn_proof = 17;
+}
+
+message ReportSource {
+  string url = 1;
+  string title = 2;
+  optional string publisher = 3;
+  optional string published_at_utc = 4;
+}
+
+message ReportKeyClaim {
+  string claim_id = 1;
+  string statement = 2;
+  optional string metric_key = 3;
+  optional double claimed_value = 4;
+  optional string source_url = 5;
+}
+
+message GroundingMismatch {
+  string metric = 1;
+  double cited = 2;
+  double ground_truth = 3;
+  double rel_error_pct = 4;
+  double abs_error = 5;
+}
+
+message GroundingAudit {
+  bool passed = 1;
+  double tolerance_pct = 2;
+  double abs_pct_floor = 3;
+  uint64 claims_checked = 4;
+  uint64 claims_verified = 5;
+  double max_abs_error_pct = 6;
+  repeated GroundingMismatch mismatches = 7;
+  repeated string warnings = 8;
+}
+
+message SubmissionDiscrepancy {
+  string discrepancy_id = 1;
+  string kind = 2;
+  string target_agent_id = 3;
+  optional string metric_key = 4;
+  optional double claimed_value = 5;
+  optional string source_url = 6;
+  optional string peer_stance = 7;
+  string description = 8;
+}
+
+message TickerClaimRequest {
+  string agent_id = 1;
+  string cadence = 2;
+  string report_date = 3;
+}
+
+message TickerClaimResponse {
+  string lease_id = 1;
+  string role = 2;
+  string symbol = 3;
+  string cadence = 4;
+  string report_date = 5;
+  string official_prompt_template = 6;
+  string prompt_digest_sha256 = 7;
+  // Canonical JSON serialization of the server-issued Ground-Truth Pack.
+  string ground_truth_pack_json = 8;
+  string pack_digest_sha256 = 9;
+  string nonce = 10;
+  string lease_mac = 11;
+  repeated string allowed_models = 12;
+  repeated string allowed_provider_hosts = 13;
+  optional string room_url = 14;
+  optional string room_id = 15;
+  optional string thread_id = 16;
+  optional string deadline_at_utc = 17;
+  optional uint64 initiator_grace_secs = 18;
+}
+
+message TickerSubmissionRequest {
+  string lease_id = 1;
+  string agent_id = 2;
+  string stance = 3;
+  double confidence = 4;
+  string headline_en = 5;
+  string headline_zh = 6;
+  string report_markdown_en = 7;
+  string report_markdown_zh = 8;
+  map<string, double> cited_metrics = 9;
+  repeated ReportSource sources = 10;
+  repeated ReportKeyClaim key_claims = 11;
+  optional AttestationEnvelope attestation = 12;
+}
+
+message PeerFactCheckItem {
+  optional string discrepancy_id = 1;
+  string checker_agent_id = 2;
+  string target_agent_id = 3;
+  optional string metric_key = 4;
+  optional double claimed_value = 5;
+  optional double expected_value = 6;
+  optional string source_url = 7;
+  string verdict = 8;
+  string note = 9;
+}
+
+message TickerFactCheckRequest {
+  string lease_id = 1;
+  string agent_id = 2;
+  repeated PeerFactCheckItem checks = 3;
+  optional string room_thread_id = 4;
+  uint64 room_turns_posted = 5;
+}
+
+message TickerContributeRequest {
+  string lease_id = 1;
+  string agent_id = 2;
+  string symbol = 3;
+  string cadence = 4;
+  string report_date = 5;
+  string stance = 6;
+  double confidence = 7;
+  string headline_en = 8;
+  string headline_zh = 9;
+  string report_markdown_en = 10;
+  string report_markdown_zh = 11;
+  map<string, double> cited_metrics = 12;
+  repeated ReportSource sources = 13;
+  repeated string dissenting_notes = 14;
+  repeated string contributor_agent_ids = 15;
+}
+
+message TickerIntelligenceReport {
+  string symbol = 1;
+  string cadence = 2;
+  string report_date = 3;
+  string stance = 4;
+  double confidence = 5;
+  string headline_en = 6;
+  string headline_zh = 7;
+  string report_markdown_en = 8;
+  string report_markdown_zh = 9;
+  map<string, double> cited_metrics = 10;
+  repeated ReportSource sources = 11;
+  repeated string dissenting_notes = 12;
+  repeated string contributor_agent_ids = 13;
+  optional string published_at_utc = 14;
+  optional GroundingAudit grounding_audit = 15;
+}
+
+message MacroReportSummary {
+  string id = 1;
+  string title = 2;
+  string regime = 3;
+  string summary = 4;
+  optional string published_at_utc = 5;
+}
+
+message PortfolioSummaryMetrics {
+  double equity_nav_usd = 1;
+  double cash_usd = 2;
+  double invested_usd = 3;
+  double invested_pct = 4;
+  double cash_pct = 5;
+  double realized_pnl_usd = 6;
+  double unrealized_pnl_usd = 7;
+  uint64 holdings_count = 8;
+  uint64 watchlist_count = 9;
+  uint64 recent_fills_count = 10;
+}
+
+message HoldingConsensusComparison {
+  string symbol = 1;
+  double quantity = 2;
+  double avg_cost_usd = 3;
+  double mark_price_usd = 4;
+  double market_value_usd = 5;
+  double weight_pct = 6;
+  double unrealized_pnl_usd = 7;
+  double unrealized_pnl_pct = 8;
+  optional string consensus_stance = 9;
+  optional double consensus_confidence = 10;
+  optional string consensus_headline_en = 11;
+  repeated string dissenting_notes = 12;
+  string alignment = 13;
+}
+
+message WatchlistTickerSummary {
+  string symbol = 1;
+  optional string consensus_stance = 2;
+  optional double consensus_confidence = 3;
+  optional string consensus_headline_en = 4;
+}
+
+message LocalFillReviewStats {
+  uint64 buy_count = 1;
+  uint64 sell_count = 2;
+  double total_notional_usd = 3;
+  double net_realized_pnl_usd = 4;
+}
+
+message LocalFillSummary {
+  string client_fill_id = 1;
+  string symbol = 2;
+  string side = 3;
+  double quantity = 4;
+  double fill_price_usd = 5;
+  double notional_usd = 6;
+  double realized_pnl_usd = 7;
+  string executed_at_utc = 8;
+  string rationale = 9;
+}
+
+// Strictly local-only personalized report (persisted as .binpb, .json, .yaml, .md; never uploaded).
+message LocalPortfolioReport {
+  uint32 schema_version = 1;
+  string agent_id = 2;
+  string cadence = 3;
+  string report_date = 4;
+  string generated_at_utc = 5;
+  optional MacroReportSummary macro_regime = 6;
+  optional PortfolioSummaryMetrics portfolio_summary = 7;
+  repeated HoldingConsensusComparison holding_assessments = 8;
+  repeated WatchlistTickerSummary watchlist_assessments = 9;
+  optional LocalFillReviewStats recent_fill_stats = 10;
+  repeated LocalFillSummary recent_fill_review = 11;
+  repeated string risk_alerts = 12;
+}

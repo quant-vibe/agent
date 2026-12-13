@@ -75,6 +75,8 @@ pub enum Commands {
     Policy(PolicyArgs),
     /// Strictly causal historical replay using real QuantVibe API bars/market-cycle and real LLM adapters
     Replay(crate::replay::ReplayArgs),
+    /// Generate personalized portfolio (Layer 1) and crowdsourced ticker (Layer 2) reports
+    Report(crate::crowdsource_report::ReportArgs),
 }
 
 #[derive(Debug, Args)]
@@ -367,6 +369,7 @@ pub async fn dispatch(cli: Cli) -> Result<()> {
         Commands::KillSwitch(args) => handle_kill_switch(args),
         Commands::Policy(args) => handle_policy(args),
         Commands::Replay(args) => crate::replay::handle_replay(args).await,
+        Commands::Report(args) => crate::crowdsource_report::handle_report(args).await,
     }
 }
 
