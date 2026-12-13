@@ -48,6 +48,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-swarm-room"
+version = "0.3.0"
+source = "git+https://github.com/omnisolo-llc/agent-swarm?tag=v0.4.0#b4fbabbd4ae9437690930936beafd7b356b373cd"
+dependencies = [
+ "async-trait",
+ "hex",
+ "hmac",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1234,6 +1252,7 @@ dependencies = [
  "agent-swarm-client",
  "agent-swarm-core",
  "agent-swarm-proto",
+ "agent-swarm-room",
  "alpaca-markets",
  "anyhow",
  "async-trait",

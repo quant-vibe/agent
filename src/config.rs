@@ -30,9 +30,14 @@ pub const DEFAULT_UI_BIND: &str = "127.0.0.1:8787";
 pub const DEFAULT_APPROVAL_TTL_SECONDS: u64 = 900;
 pub const DEFAULT_SCHEDULE_MODE: &str = "23_5";
 pub const DEFAULT_EXIT_MONITOR_INTERVAL_SECS: u64 = 60;
+pub const DEFAULT_AGENT_ROOM_DEADLINE_SECS: u64 = 120;
 
 fn default_exit_monitor_interval_secs() -> u64 {
     DEFAULT_EXIT_MONITOR_INTERVAL_SECS
+}
+
+fn default_agent_room_deadline_secs() -> u64 {
+    DEFAULT_AGENT_ROOM_DEADLINE_SECS
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -87,6 +92,8 @@ pub const FORBIDDEN_SECRET_FIELDS: &[&str] = &[
     "quantvibe_swarm_token",
     "trade_gateway_token",
     "quantvibe_trade_gateway_token",
+    "agent_room_api_key",
+    "quant_agent_room_api_key",
 ];
 
 const BUNDLED_SHORT_SLUGS: &[&str] = &[
@@ -396,6 +403,21 @@ pub struct AgentConfig {
     pub turbo_revoke_file: Option<String>,
     /// Stage B declarative fine-grained permission policy (`permission_policy` / `trade_permission_policy`).
     pub permission_policy: Option<PermissionPolicyConfig>,
+    /// Optional base URL of the bounded-time Agent Discussion Room service (`https://room.omnisolo.co`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_room_url: Option<String>,
+    /// Runtime-only API key for Agent Discussion Room (loaded exclusively from env; never serialized or logged).
+    #[serde(skip)]
+    pub agent_room_api_key: Option<String>,
+    /// Once-in-settings user consent allowing non-urgent orders & strategy reviews to join Agent Discussion Rooms.
+    #[serde(default)]
+    pub agent_room_consent_enabled: bool,
+    /// Hard wall-clock deadline (seconds, clamped `[15, 300]`) when waiting for room consensus.
+    #[serde(default = "default_agent_room_deadline_secs")]
+    pub agent_room_deadline_secs: u64,
+    /// Optional default room identifier for bounded-time peer discussions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_room_id: Option<String>,
 }
 
 fn mask_webhook_for_debug(raw: &str) -> String {
@@ -466,6 +488,17 @@ impl fmt::Debug for AgentConfig {
             .field("velocity_ledger_path", &self.velocity_ledger_path)
             .field("turbo_revoke_file", &self.turbo_revoke_file)
             .field("permission_policy", &self.permission_policy)
+            .field(
+                "agent_room_url",
+                &self.agent_room_url.as_deref().map(redact_url_userinfo),
+            )
+            .field(
+                "agent_room_api_key",
+                &self.agent_room_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("agent_room_consent_enabled", &self.agent_room_consent_enabled)
+            .field("agent_room_deadline_secs", &self.agent_room_deadline_secs)
+            .field("agent_room_id", &self.agent_room_id)
             .finish()
     }
 }
@@ -520,6 +553,11 @@ impl Default for AgentConfig {
             velocity_ledger_path: None,
             turbo_revoke_file: None,
             permission_policy: None,
+            agent_room_url: None,
+            agent_room_api_key: None,
+            agent_room_consent_enabled: false,
+            agent_room_deadline_secs: DEFAULT_AGENT_ROOM_DEADLINE_SECS,
+            agent_room_id: None,
         }
     }
 }
@@ -891,6 +929,20 @@ impl AgentConfig {
                     let s = value.expect_string(&key)?;
                     cfg.approval_webhook_url = if s.trim().is_empty() { None } else { Some(s) };
                 }
+                "agent_room_url" => {
+                    let s = value.expect_string(&key)?;
+                    cfg.agent_room_url = if s.trim().is_empty() { None } else { Some(s) };
+                }
+                "agent_room_consent_enabled" => {
+                    cfg.agent_room_consent_enabled = value.expect_bool(&key)?;
+                }
+                "agent_room_deadline_secs" => {
+                    cfg.agent_room_deadline_secs = value.expect_u64(&key)?.clamp(15, 300);
+                }
+                "agent_room_id" => {
+                    let s = value.expect_string(&key)?;
+                    cfg.agent_room_id = if s.trim().is_empty() { None } else { Some(s) };
+                }
                 "velocity_ledger_path" => {
                     let s = value.expect_string(&key)?;
                     cfg.velocity_ledger_path = if s.trim().is_empty() { None } else { Some(s) };
@@ -1148,6 +1200,35 @@ impl AgentConfig {
         }
         if let Some(v) = non_empty_env(env, "QUANTVIBE_FILL_CALLBACK_URL") {
             self.fill_callback_url = Some(v);
+        }
+        if let Some(v) = non_empty_env(env, "QUANT_AGENT_ROOM_URL")
+            .or_else(|| non_empty_env(env, "AGENT_ROOM_URL"))
+        {
+            self.agent_room_url = Some(v);
+        }
+        if let Some(v) = non_empty_env(env, "QUANT_AGENT_ROOM_API_KEY")
+            .or_else(|| non_empty_env(env, "AGENT_ROOM_API_KEY"))
+        {
+            self.agent_room_api_key = Some(v);
+        }
+        if let Some(v) = non_empty_env(env, "QUANT_AGENT_ROOM_CONSENT_ENABLED") {
+            let consent = parse_bool_str(&v).map_err(|reason| ConfigError::InvalidField {
+                field: "QUANT_AGENT_ROOM_CONSENT_ENABLED".to_string(),
+                value: v,
+                reason,
+            })?;
+            self.agent_room_consent_enabled = consent;
+        }
+        if let Some(v) = non_empty_env(env, "QUANT_AGENT_ROOM_DEADLINE_SECS") {
+            let secs = v.trim().parse::<u64>().map_err(|_| ConfigError::InvalidField {
+                field: "QUANT_AGENT_ROOM_DEADLINE_SECS".to_string(),
+                value: v,
+                reason: "expected positive integer seconds".to_string(),
+            })?;
+            self.agent_room_deadline_secs = secs.clamp(15, 300);
+        }
+        if let Some(v) = non_empty_env(env, "QUANT_AGENT_ROOM_ID") {
+            self.agent_room_id = Some(v);
         }
         if let Some(v) = non_empty_env(env, "QUANTVIBE_EXIT_MONITOR_INTERVAL_SECS") {
             self.exit_monitor_interval_secs =
