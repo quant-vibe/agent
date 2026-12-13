@@ -10,6 +10,7 @@ pub mod dlp;
 pub mod engine;
 pub mod exit_manager;
 pub mod mcp_server;
+pub mod mirror_evaluator;
 pub mod notify;
 pub mod permission;
 pub mod quantvibe_client;
