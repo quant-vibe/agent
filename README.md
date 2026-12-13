@@ -71,7 +71,7 @@ TEMPLATE_SLUG="system-short-term-alpha"        # system-short-term-alpha | syste
 sudo mkdir -p /srv/quantvibe-agent
 sudo chown "$(id -u):$(id -g)" /srv/quantvibe-agent
 cd /srv/quantvibe-agent
-git clone https://github.com/quant-vibe/quantvibe-agent.git .
+git clone https://github.com/quant-vibe/agent.git .
 
 # 3. Write your non-secret agent_config.txtpb (chmod 0444)
 cat > agent_config.txtpb <<EOF
