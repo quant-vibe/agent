@@ -1,6 +1,7 @@
 pub mod adapters;
 pub mod approvals;
 pub mod broker;
+pub mod cedar_guard;
 pub mod cli;
 pub mod config;
 pub mod decimal;
