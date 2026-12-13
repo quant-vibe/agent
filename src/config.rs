@@ -418,6 +418,9 @@ pub struct AgentConfig {
     /// Optional default room identifier for bounded-time peer discussions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_room_id: Option<String>,
+    /// Opt-in flag enabling participation in Layer 2 crowdsourced ticker consensus rounds (default `false`).
+    #[serde(default)]
+    pub crowdsource_reports_enabled: bool,
 }
 
 fn mask_webhook_for_debug(raw: &str) -> String {
@@ -499,6 +502,7 @@ impl fmt::Debug for AgentConfig {
             .field("agent_room_consent_enabled", &self.agent_room_consent_enabled)
             .field("agent_room_deadline_secs", &self.agent_room_deadline_secs)
             .field("agent_room_id", &self.agent_room_id)
+            .field("crowdsource_reports_enabled", &self.crowdsource_reports_enabled)
             .finish()
     }
 }
@@ -558,6 +562,7 @@ impl Default for AgentConfig {
             agent_room_consent_enabled: false,
             agent_room_deadline_secs: DEFAULT_AGENT_ROOM_DEADLINE_SECS,
             agent_room_id: None,
+            crowdsource_reports_enabled: false,
         }
     }
 }
@@ -943,6 +948,9 @@ impl AgentConfig {
                     let s = value.expect_string(&key)?;
                     cfg.agent_room_id = if s.trim().is_empty() { None } else { Some(s) };
                 }
+                "crowdsource_reports_enabled" => {
+                    cfg.crowdsource_reports_enabled = value.expect_bool(&key)?;
+                }
                 "velocity_ledger_path" => {
                     let s = value.expect_string(&key)?;
                     cfg.velocity_ledger_path = if s.trim().is_empty() { None } else { Some(s) };
@@ -1229,6 +1237,16 @@ impl AgentConfig {
         }
         if let Some(v) = non_empty_env(env, "QUANT_AGENT_ROOM_ID") {
             self.agent_room_id = Some(v);
+        }
+        if let Some(v) = non_empty_env(env, "QUANTVIBE_CROWDSOURCE_REPORTS_ENABLED")
+            .or_else(|| non_empty_env(env, "QUANT_CROWDSOURCE_REPORTS_ENABLED"))
+        {
+            let enabled = parse_bool_str(&v).map_err(|reason| ConfigError::InvalidField {
+                field: "QUANTVIBE_CROWDSOURCE_REPORTS_ENABLED".to_string(),
+                value: v,
+                reason,
+            })?;
+            self.crowdsource_reports_enabled = enabled;
         }
         if let Some(v) = non_empty_env(env, "QUANTVIBE_EXIT_MONITOR_INTERVAL_SECS") {
             self.exit_monitor_interval_secs =

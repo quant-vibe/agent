@@ -779,6 +779,7 @@ async fn handle_request(
         }
         (Method::GET, "/api/state") => handle_get_state(ctl).await,
         (Method::GET, "/api/status") => handle_get_status(ctl).await,
+        (Method::GET, "/v1/reports/local") => handle_get_local_reports(&req, ctl),
         (Method::GET, "/api/gateway/governance") => handle_get_gateway_governance(ctl).await,
         (Method::PUT, "/api/gateway/preferences") => handle_put_gateway_preferences(req, ctl).await,
         (Method::POST, p) if p.starts_with("/api/gateway/approvals/") && p.ends_with("/approve") => {
@@ -891,6 +892,35 @@ async fn handle_delete_secret(
             StatusCode::INTERNAL_SERVER_ERROR,
             &ctl.scrub_error(&err.to_string()),
         ),
+    }
+}
+
+fn handle_get_local_reports(
+    req: &Request<Incoming>,
+    ctl: Arc<UiControlState>,
+) -> Response<Full<Bytes>> {
+    let mut cadence: Option<String> = None;
+    let mut limit: usize = 20;
+    if let Some(q) = req.uri().query() {
+        for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+            match k.as_ref() {
+                "cadence" if !v.trim().is_empty() => cadence = Some(v.into_owned()),
+                "limit" => match v.trim().parse::<usize>() {
+                    Ok(n) if (1..=100).contains(&n) => limit = n,
+                    _ => return json_error(StatusCode::BAD_REQUEST, "limit must be between 1 and 100"),
+                },
+                _ => {}
+            }
+        }
+    }
+    let (cfg, _) = ctl.effective_config_and_overrides();
+    let state_dir = crate::crowdsource_report::resolve_reports_state_dir(&cfg);
+    match crate::crowdsource_report::list_local_reports(&state_dir, cadence.as_deref(), limit) {
+        Ok(reports) => json_ok(&json!({ "reports": reports })),
+        Err(err) if err.to_string().contains("unsupported cadence") => {
+            json_error(StatusCode::BAD_REQUEST, &err.to_string())
+        }
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &ctl.scrub_error(&err.to_string())),
     }
 }
 
