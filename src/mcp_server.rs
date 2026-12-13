@@ -233,6 +233,15 @@ pub async fn handle_jsonrpc_request(req: Value, client: &QuantVibeClient) -> Opt
             let Some(name) = params.get("name").and_then(Value::as_str) else {
                 return Some(jsonrpc_error(req_id, -32602, "Missing tool name"));
             };
+            if let Err(msg) = crate::cedar_guard::authorize_mcp_tool_call(
+                "quantvibe-mcp",
+                name,
+                crate::cedar_guard::READONLY_MCP_TOOLS,
+                false,
+                false,
+            ) {
+                return Some(jsonrpc_error(req_id, -32601, msg));
+            }
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
             let result = dispatch_readonly_tool(name, &args, client).await;
             match result {

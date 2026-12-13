@@ -238,7 +238,7 @@ impl DecisionAdapter for OpenAiCompatibleAdapter {
         let effective_buy_funds = ctx.effective_buy_funds_summary();
         let invested_cap = ctx.invested_cap_state();
         let invested_cap_json = invested_cap.as_ref().and_then(|r| r.as_ref().ok());
-        let user_payload = serde_json::to_string_pretty(&json!({
+        let raw_payload = json!({
             "run_id": ctx.run_id,
             "agent_id": ctx.agent_id,
             "benchmark_symbol": ctx.benchmark_symbol,
@@ -260,8 +260,15 @@ impl DecisionAdapter for OpenAiCompatibleAdapter {
             "ground_truth": ctx.ground_truth,
             "option_chains": ctx.option_chains,
             "desk_cards": ctx.desk_cards,
-        }))
-        .map_err(|e| AdapterError::Parse(e.to_string()))?;
+        });
+        // Preserve deterministic alphabetical top-level key ordering even when transitive
+        // dependencies enable `serde_json/preserve_order`.
+        let ordered_payload: std::collections::BTreeMap<&str, &serde_json::Value> = raw_payload
+            .as_object()
+            .map(|obj| obj.iter().map(|(k, v)| (k.as_str(), v)).collect())
+            .unwrap_or_default();
+        let user_payload = serde_json::to_string_pretty(&ordered_payload)
+            .map_err(|e| AdapterError::Parse(e.to_string()))?;
 
         let mut req_body = ChatCompletionRequest {
             model: self.model.clone(),

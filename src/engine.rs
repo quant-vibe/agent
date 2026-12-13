@@ -2740,6 +2740,25 @@ pub async fn run_once_cycle(
                 None
             };
 
+            if let Err(reason) = crate::cedar_guard::authorize_broker_order(
+                config,
+                order,
+                spot,
+                is_kill_switch_active(config),
+                risk_effect == PermissionRiskEffect::RiskReducing,
+                true,
+            ) {
+                if ledger_persisted {
+                    let _ = velocity_ledger.remove_entry(&order.client_order_id);
+                }
+                rejected_orders.push(RejectedOrder {
+                    order: order.clone(),
+                    code: "OMNI_POLICY_CEDAR_DENIED".to_string(),
+                    reason,
+                });
+                continue;
+            }
+
             let effective_rationale = resolve_order_rationale(order, &decision.run_analysis);
             submit_attempts += 1;
             match broker.submit_order(order, spot).await {
