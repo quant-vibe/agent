@@ -4,6 +4,7 @@ use super::alpaca::{
 };
 use crate::broker::{BrokerError, OpenOrder};
 use crate::decimal::FixedDecimal;
+use crate::risk::OrderType;
 use crate::symbols::canonicalize_symbol;
 use alpaca_markets::Order;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -29,98 +30,137 @@ pub(crate) fn is_terminal_alpaca_status(status: &str) -> bool {
     )
 }
 
-/// Returns `true` when the raw Alpaca wire order has `order_class == "bracket"`.
-///
-/// Explicitly excludes `"oto"`, `"oco"`, and `"simple"` orders so single-exit `oto` parents
-/// never trigger false bracket recovery or contaminate fail-closed mapping.
-pub(crate) fn is_raw_bracket_parent_wire(order: &Order) -> bool {
+fn is_bracket_order_class(order: &Order) -> bool {
     order
         .order_class
         .as_deref()
         .is_some_and(|c| c.trim().eq_ignore_ascii_case("bracket"))
 }
 
-/// Tracks open bracket parents and detached child legs discovered from `status=open&nested=true`
-/// so we can recover `held` stop-loss legs per `parent_order_id` without whole-symbol blind spots.
-#[derive(Debug, Default)]
-pub(crate) struct OpenOrderScan {
-    pub(crate) open_parent_ids: HashSet<String>,
-    /// `canonical_symbol -> (parent_order_id -> count of non-terminal child legs already seen)`.
-    pub(crate) detached_by_symbol_parent: BTreeMap<String, BTreeMap<String, usize>>,
-    /// Detached bracket `parent_order_id`s already resolved via `status=closed&nested=true`.
-    pub(crate) resolved_parent_ids: HashSet<String>,
+/// Pre-filter raw Alpaca wire orders before mapping so malformed unrelated historical `simple`/`oco`
+/// rows cannot fail `list_open_orders` recovery.
+pub(crate) fn is_raw_bracket_parent_wire(order: &Order) -> bool {
+    is_bracket_order_class(order) && order.legs.as_ref().is_some_and(|legs| !legs.is_empty())
 }
 
-/// Inspects an order (and recursively its nested `legs`) from `status=open&nested=true`.
-pub(crate) fn scan_open_order_tree(
-    ord: &Order,
-    inherited_parent_id: Option<&str>,
-    scan: &mut OpenOrderScan,
-) {
-    let has_nested_legs = ord.legs.as_ref().is_some_and(|l| !l.is_empty());
-    let own_parent_id = ord
-        .parent_order_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or(inherited_parent_id);
+#[derive(Debug, Default)]
+struct DetachedBracketParentGroup {
+    has_stop: bool,
+    has_limit: bool,
+    leg_ids: BTreeSet<String>,
+}
 
-    if (has_nested_legs || (is_raw_bracket_parent_wire(ord) && own_parent_id.is_none()))
-        && !ord.id.trim().is_empty()
-    {
-        scan.open_parent_ids.insert(ord.id.trim().to_string());
+#[derive(Debug, Default)]
+struct SymbolDetachedBracketState {
+    wire_symbol: String,
+    unlinked_leg_ids: BTreeSet<String>,
+    by_parent: BTreeMap<String, DetachedBracketParentGroup>,
+}
+
+/// Tracks open bracket legs and parent IDs discovered from `status=open&nested=true` so hidden
+/// `held` stop-loss legs are recovered per `parent_order_id` and per open leg ID.
+#[derive(Debug, Default)]
+pub(crate) struct OpenOrderScan {
+    seen_ids: BTreeSet<String>,
+    open_bracket_ids: BTreeSet<String>,
+    open_bracket_parent_ids: BTreeSet<String>,
+    covered_open_leg_ids: BTreeSet<String>,
+    covered_parent_ids: BTreeSet<String>,
+    by_symbol: BTreeMap<String, SymbolDetachedBracketState>,
+}
+
+/// Inspects an open order tree, deduplicating visible IDs and tracking top-level detached `bracket`
+/// legs per `(symbol, parent_order_id)` or unlinked leg ID.
+pub(crate) fn scan_open_order_tree(ord: &Order, in_nested_legs: bool, scan: &mut OpenOrderScan) {
+    let clean_id = ord.id.trim();
+    if !clean_id.is_empty() {
+        scan.seen_ids.insert(clean_id.to_string());
     }
 
-    if let Some(pid) = own_parent_id {
-        if is_raw_bracket_parent_wire(ord)
-            && !is_terminal_alpaca_status(&ord.status)
-            && !scan.open_parent_ids.contains(pid)
-        {
-            let sym = canonicalize_symbol(&ord.symbol);
-            if !sym.is_empty() {
-                *scan
-                    .detached_by_symbol_parent
-                    .entry(sym)
-                    .or_default()
-                    .entry(pid.to_string())
-                    .or_insert(0) += 1;
+    let has_no_nested_legs = ord.legs.as_ref().is_none_or(Vec::is_empty);
+    if !in_nested_legs
+        && has_no_nested_legs
+        && !is_terminal_alpaca_status(&ord.status)
+        && is_bracket_order_class(ord)
+    {
+        let canon_sym = canonicalize_symbol(&ord.symbol);
+        if !canon_sym.is_empty() {
+            let entry = scan.by_symbol.entry(canon_sym).or_default();
+            if entry.wire_symbol.is_empty() {
+                let raw_sym = ord.symbol.trim().to_ascii_uppercase();
+                if !raw_sym.is_empty() {
+                    entry.wire_symbol = raw_sym;
+                }
+            }
+            if !clean_id.is_empty() {
+                scan.open_bracket_ids.insert(clean_id.to_string());
+            }
+            if let Some(pid) = ord
+                .parent_order_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                scan.open_bracket_parent_ids.insert(pid.to_string());
+                let group = entry.by_parent.entry(pid.to_string()).or_default();
+                if !clean_id.is_empty() {
+                    group.leg_ids.insert(clean_id.to_string());
+                }
+                match parse_alpaca_order_type(&ord.order_type) {
+                    OrderType::Stop | OrderType::StopLimit => group.has_stop = true,
+                    OrderType::Limit => group.has_limit = true,
+                    OrderType::Market => {}
+                }
+            } else {
+                entry.unlinked_leg_ids.insert(clean_id.to_string());
             }
         }
     }
 
     if let Some(ref legs) = ord.legs {
-        let next_parent = (!ord.id.trim().is_empty())
-            .then_some(ord.id.trim())
-            .or(own_parent_id);
         for leg in legs {
-            scan_open_order_tree(leg, next_parent, scan);
+            scan_open_order_tree(leg, true, scan);
         }
     }
 }
 
-/// Returns sorted canonical symbols containing at least one unresolved detached `bracket`
-/// `parent_order_id` with fewer than 2 non-terminal legs in `status=open`.
+/// Returns wire symbols holding any detached non-terminal `bracket` leg lacking a paired
+/// `limit` + `stop`/`stop_limit` sibling in the same `parent_order_id` group, or unlinked to any
+/// `parent_order_id`.
 pub(crate) fn collect_orphan_bracket_symbols(scan: &OpenOrderScan) -> Vec<String> {
-    let mut syms = BTreeSet::new();
-    for (sym, parents) in &scan.detached_by_symbol_parent {
-        if parents.iter().any(|(pid, &count)| {
-            !scan.open_parent_ids.contains(pid)
-                && !scan.resolved_parent_ids.contains(pid)
-                && count < 2
-        }) {
-            syms.insert(sym.clone());
-        }
-    }
-    syms.into_iter().collect()
+    scan.by_symbol
+        .values()
+        .filter(|st| {
+            !st.wire_symbol.is_empty()
+                && (!st.unlinked_leg_ids.is_empty()
+                    || st.by_parent.values().any(|g| !g.has_stop || !g.has_limit))
+        })
+        .map(|st| st.wire_symbol.clone())
+        .collect()
 }
 
-/// Returns `true` if `symbol` still has an unresolved detached bracket parent after a batched page.
+/// Returns `true` if `symbol` still has any orphan/unlinked detached `bracket` leg whose closed
+/// parent has not yet been matched in `scan`, so crowded 500-row batches retry it singly.
 pub(crate) fn symbol_needs_crowding_retry(scan: &OpenOrderScan, symbol: &str) -> bool {
-    let Some(parents) = scan.detached_by_symbol_parent.get(symbol) else {
+    let canon = canonicalize_symbol(symbol);
+    let Some(st) = scan.by_symbol.get(&canon) else {
         return false;
     };
-    parents.iter().any(|(pid, &count)| {
-        !scan.open_parent_ids.contains(pid) && !scan.resolved_parent_ids.contains(pid) && count < 2
+    if st
+        .unlinked_leg_ids
+        .iter()
+        .any(|lid| lid.is_empty() || !scan.covered_open_leg_ids.contains(lid))
+    {
+        return true;
+    }
+    st.by_parent.iter().any(|(pid, group)| {
+        (!group.has_stop || !group.has_limit)
+            && !scan.covered_parent_ids.contains(pid)
+            && (group.leg_ids.is_empty()
+                || group
+                    .leg_ids
+                    .iter()
+                    .any(|lid| !scan.covered_open_leg_ids.contains(lid)))
     })
 }
 
@@ -156,7 +196,12 @@ pub(crate) fn map_wire_order_to_open_order(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .or_else(|| inherited_parent_id.map(str::to_string));
+        .or_else(|| {
+            inherited_parent_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
 
     Ok(Some(OpenOrder {
         broker_order_ref: o.id.clone(),
@@ -188,10 +233,9 @@ pub(crate) fn map_wire_order_to_open_order(
 }
 
 /// Flattens an `open` response tree (top-level orders + nested `legs`) into deduplicated
-/// [`OpenOrder`]s with `parent_order_id` backfilled when omitted on child legs.
+/// [`OpenOrder`]s with `parent_order_id` backfilled when omitted on nested child legs.
 pub(crate) fn flatten_open_order_tree(
     raw_orders: &[Order],
-    seen_ids: &mut HashSet<String>,
     out: &mut Vec<OpenOrder>,
 ) -> Result<(), BrokerError> {
     fn push_recursive(
@@ -221,78 +265,69 @@ pub(crate) fn flatten_open_order_tree(
         Ok(())
     }
 
+    let mut seen_ids = HashSet::new();
     for ord in raw_orders {
-        push_recursive(ord, None, seen_ids, out)?;
+        push_recursive(ord, None, &mut seen_ids, out)?;
     }
     Ok(())
 }
 
-/// Extracts non-terminal bracket legs (notably `status="held"` stops) from pre-filtered raw
-/// `order_class == "bracket"` closed parent orders, deduplicating by order ID and recording
-/// `parent_order_id` backfills.
+/// Extracts non-terminal hidden legs from closed `bracket` parents proven active by matching an
+/// open bracket child ID or `parent_order_id`.
 pub(crate) fn collect_recovered_bracket_legs(
-    closed_bracket_orders: &[Order],
+    closed_bracket_parents: &[Order],
     scan: &mut OpenOrderScan,
-    seen_ids: &mut HashSet<String>,
     parent_backfills: &mut BTreeMap<String, String>,
 ) -> Result<Vec<OpenOrder>, BrokerError> {
     let mut recovered = Vec::new();
 
-    for ord in closed_bracket_orders {
-        if !is_raw_bracket_parent_wire(ord) {
+    for parent in closed_bracket_parents {
+        if !is_raw_bracket_parent_wire(parent) {
             continue;
         }
-        let top_id = ord.id.trim();
-        let sym = canonicalize_symbol(&ord.symbol);
-        let is_unresolved_detached = |pid: &str| -> bool {
-            !pid.is_empty()
-                && !scan.open_parent_ids.contains(pid)
-                && scan
-                    .detached_by_symbol_parent
-                    .get(&sym)
-                    .is_some_and(|m| m.contains_key(pid))
+        let Some(ref legs) = parent.legs else {
+            continue;
         };
+        let parent_id = parent.id.trim().to_string();
+        let matched_open_ids: Vec<String> = legs
+            .iter()
+            .filter_map(|leg| {
+                let lid = leg.id.trim();
+                (!lid.is_empty() && scan.open_bracket_ids.contains(lid)).then(|| lid.to_string())
+            })
+            .collect();
+        let parent_matches_open = (!parent_id.is_empty()
+            && scan.open_bracket_parent_ids.contains(&parent_id))
+            || !matched_open_ids.is_empty();
+        if !parent_matches_open {
+            continue;
+        }
 
-        // Case 1: Parent closed order with nested `legs`.
-        if let Some(ref legs) = ord.legs {
-            if !top_id.is_empty() && is_unresolved_detached(top_id) {
-                scan.resolved_parent_ids.insert(top_id.to_string());
-                for leg in legs {
-                    let leg_id = leg.id.trim();
-                    if !leg_id.is_empty() {
-                        parent_backfills
-                            .entry(leg_id.to_string())
-                            .or_insert_with(|| top_id.to_string());
-                    }
-                    if !is_terminal_alpaca_status(&leg.status)
-                        && (leg_id.is_empty() || seen_ids.insert(leg_id.to_string()))
-                    {
-                        if let Some(mapped) = map_wire_order_to_open_order(leg, Some(top_id))? {
-                            recovered.push(mapped);
-                        }
-                    }
-                }
+        if !parent_id.is_empty() {
+            scan.covered_parent_ids.insert(parent_id.clone());
+        }
+        for lid in matched_open_ids {
+            scan.covered_open_leg_ids.insert(lid.clone());
+            if !parent_id.is_empty() {
+                parent_backfills
+                    .entry(lid)
+                    .or_insert_with(|| parent_id.clone());
             }
         }
 
-        // Case 2: Non-terminal detached leg surfaced directly in `status=all`/`closed` response.
-        if let Some(pid) = ord
-            .parent_order_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if is_unresolved_detached(pid) && !is_terminal_alpaca_status(&ord.status) {
-                if !top_id.is_empty() {
-                    parent_backfills
-                        .entry(top_id.to_string())
-                        .or_insert_with(|| pid.to_string());
-                }
-                if top_id.is_empty() || seen_ids.insert(top_id.to_string()) {
-                    if let Some(mapped) = map_wire_order_to_open_order(ord, Some(pid))? {
-                        recovered.push(mapped);
-                    }
-                }
+        for leg in legs {
+            if is_terminal_alpaca_status(&leg.status) {
+                continue;
+            }
+            let leg_id = leg.id.trim().to_string();
+            if leg_id.is_empty() || !scan.seen_ids.insert(leg_id) {
+                continue;
+            }
+            if let Some(mapped) = map_wire_order_to_open_order(
+                leg,
+                (!parent_id.is_empty()).then_some(parent_id.as_str()),
+            )? {
+                recovered.push(mapped);
             }
         }
     }
@@ -300,7 +335,8 @@ pub(crate) fn collect_recovered_bracket_legs(
     Ok(recovered)
 }
 
-/// Backfills missing `parent_order_id` on previously collected open orders.
+/// Propagates `parent_order_id` onto matched open detached bracket siblings so downstream exit
+/// coverage deduplication pairs TP and recovered SL legs under one parent key.
 pub(crate) fn backfill_parent_order_ids(
     orders: &mut [OpenOrder],
     parent_backfills: &BTreeMap<String, String>,
@@ -312,7 +348,7 @@ pub(crate) fn backfill_parent_order_ids(
             .map(str::trim)
             .is_none_or(str::is_empty);
         if missing_parent {
-            if let Some(pid) = parent_backfills.get(&ord.broker_order_ref) {
+            if let Some(pid) = parent_backfills.get(ord.broker_order_ref.trim()) {
                 ord.parent_order_id = Some(pid.clone());
             }
         }

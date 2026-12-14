@@ -2,13 +2,14 @@ use crate::dlp::{scan_text, DlpScanMode};
 use agent_swarm_core::{McpServerSpec, McpTransportSpec};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 use url::Url;
 
 pub(crate) const MAX_STAGED_SKILL_FILES: usize = 256;
 pub(crate) const MAX_STAGED_SKILL_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_STAGED_SKILL_SINGLE_FILE_BYTES: usize = 512 * 1024;
+pub(crate) const MAX_STAGED_SKILL_DEPTH: usize = 8;
 
 /// Normalizes a configured QuantVibe base URL to the platform MCP endpoint.
 ///
@@ -53,11 +54,11 @@ pub(crate) fn build_quantvibe_http_mcp_spec(
     }
 }
 
-/// Splits `QUANT_SKILLS_DIRS` (colon- or comma-separated) and stages regular files into
-/// `dest_skills_dir` with read-only permissions.
+/// Splits `QUANT_SKILLS_DIRS` (colon- or comma-separated) and stages regular UTF-8 files into
+/// `dest_skills_dir` with owner-only `0o600` permissions.
 ///
-/// Rejects path traversal (`..`), DLP secret hits, and oversized skill trees; skips missing
-/// roots and symlinks without following them.
+/// Rejects path traversal (`..`), non-UTF-8 files, DLP secret hits, and oversized/deep skill
+/// trees; skips dotfiles (`.env`, `.git*`), missing roots, and symlinks without following them.
 pub(crate) fn stage_skills_from_dirs(raw_dirs: &str, dest_skills_dir: &Path) -> io::Result<usize> {
     let mut file_count = 0usize;
     let mut total_bytes = 0usize;
@@ -90,6 +91,7 @@ pub(crate) fn stage_skills_from_dirs(raw_dirs: &str, dest_skills_dir: &Path) -> 
             &canon,
             &canon,
             dest_skills_dir,
+            0,
             &mut file_count,
             &mut total_bytes,
         )?;
@@ -98,13 +100,46 @@ pub(crate) fn stage_skills_from_dirs(raw_dirs: &str, dest_skills_dir: &Path) -> 
     Ok(file_count)
 }
 
+fn open_regular_file_nofollow(path: &Path) -> io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Linux / BSD / macOS O_NOFOLLOW flag checks: avoid adding `libc` dep to public manifest.
+        #[cfg(target_os = "linux")]
+        opts.custom_flags(0o400000);
+        #[cfg(target_os = "macos")]
+        opts.custom_flags(0x0100);
+    }
+    let file = opts.open(path)?;
+    let fmeta = file.metadata()?;
+    if !fmeta.is_file() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "staged skill entry `{}` is not a regular file",
+                path.display()
+            ),
+        ));
+    }
+    Ok(file)
+}
+
 fn stage_dir_recursive(
     root_canon: &Path,
     cur_dir: &Path,
     dest_skills_dir: &Path,
+    depth: usize,
     file_count: &mut usize,
     total_bytes: &mut usize,
 ) -> io::Result<()> {
+    if depth > MAX_STAGED_SKILL_DEPTH {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("staged skill directory depth limit ({MAX_STAGED_SKILL_DEPTH}) exceeded"),
+        ));
+    }
     let mut entries: Vec<PathBuf> = fs::read_dir(cur_dir)?
         .filter_map(|res| res.ok().map(|e| e.path()))
         .collect();
@@ -114,7 +149,7 @@ fn stage_dir_recursive(
         let Some(name) = src_path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if name == "." || name == ".." || name.starts_with(".git") {
+        if name.starts_with('.') {
             continue;
         }
         let meta = fs::symlink_metadata(&src_path)?;
@@ -141,6 +176,7 @@ fn stage_dir_recursive(
                 root_canon,
                 &src_path,
                 dest_skills_dir,
+                depth + 1,
                 file_count,
                 total_bytes,
             )?;
@@ -151,8 +187,11 @@ fn stage_dir_recursive(
                     format!("staged skill file limit ({MAX_STAGED_SKILL_FILES}) exceeded"),
                 ));
             }
-            let len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
-            if len > MAX_STAGED_SKILL_SINGLE_FILE_BYTES {
+            let file = open_regular_file_nofollow(&src_path)?;
+            let mut bytes = Vec::new();
+            file.take((MAX_STAGED_SKILL_SINGLE_FILE_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > MAX_STAGED_SKILL_SINGLE_FILE_BYTES {
                 return Err(io::Error::new(
                     ErrorKind::InvalidInput,
                     format!(
@@ -162,7 +201,10 @@ fn stage_dir_recursive(
                     ),
                 ));
             }
-            if total_bytes.saturating_add(len) > MAX_STAGED_SKILL_TOTAL_BYTES {
+            let next_total = total_bytes.checked_add(bytes.len()).ok_or_else(|| {
+                io::Error::new(ErrorKind::InvalidInput, "staged skills size overflow")
+            })?;
+            if next_total > MAX_STAGED_SKILL_TOTAL_BYTES {
                 return Err(io::Error::new(
                     ErrorKind::InvalidInput,
                     format!(
@@ -171,34 +213,40 @@ fn stage_dir_recursive(
                 ));
             }
 
-            let bytes = fs::read(&src_path)?;
-            if let Ok(text) = std::str::from_utf8(&bytes) {
-                let dlp = scan_text(text, DlpScanMode::ConfigFile);
-                if !dlp.passed {
-                    let rule_ids: Vec<&str> =
-                        dlp.violations.iter().map(|v| v.rule_id.as_str()).collect();
-                    return Err(io::Error::new(
-                        ErrorKind::PermissionDenied,
-                        format!(
-                            "staged skill file `{}` blocked by DLP ({})",
-                            rel.display(),
-                            rule_ids.join(", ")
-                        ),
-                    ));
-                }
+            let text = std::str::from_utf8(&bytes).map_err(|_| {
+                io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("staged skill file `{}` must be valid UTF-8", rel.display()),
+                )
+            })?;
+            let dlp = scan_text(text, DlpScanMode::ConfigFile);
+            if !dlp.passed {
+                let rule_ids: Vec<&str> =
+                    dlp.violations.iter().map(|v| v.rule_id.as_str()).collect();
+                return Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    format!(
+                        "staged skill file `{}` blocked by DLP ({})",
+                        rel.display(),
+                        rule_ids.join(", ")
+                    ),
+                ));
             }
 
             if let Some(parent) = dst_path.parent() {
                 fs::create_dir_all(parent)?;
             }
+            if dst_path.exists() {
+                let _ = fs::remove_file(&dst_path);
+            }
             fs::write(&dst_path, &bytes)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&dst_path, fs::Permissions::from_mode(0o444))?;
+                fs::set_permissions(&dst_path, fs::Permissions::from_mode(0o600))?;
             }
             *file_count += 1;
-            *total_bytes += bytes.len();
+            *total_bytes = next_total;
         }
     }
     Ok(())
@@ -255,12 +303,13 @@ mod tests {
     }
 
     #[test]
-    fn stage_skills_copies_regular_files_rejects_traversal_and_skips_symlinks() {
+    fn stage_skills_copies_regular_files_rejects_traversal_and_skips_symlinks_and_dotfiles() {
         let src = TempDir::new().unwrap();
         let dest = TempDir::new().unwrap();
         let skill_dir = src.path().join("alpha-skill");
         fs::create_dir_all(&skill_dir).unwrap();
         fs::write(skill_dir.join("SKILL.md"), "# Alpha Skill\nRead-only.").unwrap();
+        fs::write(skill_dir.join(".env"), "IGNORED=1").unwrap();
 
         #[cfg(unix)]
         {
@@ -275,13 +324,14 @@ mod tests {
         assert_eq!(count, 1);
         assert!(dest_skills.join("alpha-skill/SKILL.md").is_file());
         assert!(!dest_skills.join("alpha-skill/link.txt").exists());
+        assert!(!dest_skills.join("alpha-skill/.env").exists());
 
         let err = stage_skills_from_dirs("../escape", &dest_skills).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
     }
 
     #[test]
-    fn stage_skills_blocks_secrets_via_dlp() {
+    fn stage_skills_blocks_secrets_non_utf8_and_overwrites_duplicates_cleanly() {
         let src = TempDir::new().unwrap();
         let dest = TempDir::new().unwrap();
         let skill_dir = src.path().join("bad-skill");
@@ -294,5 +344,30 @@ mod tests {
         let err = stage_skills_from_dirs(src.path().to_str().unwrap(), &dest.path().join("skills"))
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+
+        let bin_src = TempDir::new().unwrap();
+        let bin_dir = bin_src.path().join("bin-skill");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::write(bin_dir.join("SKILL.md"), [0xff, 0xfe, 0x00, 0x01]).unwrap();
+        let bin_err = stage_skills_from_dirs(
+            bin_src.path().to_str().unwrap(),
+            &dest.path().join("skills2"),
+        )
+        .unwrap_err();
+        assert_eq!(bin_err.kind(), ErrorKind::InvalidData);
+
+        let r1 = TempDir::new().unwrap();
+        let r2 = TempDir::new().unwrap();
+        fs::create_dir_all(r1.path().join("shared")).unwrap();
+        fs::create_dir_all(r2.path().join("shared")).unwrap();
+        fs::write(r1.path().join("shared/SKILL.md"), "v1").unwrap();
+        fs::write(r2.path().join("shared/SKILL.md"), "v2").unwrap();
+        let dup_dest = dest.path().join("skills3");
+        let combined = format!("{}:{}", r1.path().display(), r2.path().display());
+        assert_eq!(stage_skills_from_dirs(&combined, &dup_dest).unwrap(), 2);
+        assert_eq!(
+            fs::read_to_string(dup_dest.join("shared/SKILL.md")).unwrap(),
+            "v2"
+        );
     }
 }

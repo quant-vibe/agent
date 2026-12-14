@@ -662,16 +662,20 @@ impl ExitOrderManager {
         } else {
             OrderSide::Buy
         };
+        let event_order_id = event.order_id.trim();
         let matches_short_exit_plan = side_lower == "buy"
             && initial_state.pending_exit_plans.values().any(|p| {
                 p.side == OrderSide::Sell
                     && !p.status.is_terminal()
                     && symbols_equal(&p.symbol, &symbol)
-                    && (p.exit_order_ids.iter().any(|id| id == &event.order_id)
-                        || event
-                            .parent_order_id
-                            .as_deref()
-                            .is_some_and(|pid| !pid.trim().is_empty() && pid == p.entry_order_id))
+                    && ((!event_order_id.is_empty()
+                        && p.exit_order_ids
+                            .iter()
+                            .any(|id| id.trim() == event_order_id))
+                        || event.parent_order_id.as_deref().is_some_and(|pid| {
+                            let clean_pid = pid.trim();
+                            !clean_pid.is_empty() && clean_pid == p.entry_order_id.trim()
+                        }))
             });
         let is_closing_fill = !is_short_entry
             && (matches!(

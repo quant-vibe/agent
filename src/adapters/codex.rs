@@ -397,9 +397,11 @@ pub fn build_codex_exec_args_with_mcp_and_search(
         args.push("-c".to_string());
         args.push(r#"mcp_servers.quantvibe.args=["mcp-serve"]"#.to_string());
     }
+    args.push("-c".to_string());
     if enable_web_search {
-        args.push("-c".to_string());
         args.push(r#"web_search="live""#.to_string());
+    } else {
+        args.push(r#"web_search="disabled""#.to_string());
     }
     if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
         args.push("--model".to_string());
@@ -407,6 +409,14 @@ pub fn build_codex_exec_args_with_mcp_and_search(
     }
     args.push("-".to_string());
     args
+}
+
+fn is_web_search_disabled_value(raw: &str) -> bool {
+    let t = raw.trim();
+    t == "0"
+        || t.eq_ignore_ascii_case("false")
+        || t.eq_ignore_ascii_case("no")
+        || t.eq_ignore_ascii_case("off")
 }
 
 #[cfg(unix)]
@@ -691,14 +701,17 @@ impl DecisionAdapter for CodexCliAdapter {
         // `--sandbox read-only`, `--ephemeral`, hardened ephemeral `CODEX_HOME`, and official
         // telemetry/memory/history OFF by default so it can NEVER read `./.env` or build
         // persistent cross-run memory/history on disk.
-        let skills_dirs = parent_env
-            .iter()
-            .find(|(k, _)| k == "QUANT_SKILLS_DIRS")
-            .map(|(_, v)| v.clone());
+        let skills_dirs = if self.no_mcp {
+            None
+        } else {
+            parent_env
+                .iter()
+                .find(|(k, _)| k == "QUANT_SKILLS_DIRS")
+                .map(|(_, v)| v.clone())
+        };
         let enable_web_search = !self.no_mcp
             && !parent_env.iter().any(|(k, v)| {
-                k == "QUANT_CODEX_ENABLE_WEB_SEARCH"
-                    && matches!(v.trim(), "0" | "false" | "FALSE" | "no" | "NO")
+                k == "QUANT_CODEX_ENABLE_WEB_SEARCH" && is_web_search_disabled_value(v)
             });
         let isolated_dir = tempfile::Builder::new()
             .prefix("quant-agent-codex-")
@@ -1232,5 +1245,11 @@ print(json.dumps(decision))
             false,
         );
         assert!(!args_no_search.iter().any(|a| a == r#"web_search="live""#));
+        assert!(args_no_search
+            .iter()
+            .any(|a| a == r#"web_search="disabled""#));
+        assert!(is_web_search_disabled_value("False"));
+        assert!(is_web_search_disabled_value("off"));
+        assert!(!is_web_search_disabled_value("1"));
     }
 }

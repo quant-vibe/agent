@@ -1202,6 +1202,12 @@ async fn run_daemon_loop(
                             .iter()
                             .map(|r| format!("{}:{}:{}", r.order.symbol, r.order.side.as_wire_str(), r.code))
                             .collect();
+                        let tool_names_preview: Vec<&str> = summary
+                            .tool_names
+                            .iter()
+                            .take(16)
+                            .map(String::as_str)
+                            .collect();
                         tracing::info!(
                             run_id = %summary.run_id,
                             template = %summary.template_slug,
@@ -1215,7 +1221,7 @@ async fn run_daemon_loop(
                             dexter_passed = summary.dexter_report.passed,
                             grounding_score = summary.dexter_report.grounding_score,
                             tool_calls_count = summary.tool_calls_count,
-                            tool_names = ?summary.tool_names,
+                            tool_names = ?tool_names_preview,
                             web_searches_count = summary.web_searches_count,
                             equity_nav = %summary.post_trade_snapshot.equity_nav,
                             realized_pnl = %summary.post_trade_snapshot.realized_pnl,

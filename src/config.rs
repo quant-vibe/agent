@@ -1481,6 +1481,12 @@ impl AgentConfig {
                 ));
             }
         }
+        if let Some(ref mcp_url) = self.swarm_mcp_url {
+            let trimmed = mcp_url.trim();
+            if !trimmed.is_empty() {
+                validate_swarm_mcp_url(trimmed, self.upload_policy, &self.allowed_upload_hosts)?;
+            }
+        }
         if self.adapter.is_swarm() {
             let endpoint = self.effective_swarm_endpoint().ok_or_else(|| {
                 ConfigError::Validation(
@@ -1490,12 +1496,6 @@ impl AgentConfig {
             })?;
             crate::adapters::agent_swarm::validate_swarm_endpoint(&endpoint)
                 .map_err(|e| ConfigError::Validation(format!("swarm_endpoint rejected: {e}")))?;
-            if let Some(ref mcp_url) = self.swarm_mcp_url {
-                let trimmed = mcp_url.trim();
-                if !trimmed.is_empty() {
-                    validate_swarm_mcp_url(trimmed, self.upload_policy, &self.allowed_upload_hosts)?;
-                }
-            }
             let _ = self.effective_swarm_harness()?;
         }
         // Deterministic zero-LLM mode explicitly permits empty openai_base_url & openai_model.
@@ -1611,10 +1611,10 @@ impl AgentConfig {
     }
 }
 
-/// Validates `swarm_mcp_url` against strict MCP URL syntax plus either upload allowlist policy
-/// or local/cluster private SSRF policy (`validate_swarm_endpoint` rules on origin, allowing
-/// `*.svc.cluster.local` and optional `/api/v1/platform/mcp` path).
-fn validate_swarm_mcp_url(
+/// Validates `swarm_mcp_url` against strict MCP URL syntax, unconditional forbidden IP
+/// ranges (unspecified, multicast, link-local / IMDS), and either upload allowlist policy or
+/// loopback / `*.svc.cluster.local` rules.
+pub(crate) fn validate_swarm_mcp_url(
     raw: &str,
     upload_policy: UploadPolicy,
     allowed_upload_hosts: &[String],
@@ -1634,10 +1634,32 @@ fn validate_swarm_mcp_url(
             "swarm_mcp_url rejected: missing host".into(),
         ));
     };
-    if host.ends_with('.') || parsed.port() == Some(0) {
+    let bare_host = host.trim_matches(['[', ']']);
+    if bare_host.is_empty() || bare_host.ends_with('.') || parsed.port() == Some(0) {
         return Err(ConfigError::Validation(
             "swarm_mcp_url rejected: invalid host or port".into(),
         ));
+    }
+    if let Ok(ip) = bare_host.parse::<std::net::IpAddr>() {
+        let mapped = match ip {
+            std::net::IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .map(std::net::IpAddr::V4)
+                .unwrap_or(std::net::IpAddr::V6(v6)),
+            other => other,
+        };
+        let is_link_local_or_imds = match mapped {
+            std::net::IpAddr::V4(v4) => {
+                let o = v4.octets();
+                (o[0] == 169 && o[1] == 254) || o == [100, 100, 100, 200]
+            }
+            std::net::IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+        };
+        if mapped.is_unspecified() || mapped.is_multicast() || is_link_local_or_imds {
+            return Err(ConfigError::Validation(
+                "swarm_mcp_url rejected: unspecified, multicast, or link-local IP forbidden".into(),
+            ));
+        }
     }
     let normalized = crate::adapters::mcp_config::normalize_platform_mcp_url(trimmed);
     agent_swarm_core::validate_mcp_url(&normalized)
@@ -1647,19 +1669,30 @@ fn validate_swarm_mcp_url(
         return Ok(());
     }
 
-    let port_suffix = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
-    let host_fmt = if host.contains(':') {
-        format!("[{host}]")
-    } else {
-        host.to_ascii_lowercase()
-    };
-    let origin = format!(
-        "{}://{host_fmt}{port_suffix}",
-        parsed.scheme().to_ascii_lowercase()
-    );
-    crate::adapters::agent_swarm::validate_swarm_endpoint(&origin)
-        .map_err(|e| ConfigError::Validation(format!("swarm_mcp_url rejected: {e}")))?;
-    Ok(())
+    if upload_policy != UploadPolicy::LocalOnly {
+        let lower_host = bare_host.to_ascii_lowercase();
+        let is_svc_cluster_local = lower_host
+            .strip_suffix(".svc.cluster.local")
+            .is_some_and(|prefix| !prefix.is_empty() && !prefix.starts_with('.'));
+        let path_ok = matches!(parsed.path(), "" | "/" | "/api/v1/platform/mcp");
+        let allowed_by_list = allowed_upload_hosts.is_empty()
+            || allowed_upload_hosts.iter().any(|entry| {
+                let pat = entry.trim().to_ascii_lowercase();
+                if let Some(suffix) = pat.strip_prefix("*.") {
+                    !suffix.is_empty()
+                        && (lower_host == suffix || lower_host.ends_with(&format!(".{suffix}")))
+                } else {
+                    lower_host == pat
+                }
+            });
+        if is_svc_cluster_local && path_ok && allowed_by_list {
+            return Ok(());
+        }
+    }
+
+    Err(ConfigError::Validation(format!(
+        "swarm_mcp_url rejected: host `{bare_host}` not permitted under {upload_policy:?}"
+    )))
 }
 
 fn validate_optional_ratio(
@@ -3548,19 +3581,43 @@ mod tests {
         for cluster_url in [
             "http://platform-api.example.svc.cluster.local:8501",
             "http://platform-api.example.svc.cluster.local:8501/api/v1/platform/mcp",
+            "http://[::1]:8501",
         ] {
             let mut cluster_cfg = cfg.clone();
             cluster_cfg.swarm_mcp_url = Some(cluster_url.to_string());
             cluster_cfg.validate().unwrap();
         }
 
+        // Also validate when adapter is codex_cli (swarm-routed via swarm_endpoint).
+        let codex_swarm_cfg = AgentConfig::parse_txtpb(
+            r#"
+            agent_id: "codex-swarm"
+            adapter: "codex_cli"
+            swarm_endpoint: "http://agent-codex:7778"
+            swarm_mcp_url: "http://remote.example/mcp"
+        "#,
+        )
+        .unwrap();
+        assert!(codex_swarm_cfg.validate().is_err());
+
         let mut local_cfg = cfg.clone();
         local_cfg.upload_policy = UploadPolicy::LocalOnly;
         assert!(local_cfg.validate().is_err());
 
+        let mut local_cluster_cfg = cfg.clone();
+        local_cluster_cfg.upload_policy = UploadPolicy::LocalOnly;
+        local_cluster_cfg.swarm_mcp_url =
+            Some("http://platform-api.example.svc.cluster.local:8501".to_string());
+        assert!(local_cluster_cfg.validate().is_err());
+
         for bad_url in [
             "http://remote.example/mcp",
             "http://169.254.169.254/latest",
+            "https://169.254.169.254/",
+            "https://[fe80::1]/",
+            "https://0.0.0.0/",
+            "http://metadata.internal/",
+            "http://svc.cluster.local:8501",
             "file:///etc/passwd",
             "ftp://platform-api.example.svc.cluster.local:8501",
             "https://user:pass@mcp.quantvibe.app",

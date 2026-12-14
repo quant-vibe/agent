@@ -365,7 +365,7 @@ async fn live_acp_swarm_adapter_calls_mcp_and_reads_skill() {
                 state_dir.to_str().unwrap(),
             ])
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::inherit())
             .spawn()
             .expect("failed to spawn AGENT_SWARMD_BIN");
         _guard = Some(ChildGuard { child });

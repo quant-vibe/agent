@@ -166,12 +166,16 @@ pub(crate) fn is_reasoning_model(model: &str) -> bool {
 }
 
 fn resolve_openai_timeout(model: &str) -> Duration {
-    if let Ok(raw) = std::env::var("QUANT_AGENT_OPENAI_TIMEOUT_SECS") {
-        if let Ok(secs) = raw.trim().parse::<u64>() {
-            if secs > 0 {
-                return Duration::from_secs(secs);
-            }
-        }
+    let raw = std::env::var("QUANT_AGENT_OPENAI_TIMEOUT_SECS").ok();
+    resolve_openai_timeout_with_override(model, raw.as_deref())
+}
+
+fn resolve_openai_timeout_with_override(model: &str, raw_override: Option<&str>) -> Duration {
+    if let Some(secs) = raw_override
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|&s| s > 0)
+    {
+        return Duration::from_secs(secs.clamp(5, 600));
     }
     if is_reasoning_model(model) {
         Duration::from_secs(180)
@@ -373,16 +377,17 @@ impl DecisionAdapter for OpenAiCompatibleAdapter {
 
         let mut status = resp.status();
         let mut text = read_bounded_response_text(resp).await?;
+        let text_lower = text.to_ascii_lowercase();
         if (status.as_u16() == 400 || status.as_u16() == 422)
-            && (text.contains("response_format")
-                || text.contains("json_object")
-                || text.contains("temperature"))
+            && ((req_body.response_format.is_some()
+                && (text_lower.contains("response_format") || text_lower.contains("json_object")))
+                || (req_body.temperature.is_some() && text_lower.contains("temperature")))
         {
             // Preserve compatibility with gateways that reject `response_format` or `temperature`.
-            if text.contains("response_format") || text.contains("json_object") {
+            if text_lower.contains("response_format") || text_lower.contains("json_object") {
                 req_body.response_format = None;
             }
-            if text.contains("temperature") {
+            if text_lower.contains("temperature") {
                 req_body.temperature = None;
             }
             let retry_resp = self
@@ -599,6 +604,18 @@ mod tests {
 
         assert_eq!(resolve_openai_timeout("gpt-4.1"), Duration::from_secs(90));
         assert_eq!(resolve_openai_timeout("gpt-5"), Duration::from_secs(180));
+        assert_eq!(
+            resolve_openai_timeout_with_override("gpt-4.1", Some("1")),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            resolve_openai_timeout_with_override("gpt-5", Some("999999")),
+            Duration::from_secs(600)
+        );
+        assert_eq!(
+            resolve_openai_timeout_with_override("gpt-5", Some("240")),
+            Duration::from_secs(240)
+        );
     }
 
     #[tokio::test]

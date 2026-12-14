@@ -759,7 +759,7 @@ pub fn compute_chronological_realized_pnl(fills: &mut [BrokerFill]) {
 
 /// Fail-closed Alpaca decimal parser (P1-6): supports scientific notation via
 /// `FixedDecimal::from_str_rounded`, rejects corrupt non-empty values instead of silently returning `0`.
-pub(crate) fn parse_alpaca_decimal(field: &str, raw: &str) -> Result<FixedDecimal, BrokerError> {
+pub fn parse_alpaca_decimal(field: &str, raw: &str) -> Result<FixedDecimal, BrokerError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(FixedDecimal::ZERO);
@@ -1011,12 +1011,11 @@ impl Broker for AlpacaBroker {
 
         let mut scan = OpenOrderScan::default();
         for ord in &raw_orders {
-            scan_open_order_tree(ord, None, &mut scan);
+            scan_open_order_tree(ord, false, &mut scan);
         }
 
         let mut out = Vec::with_capacity(raw_orders.len());
-        let mut seen_ids = HashSet::new();
-        flatten_open_order_tree(&raw_orders, &mut seen_ids, &mut out)?;
+        flatten_open_order_tree(&raw_orders, &mut out)?;
 
         let orphan_syms = collect_orphan_bracket_symbols(&scan);
         if !orphan_syms.is_empty() {
@@ -1042,7 +1041,6 @@ impl Broker for AlpacaBroker {
                 out.extend(collect_recovered_bracket_legs(
                     &bracket_parents,
                     &mut scan,
-                    &mut seen_ids,
                     &mut parent_backfills,
                 )?);
 
@@ -1068,7 +1066,6 @@ impl Broker for AlpacaBroker {
                             out.extend(collect_recovered_bracket_legs(
                                 &single_parents,
                                 &mut scan,
-                                &mut seen_ids,
                                 &mut parent_backfills,
                             )?);
                         }
@@ -2673,6 +2670,157 @@ mod tests {
         assert!(
             matches!(err, BrokerError::OrderRejected(_)),
             "expected fail-closed decimal error, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bracket_recovery_matches_unlinked_legs_and_duplicate_limit_legs_without_stop() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let hdr = String::from_utf8_lossy(&buf[..n]);
+                    let first = hdr.lines().next().unwrap_or("");
+                    let body = if first.contains("status=open") {
+                        serde_json::json!([
+                            // Unlinked detached TP (`parent_order_id: null`)
+                            {
+                                "id": "tp-unlinked-1",
+                                "symbol": "U",
+                                "side": "sell",
+                                "type": "limit",
+                                "qty": "10",
+                                "filled_qty": "0",
+                                "limit_price": "32.00",
+                                "status": "new",
+                                "order_class": "bracket",
+                                "parent_order_id": null
+                            },
+                            // Two non-terminal Limit legs (`new` + `pending_replace`) with 0 stop legs
+                            {
+                                "id": "tp-rep-1",
+                                "symbol": "AMD",
+                                "side": "sell",
+                                "type": "limit",
+                                "qty": "4",
+                                "filled_qty": "0",
+                                "limit_price": "180.00",
+                                "status": "new",
+                                "order_class": "bracket",
+                                "parent_order_id": "ent-amd"
+                            },
+                            {
+                                "id": "tp-rep-2",
+                                "symbol": "AMD",
+                                "side": "sell",
+                                "type": "limit",
+                                "qty": "4",
+                                "filled_qty": "0",
+                                "limit_price": "182.00",
+                                "status": "pending_replace",
+                                "order_class": "bracket",
+                                "parent_order_id": "ent-amd"
+                            }
+                        ])
+                        .to_string()
+                    } else {
+                        serde_json::json!([
+                            {
+                                "id": "ent-u-unlinked",
+                                "symbol": "U",
+                                "side": "buy",
+                                "type": "limit",
+                                "qty": "10",
+                                "status": "filled",
+                                "order_class": "bracket",
+                                "legs": [
+                                    {
+                                        "id": "tp-unlinked-1",
+                                        "symbol": "U",
+                                        "side": "sell",
+                                        "type": "limit",
+                                        "qty": "10",
+                                        "status": "new",
+                                        "order_class": "bracket"
+                                    },
+                                    {
+                                        "id": "sl-u-held",
+                                        "symbol": "U",
+                                        "side": "sell",
+                                        "type": "stop",
+                                        "qty": "10",
+                                        "stop_price": "24.00",
+                                        "status": "held",
+                                        "order_class": "bracket"
+                                    }
+                                ]
+                            },
+                            {
+                                "id": "ent-amd",
+                                "symbol": "AMD",
+                                "side": "buy",
+                                "type": "limit",
+                                "qty": "4",
+                                "status": "filled",
+                                "order_class": "bracket",
+                                "legs": [
+                                    {
+                                        "id": "sl-amd-held",
+                                        "symbol": "AMD",
+                                        "side": "sell",
+                                        "type": "stop",
+                                        "qty": "4",
+                                        "stop_price": "140.00",
+                                        "status": "held",
+                                        "order_class": "bracket"
+                                    }
+                                ]
+                            }
+                        ])
+                        .to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let broker = AlpacaBroker::new_with_base_url(
+            "PKTEST1234567890".to_string(),
+            "secret-test-value".to_string(),
+            format!("http://{addr}"),
+            false,
+        )
+        .unwrap();
+
+        let open = broker.list_open_orders().await.unwrap();
+        let u_tp = open
+            .iter()
+            .find(|o| o.broker_order_ref == "tp-unlinked-1")
+            .unwrap();
+        assert_eq!(
+            u_tp.parent_order_id.as_deref(),
+            Some("ent-u-unlinked"),
+            "unlinked open TP must receive backfilled parent_order_id"
+        );
+        let u_sl = open
+            .iter()
+            .find(|o| o.broker_order_ref == "sl-u-held")
+            .expect("unlinked bracket held SL must be recovered");
+        assert_eq!(u_sl.parent_order_id.as_deref(), Some("ent-u-unlinked"));
+        assert!(
+            open.iter().any(|o| o.broker_order_ref == "sl-amd-held"),
+            "two Limit legs without a Stop must still recover hidden held SL"
         );
     }
 }
