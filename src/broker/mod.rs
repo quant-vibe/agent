@@ -94,7 +94,14 @@ impl OrderStatusSnapshot {
     pub fn is_terminal(&self) -> bool {
         matches!(
             self.status.trim().to_ascii_lowercase().as_str(),
-            "filled" | "canceled" | "cancelled" | "expired" | "rejected" | "suspended" | "done_for_day"
+            "filled"
+                | "canceled"
+                | "cancelled"
+                | "replaced"
+                | "expired"
+                | "rejected"
+                | "suspended"
+                | "done_for_day"
         )
     }
 }
