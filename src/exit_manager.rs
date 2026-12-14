@@ -1374,30 +1374,52 @@ impl ExitOrderManager {
         };
 
         for pos in &snapshot.positions {
-            if !pos.quantity.is_positive() {
+            if pos.quantity.is_zero() {
                 continue;
             }
             let sym = canonicalize_symbol(&pos.symbol);
             if sym.is_empty() {
                 continue;
             }
-            let covered_sell_qty = covered_exit_qty_deduped(open_orders, &sym, OrderSide::Sell);
-            if covered_sell_qty >= pos.quantity {
+            let is_short = pos.quantity.is_negative();
+            let abs_qty = pos.quantity.abs().unwrap_or(FixedDecimal::ZERO);
+            if !abs_qty.is_positive() {
                 continue;
             }
-            let uncovered_qty = pos
-                .quantity
-                .checked_sub(covered_sell_qty)
+            let close_side = if is_short {
+                OrderSide::Buy
+            } else {
+                OrderSide::Sell
+            };
+            let entry_side = if is_short {
+                OrderSide::Sell
+            } else {
+                OrderSide::Buy
+            };
+
+            let _guard = EXIT_FILL_MUTEX
+                .get_or_init(|| TokioMutex::new(()))
+                .lock()
+                .await;
+            let (fresh_state, _quarantined) = state_store.load_or_quarantine();
+
+            let covered_exit_qty = covered_exit_qty_deduped(open_orders, &sym, close_side);
+            if covered_exit_qty >= abs_qty {
+                continue;
+            }
+            let uncovered_qty = abs_qty
+                .checked_sub(covered_exit_qty)
                 .unwrap_or(FixedDecimal::ZERO);
             if !uncovered_qty.is_positive() {
                 continue;
             }
 
-            let existing_plan = state
+            let existing_plan = fresh_state
                 .pending_exit_plans
                 .values()
                 .filter(|p| {
                     symbols_equal(&p.symbol, &sym)
+                        && p.side == entry_side
                         && !p.status.is_terminal()
                         && (p.take_profit_price.is_some() || p.stop_loss_price.is_some())
                 })
@@ -1405,16 +1427,18 @@ impl ExitOrderManager {
                 .cloned();
 
             let pnl_pct = if pos.avg_cost.is_positive() && pos.mark_price.is_positive() {
-                let pct = ((pos.mark_price.to_f64() - pos.avg_cost.to_f64())
-                    / pos.avg_cost.to_f64())
-                    * 100.0;
-                format!("{pct:+.2}%")
+                let raw = if is_short {
+                    (pos.avg_cost.to_f64() - pos.mark_price.to_f64()) / pos.avg_cost.to_f64()
+                } else {
+                    (pos.mark_price.to_f64() - pos.avg_cost.to_f64()) / pos.avg_cost.to_f64()
+                };
+                format!("{:+.2}%", raw * 100.0)
             } else {
                 "0.00%".to_string()
             };
 
             let Some(plan) = existing_plan else {
-                // NO recovered AI plan -> NEVER blindly auto-sell or invent target prices!
+                // NO recovered AI plan -> NEVER blindly auto-sell/auto-buy or invent target prices!
                 // Surface prominently to AI trader in CycleContext::unprotected_holdings!
                 let reason = if is_extended_hours || market_closed {
                     "Extended-hours / closed session: holding has no active resting exit order and GTC bracket/stop arming is deferred until Regular Trading Hours (RTH) open. DO NOT panic-liquidate an intact position in thin extended-hours liquidity — HOLD until RTH open unless a breaking adverse catalyst requires immediate exit.".to_string()
@@ -1446,7 +1470,7 @@ impl ExitOrderManager {
                         })));
             if !policy.auto_place_exit_orders || dry_run || market_closed || ext_hours_ineligible {
                 let reason = if is_extended_hours || market_closed {
-                    "Recovered AI exit plan deferred (extended-hours / closed session — GTC stop/bracket arming resumes automatically at RTH open). HOLD intact position rather than panic-selling into thin extended-hours spreads.".to_string()
+                    "Recovered AI exit plan deferred (extended-hours / closed session — GTC stop/bracket arming resumes automatically at RTH open). HOLD intact position rather than panic-exiting into thin extended-hours spreads.".to_string()
                 } else {
                     "Recovered AI exit plan deferred (dry_run / auto-exit paused); review target/stop via `order_adjustments` or close.".to_string()
                 };
@@ -1466,6 +1490,30 @@ impl ExitOrderManager {
             let Some(ref caps_ref) = caps else {
                 continue;
             };
+            let latest_uncovered_qty = match broker.list_open_orders().await {
+                Ok(latest_open) => {
+                    let live_cov = covered_exit_qty_deduped(&latest_open, &sym, close_side);
+                    abs_qty.checked_sub(live_cov).unwrap_or(FixedDecimal::ZERO)
+                }
+                Err(_) => uncovered_qty,
+            };
+            if !latest_uncovered_qty.is_positive() {
+                continue;
+            }
+            if fresh_state
+                .pending_exit_plans
+                .get(&plan.entry_order_id)
+                .is_some_and(|p| {
+                    state
+                        .pending_exit_plans
+                        .get(&plan.entry_order_id)
+                        .is_some_and(|prev| {
+                            prev.exit_order_ids.is_empty() && !p.exit_order_ids.is_empty()
+                        })
+                })
+            {
+                continue;
+            }
             let entry_basis = if pos.avg_cost.is_positive() {
                 pos.avg_cost
             } else if pos.mark_price.is_positive() {
@@ -1475,16 +1523,17 @@ impl ExitOrderManager {
             };
             let exit_coid = deterministic_exit_client_order_id(
                 &plan.entry_order_id,
-                &format!("reconcile-{sym}-{uncovered_qty}"),
+                &format!("reconcile-{sym}-{latest_uncovered_qty}"),
                 caps_ref.max_client_order_id_len,
             );
             let rationale = format!(
-                "Cycle-start failsafe exit order from recovered AI plan for {sym} ({uncovered_qty} uncovered)"
+                "Cycle-start failsafe exit order from recovered AI plan for {sym} ({latest_uncovered_qty} uncovered)"
             );
-            let Ok(exit_intent) = build_exit_order_intent(
+            let Ok(exit_intent) = build_exit_order_intent_for_side(
                 &sym,
                 pos.asset_type,
-                uncovered_qty,
+                entry_side,
+                latest_uncovered_qty,
                 plan.take_profit_price,
                 plan.stop_loss_price,
                 plan.stop_loss_limit_price,
@@ -1502,7 +1551,7 @@ impl ExitOrderManager {
                     symbol: sym,
                     asset_type: pos.asset_type,
                     quantity: pos.quantity,
-                    uncovered_quantity: uncovered_qty,
+                    uncovered_quantity: latest_uncovered_qty,
                     avg_cost: pos.avg_cost,
                     mark_price: pos.mark_price,
                     unrealized_pnl_pct: pnl_pct,
@@ -1516,7 +1565,7 @@ impl ExitOrderManager {
                 }) => {
                     tracing::info!(
                         symbol = %sym,
-                        uncovered_qty = %uncovered_qty,
+                        uncovered_qty = %latest_uncovered_qty,
                         exit_order_id = %broker_order_ref,
                         "cycle failsafe re-armed missing resting exit from recovered AI plan"
                     );

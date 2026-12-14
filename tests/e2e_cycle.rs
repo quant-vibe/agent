@@ -333,12 +333,18 @@ fn route_mock_request(
     }
 
     if req.method == "GET" && path_only == "/api/v1/platform/quotes" {
+        let now = Utc::now().to_rfc3339();
         let resp = json!({
             "quotes": [
-                {"symbol": "NVDA", "price": 125.00, "change_pct": 1.4},
-                {"symbol": "SPY", "price": 560.00, "change_pct": 0.3},
-                {"symbol": "SHY", "price": 82.50, "change_pct": 0.1},
-                {"symbol": "SOXL", "price": 125.00, "change_pct": 2.1}
+                {"symbol": "NVDA", "price": 125.00, "bid": 124.95, "ask": 125.05, "as_of_utc": now, "change_pct": 1.4},
+                {"symbol": "SPY", "price": 560.00, "bid": 559.95, "ask": 560.05, "as_of_utc": now, "change_pct": 0.3},
+                {"symbol": "SHY", "price": 82.50, "bid": 82.48, "ask": 82.52, "as_of_utc": now, "change_pct": 0.1},
+                {"symbol": "SOXL", "price": 125.00, "bid": 124.95, "ask": 125.05, "as_of_utc": now, "change_pct": 2.1},
+                {"symbol": "GME", "price": 125.00, "bid": 124.95, "ask": 125.05, "as_of_utc": now, "change_pct": 0.5},
+                {"symbol": "AAPL", "price": 125.00, "bid": 124.95, "ask": 125.05, "as_of_utc": now, "change_pct": 0.5},
+                {"symbol": "MSFT", "price": 125.00, "bid": 124.95, "ask": 125.05, "as_of_utc": now, "change_pct": 0.5},
+                {"symbol": "MRNA", "price": 125.00, "bid": 124.95, "ask": 125.05, "as_of_utc": now, "change_pct": 0.5},
+                {"symbol": "AMZN", "price": 125.00, "bid": 124.95, "ask": 125.05, "as_of_utc": now, "change_pct": 0.5}
             ]
         });
         return (200, "OK", resp.to_string());

@@ -61,6 +61,10 @@ pub struct TemplateRiskProfile {
     pub allow_market_orders: bool,
     pub allow_stop_market_orders: bool,
     pub max_limit_collar_pct: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_reward_risk_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_trade_risk_pct_nav: Option<f64>,
     #[serde(default = "default_true_risk")]
     pub allow_extended_hours: bool,
     #[serde(default = "default_true_risk")]
@@ -89,6 +93,8 @@ impl Default for TemplateRiskProfile {
             allow_market_orders: false,
             allow_stop_market_orders: false,
             max_limit_collar_pct: 0.05,
+            min_reward_risk_ratio: None,
+            max_trade_risk_pct_nav: None,
             allow_extended_hours: true,
             require_bracket_on_entry: true,
             auto_place_exit_orders: true,
@@ -485,6 +491,20 @@ pub fn parse_template_markdown(raw: &str) -> Result<ParsedTemplate, TemplateErro
                         "max_limit_collar_pct" => {
                             risk_profile.max_limit_collar_pct = parse_yaml_f64(key, &val)?;
                         }
+                        "min_reward_risk_ratio" => {
+                            risk_profile.min_reward_risk_ratio = if is_null {
+                                None
+                            } else {
+                                Some(parse_yaml_f64(key, &val)?)
+                            };
+                        }
+                        "max_trade_risk_pct_nav" => {
+                            risk_profile.max_trade_risk_pct_nav = if is_null {
+                                None
+                            } else {
+                                Some(parse_yaml_f64(key, &val)?)
+                            };
+                        }
                         "allow_extended_hours" => {
                             risk_profile.allow_extended_hours = parse_yaml_bool(key, &val)?;
                         }
@@ -557,6 +577,22 @@ pub fn parse_template_markdown(raw: &str) -> Result<ParsedTemplate, TemplateErro
             return Err(TemplateError::InvalidField {
                 field: "max_option_iv".into(),
                 reason: format!("must be finite and within (0, 5], got {iv_cap}"),
+            });
+        }
+    }
+    if let Some(min_rr) = risk_profile.min_reward_risk_ratio {
+        if !min_rr.is_finite() || min_rr <= 0.0 || min_rr > 20.0 {
+            return Err(TemplateError::InvalidField {
+                field: "min_reward_risk_ratio".into(),
+                reason: format!("must be finite and within (0, 20], got {min_rr}"),
+            });
+        }
+    }
+    if let Some(trade_risk) = risk_profile.max_trade_risk_pct_nav {
+        if !trade_risk.is_finite() || trade_risk <= 0.0 || trade_risk > 1.0 {
+            return Err(TemplateError::InvalidField {
+                field: "max_trade_risk_pct_nav".into(),
+                reason: format!("must be finite and within (0, 1], got {trade_risk}"),
             });
         }
     }

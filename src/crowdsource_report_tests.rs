@@ -340,12 +340,12 @@ fn vanilla_guard_rejects_customizations_and_computes_canonical_hash() {
 
 #[test]
 fn vanilla_guard_permits_only_canonical_https_v1_allowlisted_gateways() {
-    let allowed = vec!["api.openai.com".to_owned(), "llmapi.omnisolo.co".to_owned()];
+    let allowed = vec!["api.openai.com".to_owned(), "gateway.example.com".to_owned()];
     for ok_url in [
-        "https://llmapi.omnisolo.co/v1",
-        "https://llmapi.omnisolo.co/v1/",
-        "https://LLMAPI.OMNISOLO.CO/v1",
-        "https://llmapi.omnisolo.co:443/v1",
+        "https://gateway.example.com/v1",
+        "https://gateway.example.com/v1/",
+        "https://GATEWAY.EXAMPLE.COM/v1",
+        "https://gateway.example.com:443/v1",
     ] {
         assert!(guard::is_allowlisted_provider_base_url(ok_url, &allowed), "expected allow for {ok_url}");
         let cfg = AgentConfig { agent_id: "ag-clean".into(), ..AgentConfig::default() };
@@ -358,19 +358,19 @@ fn vanilla_guard_permits_only_canonical_https_v1_allowlisted_gateways() {
         );
         assert!(!spec.custom_base_url_override, "unexpected override flag for {ok_url}");
         let validated = VanillaCrowdsourceGuard::validate(&spec).expect("allowlisted gateway should pass");
-        assert_eq!(validated.provider_host, "llmapi.omnisolo.co");
+        assert_eq!(validated.provider_host, "gateway.example.com");
     }
 
     for bad_url in [
         "https://evil.example.com/v1",
-        "http://llmapi.omnisolo.co/v1",
-        "https://user:pass@llmapi.omnisolo.co/v1",
-        "https://llmapi.omnisolo.co/v1/custom",
-        "https://llmapi.omnisolo.co/v2",
-        "https://llmapi.omnisolo.co/v1?x=1",
-        "https://llmapi.omnisolo.co/v1#frag",
-        "https://llmapi.omnisolo.co:8443/v1",
-        "https://llmapi.omnisolo.co.evil.example.com/v1",
+        "http://gateway.example.com/v1",
+        "https://user:pass@gateway.example.com/v1",
+        "https://gateway.example.com/v1/custom",
+        "https://gateway.example.com/v2",
+        "https://gateway.example.com/v1?x=1",
+        "https://gateway.example.com/v1#frag",
+        "https://gateway.example.com:8443/v1",
+        "https://gateway.example.com.evil.example.com/v1",
         "",
     ] {
         assert!(!guard::is_allowlisted_provider_base_url(bad_url, &allowed), "expected reject for {bad_url}");
@@ -396,7 +396,7 @@ fn vanilla_guard_permits_only_canonical_https_v1_allowlisted_gateways() {
     let direct = VanillaLaunchSpec {
         agent_id: "ag-clean".into(),
         model_id: "gpt-5-mini".into(),
-        provider_base_url: "https://llmapi.omnisolo.co/v1".into(),
+        provider_base_url: "https://gateway.example.com/v1".into(),
         custom_prompt_present: false,
         custom_skills_loaded: false,
         custom_plugins_loaded: false,

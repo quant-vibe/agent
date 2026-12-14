@@ -271,6 +271,10 @@ pub struct RiskOverrides {
     pub allow_margin: Option<bool>,
     pub max_gross_leverage: Option<f64>,
     pub max_limit_collar_pct: Option<f64>,
+    #[serde(default)]
+    pub min_reward_risk_ratio: Option<f64>,
+    #[serde(default)]
+    pub max_trade_risk_pct_nav: Option<f64>,
     pub max_order_notional_usd: Option<f64>,
     pub max_daily_drawdown_pct: Option<f64>,
     pub max_orders_per_day: Option<usize>,

@@ -504,7 +504,7 @@ fn render_ephemeral_codex_config_with_mcp(
         let env_key_line = if has_api_key {
             "env_key = \"OPENAI_API_KEY\"\n"
         } else {
-            ""
+            "requires_openai_auth = true\n"
         };
         format!(
             "model_provider = \"custom_openai\"\n{EPHEMERAL_CODEX_PRIVACY_CONFIG_TOML}\n\
@@ -1171,6 +1171,7 @@ print(json.dumps(decision))
         let no_key_cfg =
             render_ephemeral_codex_config(Some("https://gateway.example.test/v1"), false).unwrap();
         assert!(!no_key_cfg.contains("env_key"));
+        assert!(no_key_cfg.contains("requires_openai_auth = true\n"));
 
         assert!(render_ephemeral_codex_config(Some("https://bad.test/v1\nfoo = 1"), true).is_err());
         assert!(render_ephemeral_codex_config(Some("file:///etc/passwd"), true).is_err());

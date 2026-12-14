@@ -1004,7 +1004,7 @@ async fn three_container_architecture_extended_hours_23_5_all_session_phases_e2e
 
     // =========================================================================
     // PHASE 3: Daily Maintenance Break (20:30 ET) & Saturday Closed
-    //   Opening orders rejected (`MARKET_CLOSED`); Deterministic stands pat!
+    //   Closed/maintenance gate skips LLM dispatch cleanly; Deterministic stands pat!
     // =========================================================================
     for (phase_ts, sess) in [
         ("2026-12-08T01:30:00Z", MarketSession::MaintenanceBreak), // Mon 20:30 ET
@@ -1012,6 +1012,7 @@ async fn three_container_architecture_extended_hours_23_5_all_session_phases_e2e
     ] {
         scenario.lock().unwrap().clock = make_clock_proto(phase_ts, sess, ScheduleMode::Hours23_5);
         submitted_orders.lock().unwrap().clear();
+        captured_tasks.lock().unwrap().clear();
 
         let s_ai = run_once_cycle(
             &det_cfg,
@@ -1026,8 +1027,9 @@ async fn three_container_architecture_extended_hours_23_5_all_session_phases_e2e
         )
         .await
         .unwrap();
+        assert_eq!(s_ai.orders_proposed, 0, "{sess} must skip closed-session LLM proposals");
         assert_eq!(s_ai.orders_approved, 0, "{sess} must block opening orders");
-        assert_eq!(s_ai.orders_rejected[0].code, "MARKET_CLOSED");
+        assert!(captured_tasks.lock().unwrap().is_empty(), "ZERO LLM/swarm dispatches during {sess}");
         assert!(submitted_orders.lock().unwrap().is_empty(), "ZERO orders may hit gateway during {sess}");
 
         let s_det = run_once_cycle(

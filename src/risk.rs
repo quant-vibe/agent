@@ -352,10 +352,20 @@ pub struct RiskPolicy {
     /// Market-cycle regime guardrails.
     #[serde(default)]
     pub regime_policy: RegimePolicy,
+    /// Minimum required reward-to-risk ratio on bracketed opening entries and exit adjustments (default `0.50`).
+    #[serde(default = "default_min_reward_risk_ratio")]
+    pub min_reward_risk_ratio: FixedDecimal,
+    /// Optional maximum single-trade stop-out risk as a fraction of equity NAV (`notional * stop_dist_pct <= cap * equity_nav`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_trade_risk_pct_nav: Option<FixedDecimal>,
 }
 
 fn default_max_option_spread_pct() -> FixedDecimal {
     FixedDecimal::from_str_exact(DEFAULT_MAX_OPTION_SPREAD_PCT).unwrap()
+}
+
+fn default_min_reward_risk_ratio() -> FixedDecimal {
+    FixedDecimal::from_str_exact("0.50").unwrap()
 }
 
 impl Default for RiskPolicy {
@@ -397,6 +407,8 @@ impl Default for RiskPolicy {
             max_option_iv: None,
             block_entries_on_ground_truth_unavailable: None,
             regime_policy: RegimePolicy::default(),
+            min_reward_risk_ratio: default_min_reward_risk_ratio(),
+            max_trade_risk_pct_nav: None,
         }
     }
 }
@@ -481,6 +493,15 @@ impl RiskPolicy {
         if let Some(ref ov_rp) = ov.regime_policy {
             regime_policy.apply_overrides(ov_rp);
         }
+        let min_reward_risk_ratio = match ov.min_reward_risk_ratio.or(tpl.min_reward_risk_ratio) {
+            Some(v) => FixedDecimal::from_f64_checked(v)?,
+            None => default_min_reward_risk_ratio(),
+        };
+        let max_trade_risk_pct_nav = ov
+            .max_trade_risk_pct_nav
+            .or(tpl.max_trade_risk_pct_nav)
+            .map(FixedDecimal::from_f64_checked)
+            .transpose()?;
 
         Ok(Self {
             max_single_position_pct: FixedDecimal::from_f64_checked(max_single)?,
@@ -525,6 +546,8 @@ impl RiskPolicy {
             max_option_iv,
             block_entries_on_ground_truth_unavailable,
             regime_policy,
+            min_reward_risk_ratio,
+            max_trade_risk_pct_nav,
         })
     }
 
@@ -1818,6 +1841,31 @@ pub fn evaluate_order_batch(
     evaluate_order_batch_with_context(policy, snapshot, spot_prices, orders, &ctx)
 }
 
+fn check_gross_leverage_cap(
+    projected_gross: Option<FixedDecimal>,
+    equity_nav: FixedDecimal,
+    max_gross_leverage: FixedDecimal,
+) -> Result<(), (&'static str, String)> {
+    let Some(projected) = projected_gross else {
+        return Err(("ARITHMETIC_ERROR", "gross leverage overflow".to_string()));
+    };
+    let Ok(max_gross_usd) = equity_nav.checked_mul(max_gross_leverage) else {
+        return Err((
+            "ARITHMETIC_ERROR",
+            "max gross leverage overflow".to_string(),
+        ));
+    };
+    if projected > max_gross_usd {
+        return Err((
+            "MAX_GROSS_LEVERAGE_EXCEEDED",
+            format!(
+                "projected gross exposure {projected} exceeds gross leverage cap {max_gross_usd} ({max_gross_leverage}x of equity {equity_nav})"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Evaluates a proposed order batch under Stage A hard deterministic fixed-point (`i128` nanos)
 /// risk and broker preflight rules.
 pub fn evaluate_order_batch_with_context(
@@ -1916,6 +1964,18 @@ pub fn evaluate_order_batch_with_context(
             *e = e.checked_add(p.quantity).unwrap_or(*e);
             acc
         });
+    let mut remaining_short_by_sym: BTreeMap<String, FixedDecimal> = snapshot
+        .positions
+        .iter()
+        .filter(|p| p.quantity.is_negative())
+        .fold(BTreeMap::new(), |mut acc, p| {
+            let sym = canonicalize_symbol(&p.symbol);
+            let abs_q = p.quantity.abs().unwrap_or(FixedDecimal::ZERO);
+            let e = acc.entry(sym).or_insert(FixedDecimal::ZERO);
+            *e = e.checked_add(abs_q).unwrap_or(*e);
+            acc
+        });
+    let mut oco_closed_max: BTreeMap<(String, String, u8), FixedDecimal> = BTreeMap::new();
     let mut foreign_open_buy_notional = FixedDecimal::ZERO;
     let mut agent_open_buy_by_sym: BTreeMap<String, FixedDecimal> = BTreeMap::new();
     let mut agent_open_opening_mv_by_sym: BTreeMap<String, FixedDecimal> = BTreeMap::new();
@@ -1975,6 +2035,20 @@ pub fn evaluate_order_batch_with_context(
         let is_agent_owned = ctx
             .agent_order_prefix
             .is_some_and(|p| !p.is_empty() && open.client_order_id.starts_with(p));
+        let side_disc = match open.side {
+            OrderSide::Buy => 0u8,
+            OrderSide::Sell => 1u8,
+        };
+        let parent_key = open
+            .parent_order_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|pid| (pid.to_string(), open_sym.clone(), side_disc));
+        let prev_oco_covered = parent_key
+            .as_ref()
+            .and_then(|k| oco_closed_max.get(k).copied())
+            .unwrap_or(FixedDecimal::ZERO);
 
         if open.side == OrderSide::Buy {
             let est_notional = open.notional.filter(|n| n.is_positive()).or_else(|| {
@@ -1998,18 +2072,29 @@ pub fn evaluate_order_batch_with_context(
                         .unwrap_or(foreign_open_buy_notional);
                 }
                 if open.remaining_quantity.is_positive() {
-                    let held_q = symbol_qty.get(&open_sym).copied().unwrap_or(FixedDecimal::ZERO);
-                    let abs_sh = if held_q.is_negative() {
-                        held_q.abs().unwrap_or(FixedDecimal::ZERO)
+                    let (closed_sh, open_part) = if open.remaining_quantity <= prev_oco_covered {
+                        (FixedDecimal::ZERO, FixedDecimal::ZERO)
                     } else {
-                        FixedDecimal::ZERO
-                    };
-                    if open.remaining_quantity > abs_sh {
-                        let open_part = open
+                        let incremental = open
                             .remaining_quantity
-                            .checked_sub(abs_sh)
-                            .unwrap_or(FixedDecimal::ZERO);
-                        let open_part_notional = if abs_sh.is_zero() {
+                            .checked_sub(prev_oco_covered)
+                            .unwrap_or(open.remaining_quantity);
+                        let rem_sh = remaining_short_by_sym
+                            .entry(open_sym.clone())
+                            .or_insert(FixedDecimal::ZERO);
+                        let closed = (*rem_sh).min(incremental);
+                        *rem_sh = rem_sh.checked_sub(closed).unwrap_or(FixedDecimal::ZERO);
+                        if let Some(k) = parent_key {
+                            oco_closed_max.insert(
+                                k,
+                                prev_oco_covered.checked_add(closed).unwrap_or(prev_oco_covered),
+                            );
+                        }
+                        let part = incremental.checked_sub(closed).unwrap_or(FixedDecimal::ZERO);
+                        (closed, part)
+                    };
+                    if open_part.is_positive() {
+                        let open_part_notional = if closed_sh.is_zero() && prev_oco_covered.is_zero() {
                             Some(n)
                         } else {
                             let px = open
@@ -2060,15 +2145,29 @@ pub fn evaluate_order_batch_with_context(
                 }
             }
         } else if open.side == OrderSide::Sell && open.remaining_quantity.is_positive() {
-            let rem_long = remaining_long_by_sym
-                .entry(open_sym.clone())
-                .or_insert(FixedDecimal::ZERO);
-            let closed = (*rem_long).min(open.remaining_quantity);
-            *rem_long = rem_long.checked_sub(closed).unwrap_or(FixedDecimal::ZERO);
-            let opening_qty = open
-                .remaining_quantity
-                .checked_sub(closed)
-                .unwrap_or(FixedDecimal::ZERO);
+            let (closed, opening_qty) = if open.remaining_quantity <= prev_oco_covered {
+                (FixedDecimal::ZERO, FixedDecimal::ZERO)
+            } else {
+                let incremental = open
+                    .remaining_quantity
+                    .checked_sub(prev_oco_covered)
+                    .unwrap_or(open.remaining_quantity);
+                let rem_long = remaining_long_by_sym
+                    .entry(open_sym.clone())
+                    .or_insert(FixedDecimal::ZERO);
+                let closed = (*rem_long).min(incremental);
+                *rem_long = rem_long.checked_sub(closed).unwrap_or(FixedDecimal::ZERO);
+                if let Some(k) = parent_key {
+                    oco_closed_max.insert(
+                        k,
+                        prev_oco_covered.checked_add(closed).unwrap_or(prev_oco_covered),
+                    );
+                }
+                let part = incremental
+                    .checked_sub(closed)
+                    .unwrap_or(FixedDecimal::ZERO);
+                (closed, part)
+            };
             if opening_qty.is_positive() {
                 let mut open_sell_is_covered_call = false;
                 if open.asset_type == AssetType::Option {
@@ -2397,6 +2496,17 @@ pub fn evaluate_order_batch_with_context(
                     order,
                     "OPTIONS_LEVEL_INSUFFICIENT",
                     "broker account options_trading_level is 0 (options disabled)",
+                ));
+                continue;
+            }
+            if order.side == OrderSide::Buy
+                && !is_risk_reducing
+                && snapshot.options_trading_level.is_some_and(|l| l < 2)
+            {
+                rejected.push(reject(
+                    order,
+                    "OPTIONS_LEVEL_INSUFFICIENT",
+                    "opening long option requires options_trading_level >= 2",
                 ));
                 continue;
             }
@@ -3146,22 +3256,49 @@ pub fn evaluate_order_batch_with_context(
             }
         }
         if let Some(live_q) = ctx.live_quotes.get(&order.symbol) {
-            if let Some(ref ts_str) = live_q.timestamp_utc {
-                if let Ok(ts) = DateTime::parse_from_rfc3339(ts_str.trim()) {
-                    let age_secs = ctx
-                        .now_utc
-                        .signed_duration_since(ts.with_timezone(&Utc))
-                        .num_seconds();
-                    if !is_risk_reducing && age_secs > effective_max_quote_age_seconds as i64 {
-                        rejected.push(reject(
-                            order,
-                            "STALE_QUOTE",
-                            &format!(
-                                "live quote age {age_secs}s exceeds max_quote_age_seconds {effective_max_quote_age_seconds}s"
-                            ),
-                        ));
-                        continue;
-                    }
+            if !is_risk_reducing {
+                let Some(ts_str) = live_q
+                    .timestamp_utc
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    rejected.push(reject(
+                        order,
+                        "STALE_QUOTE",
+                        "live quote missing timestamp_utc for opening order",
+                    ));
+                    continue;
+                };
+                let Ok(ts) = DateTime::parse_from_rfc3339(ts_str) else {
+                    rejected.push(reject(
+                        order,
+                        "STALE_QUOTE",
+                        &format!("live quote has unparseable timestamp_utc `{ts_str}`"),
+                    ));
+                    continue;
+                };
+                let age_secs = ctx
+                    .now_utc
+                    .signed_duration_since(ts.with_timezone(&Utc))
+                    .num_seconds();
+                if age_secs < -5 {
+                    rejected.push(reject(
+                        order,
+                        "STALE_QUOTE",
+                        &format!("live quote timestamp_utc is in the future (age {age_secs}s < -5s)"),
+                    ));
+                    continue;
+                }
+                if age_secs > effective_max_quote_age_seconds as i64 {
+                    rejected.push(reject(
+                        order,
+                        "STALE_QUOTE",
+                        &format!(
+                            "live quote age {age_secs}s exceeds max_quote_age_seconds {effective_max_quote_age_seconds}s"
+                        ),
+                    ));
+                    continue;
                 }
             }
             if let (Some(bid), Some(ask)) = (
@@ -3211,6 +3348,14 @@ pub fn evaluate_order_batch_with_context(
                     _ => {}
                 }
             }
+        } else if ctx.is_live && !is_risk_reducing {
+            let sym = order.symbol.clone();
+            rejected.push(reject(
+                order,
+                "MISSING_LIVE_QUOTE",
+                &format!("live opening order on {sym} requires a fresh live quote"),
+            ));
+            continue;
         }
 
         let spot_opt = spot_prices
@@ -3370,7 +3515,7 @@ pub fn evaluate_order_batch_with_context(
                 let entry_tick = required_price_tick(order.asset_type, &order.symbol, effective_price);
                 let max_stop_pct = FixedDecimal::from_str_exact("0.50").unwrap();
                 let max_tp_pct = FixedDecimal::from_str_exact("3.00").unwrap();
-                let min_rr = FixedDecimal::from_str_exact("0.50").unwrap();
+                let min_rr = policy.min_reward_risk_ratio;
                 let (geom_ok, risk, reward, check_tp_collar) = match order.side {
                     OrderSide::Buy => (
                         sl_px < effective_price && effective_price < tp_px,
@@ -3436,8 +3581,58 @@ pub fn evaluate_order_batch_with_context(
                             order,
                             "BRACKET_RISK_REWARD_TOO_LOW",
                             &format!(
-                                "bracket reward-to-risk ratio ({rr}) is below minimum 0.50 (reward={reward}, risk={risk})"
+                                "bracket reward-to-risk ratio ({rr}) is below minimum {min_rr} (reward={reward}, risk={risk})"
                             ),
+                        ));
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if !is_risk_reducing {
+            if let (Some(max_risk_pct), Some(sl_px)) = (
+                policy.max_trade_risk_pct_nav.filter(|p| p.is_positive()),
+                order.stop_loss_price,
+            ) {
+                let stop_dist = match order.side {
+                    OrderSide::Buy if effective_price > sl_px => effective_price.checked_sub(sl_px),
+                    OrderSide::Sell if sl_px > effective_price => sl_px.checked_sub(effective_price),
+                    _ => Ok(FixedDecimal::ZERO),
+                };
+                let trade_risk_res = order
+                    .quantity
+                    .checked_mul(effective_price)
+                    .and_then(|v| v.checked_mul(order.asset_type.contract_multiplier()))
+                    .and_then(|ord_notional| {
+                        stop_dist.and_then(|d| {
+                            if d.is_zero() {
+                                Ok(FixedDecimal::ZERO)
+                            } else {
+                                FixedDecimal::pct_ratio(d, effective_price)
+                                    .and_then(|stop_dist_pct| ord_notional.checked_mul(stop_dist_pct))
+                            }
+                        })
+                    });
+                let max_risk_usd_res = equity_nav.checked_mul(max_risk_pct);
+                match (trade_risk_res, max_risk_usd_res) {
+                    (Ok(trade_risk_usd), Ok(max_risk_usd)) => {
+                        if trade_risk_usd > max_risk_usd {
+                            rejected.push(reject(
+                                order,
+                                "MAX_TRADE_RISK_EXCEEDED",
+                                &format!(
+                                    "opening trade stop-loss risk {trade_risk_usd} exceeds max_trade_risk_pct_nav cap {max_risk_usd} ({max_risk_pct} of equity {equity_nav})"
+                                ),
+                            ));
+                            continue;
+                        }
+                    }
+                    _ => {
+                        rejected.push(reject(
+                            order,
+                            "ARITHMETIC_ERROR",
+                            "max_trade_risk_pct_nav computation overflow",
                         ));
                         continue;
                     }
@@ -3656,6 +3851,18 @@ pub fn evaluate_order_batch_with_context(
                             ));
                             continue;
                         }
+                        if let Err((code, msg)) = check_gross_leverage_cap(
+                            gross_exposure
+                                .checked_sub(reduced_mv)
+                                .unwrap_or(FixedDecimal::ZERO)
+                                .checked_add(new_long_notional)
+                                .ok(),
+                            equity_nav,
+                            policy.max_gross_leverage,
+                        ) {
+                            rejected.push(reject(order, code, &msg));
+                            continue;
+                        }
                         let max_pos_usd = match equity_nav.checked_mul(policy.max_single_position_pct)
                         {
                             Ok(v) => v,
@@ -3853,6 +4060,14 @@ pub fn evaluate_order_batch_with_context(
                                 "order notional {notional} exceeds available non-margin/buying-power funds {available_buy_funds}"
                             ),
                         ));
+                        continue;
+                    }
+                    if let Err((code, msg)) = check_gross_leverage_cap(
+                        gross_exposure.checked_add(notional).ok(),
+                        equity_nav,
+                        policy.max_gross_leverage,
+                    ) {
+                        rejected.push(reject(order, code, &msg));
                         continue;
                     }
 
@@ -4495,41 +4710,24 @@ pub fn evaluate_order_batch_with_context(
                             ));
                             continue;
                         }
-                        let projected_gross = match gross_exposure
+                        let Ok(projected_gross) = gross_exposure
                             .checked_sub(reduced_long_mv)
                             .unwrap_or(FixedDecimal::ZERO)
                             .checked_add(premium_or_short_notional)
-                        {
-                            Ok(v) => v,
-                            Err(_) => {
-                                rejected.push(reject(
-                                    order,
-                                    "ARITHMETIC_ERROR",
-                                    "gross leverage overflow",
-                                ));
-                                continue;
-                            }
-                        };
-                        let max_gross_usd = match equity_nav.checked_mul(policy.max_gross_leverage) {
-                            Ok(v) => v,
-                            Err(_) => {
-                                rejected.push(reject(
-                                    order,
-                                    "ARITHMETIC_ERROR",
-                                    "max gross leverage overflow",
-                                ));
-                                continue;
-                            }
-                        };
-                        if projected_gross > max_gross_usd {
+                        else {
                             rejected.push(reject(
                                 order,
-                                "MAX_GROSS_LEVERAGE_EXCEEDED",
-                                &format!(
-                                    "projected gross exposure {projected_gross} exceeds gross leverage cap {max_gross_usd} ({}x of equity {equity_nav})",
-                                    policy.max_gross_leverage
-                                ),
+                                "ARITHMETIC_ERROR",
+                                "gross leverage overflow",
                             ));
+                            continue;
+                        };
+                        if let Err((code, msg)) = check_gross_leverage_cap(
+                            Some(projected_gross),
+                            equity_nav,
+                            policy.max_gross_leverage,
+                        ) {
+                            rejected.push(reject(order, code, &msg));
                             continue;
                         }
 
@@ -5849,8 +6047,11 @@ mod tests {
         assert!(!tpl.body_markdown.contains("100% realized win rate"));
         assert!(tpl.body_markdown.contains(">= 1.5:1"));
         assert!(tpl.body_markdown.contains("RTH Anti-Panic-Sell Discipline"));
+        assert!(tpl.body_markdown.contains("asymmetric reward-to-risk"));
         assert!(tpl.body_markdown.contains("Breakeven+ Profit Ratcheting"));
         assert!(tpl.body_markdown.contains("Analysis-Driven Structural Stop-Losses"));
+        assert_eq!(tpl.risk_profile.min_reward_risk_ratio, Some(1.50));
+        assert_eq!(tpl.risk_profile.max_trade_risk_pct_nav, Some(0.015));
         assert!((tpl.risk_profile.max_single_position_pct - 0.20).abs() < 1e-9);
         assert!((tpl.risk_profile.max_options_allocation_pct - 0.15).abs() < 1e-9);
         assert_eq!(tpl.risk_profile.max_single_option_position_pct, Some(0.05));
@@ -5901,7 +6102,7 @@ mod tests {
         let nvda_occ = crate::wire::format_occ_option_symbol("NVDA", &exp, "CALL", 150.0).unwrap();
         spots.insert(nvda_occ.clone(), fd("5.00"));
 
-        let mk_opt = |cid: &str, sym: &str, qty: &str, px: &str, strike: &str, tp: &str| OrderIntent {
+        let mk_opt = |cid: &str, sym: &str, qty: &str, px: &str, strike: &str, tp: &str, sl: &str| OrderIntent {
             client_order_id: cid.into(),
             symbol: sym.into(),
             asset_type: AssetType::Option,
@@ -5918,7 +6119,7 @@ mod tests {
             time_in_force: Some("day".into()),
             order_class: Some(OrderClass::Simple),
             take_profit_price: Some(fd(tp)),
-            stop_loss_price: Some(fd("2.50")),
+            stop_loss_price: Some(fd(sl)),
             stop_loss_limit_price: None,
             rationale: "test option".into(),
         };
@@ -5944,7 +6145,7 @@ mod tests {
             &policy,
             &base_snap,
             &spots,
-            vec![mk_opt("o-wide", &app_occ, "1", "35.40", "435", "65.00")],
+            vec![mk_opt("o-wide", &app_occ, "1", "35.40", "435", "65.00", "25.00")],
             &wide_ctx,
         );
         assert_eq!(e_wide.rejected[0].code, "EXCESSIVE_QUOTE_SPREAD");
@@ -5954,7 +6155,7 @@ mod tests {
             &policy,
             &base_snap,
             &spots,
-            vec![mk_opt("o-stack", &app_occ, "1", "41.00", "435", "82.00")],
+            vec![mk_opt("o-stack", &app_occ, "1", "41.00", "435", "82.00", "30.00")],
         );
         assert_eq!(e_stack.rejected[0].code, "MAX_SINGLE_POSITION_EXCEEDED");
         assert!(e_stack.rejected[0].reason.contains("combined underlying exposure for APP"));
@@ -5964,7 +6165,7 @@ mod tests {
             &policy,
             &base_snap,
             &spots,
-            vec![mk_opt("o-big", &nvda_occ, "12", "5.00", "150", "10.00")],
+            vec![mk_opt("o-big", &nvda_occ, "12", "5.00", "150", "10.00", "4.00")],
         );
         assert_eq!(e_single_opt.rejected[0].code, "MAX_SINGLE_OPTION_POSITION_EXCEEDED");
 
@@ -6007,7 +6208,7 @@ mod tests {
             &policy,
             &base_snap,
             &spots,
-            vec![mk_opt("o-ok", &nvda_occ, "8", "5.00", "150", "10.00")],
+            vec![mk_opt("o-ok", &nvda_occ, "8", "5.00", "150", "10.00", "3.75")],
             &tight_ctx,
         );
         assert_eq!(e_ok.approved.len(), 1, "rejected: {:?}", e_ok.rejected);
@@ -6063,7 +6264,7 @@ mod tests {
             &policy,
             &held_opt_snap,
             &spots,
-            vec![mk_opt("o-unquoted-add", &nvda_occ, "1", "5.00", "150", "10.00")],
+            vec![mk_opt("o-unquoted-add", &nvda_occ, "1", "5.00", "150", "10.00", "3.75")],
             &empty_live_ctx,
         );
         assert_eq!(e_missing_q.rejected[0].code, "MISSING_LIVE_OPTION_QUOTE");
@@ -6089,12 +6290,12 @@ mod tests {
             &policy,
             &held_opt_snap,
             &spots,
-            vec![mk_opt("o-onesided", &nvda_occ, "1", "5.00", "150", "10.00")],
+            vec![mk_opt("o-onesided", &nvda_occ, "1", "5.00", "150", "10.00", "3.75")],
             &onesided_ctx,
         );
         assert_eq!(e_onesided.rejected[0].code, "MISSING_LIVE_OPTION_QUOTE");
 
-        let mut close_opt = mk_opt("o-close-unquoted", &nvda_occ, "2", "5.00", "150", "10.00");
+        let mut close_opt = mk_opt("o-close-unquoted", &nvda_occ, "2", "5.00", "150", "10.00", "3.75");
         close_opt.side = OrderSide::Sell;
         close_opt.position_intent = Some(PositionIntentKind::SellToClose);
         close_opt.take_profit_price = None;
