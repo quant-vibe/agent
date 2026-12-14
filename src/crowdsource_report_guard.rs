@@ -49,6 +49,37 @@ pub struct VanillaLaunchSpec {
     pub allowed_provider_hosts: Vec<String>,
 }
 
+/// Returns `true` iff `base_url` is a canonical HTTPS `/v1` endpoint with default port (443),
+/// no embedded credentials, no query or fragment, and a host matching `allowed_provider_hosts`.
+pub fn is_allowlisted_provider_base_url(base_url: &str, allowed_provider_hosts: &[String]) -> bool {
+    let trimmed = base_url.trim();
+    if trimmed.is_empty() || allowed_provider_hosts.is_empty() {
+        return false;
+    }
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return false;
+    };
+    if parsed.scheme() != "https"
+        || parsed.port().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return false;
+    }
+    let canonical_path = parsed.path().trim_end_matches('/');
+    if canonical_path != "/v1" {
+        return false;
+    }
+    let Some(host) = parsed.host_str().map(str::trim).filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    allowed_provider_hosts
+        .iter()
+        .any(|allowed| allowed.trim().eq_ignore_ascii_case(host))
+}
+
 impl VanillaLaunchSpec {
     /// Builds a [`VanillaLaunchSpec`] conservatively from an [`AgentConfig`].
     pub fn from_agent_config(
@@ -77,7 +108,8 @@ impl VanillaLaunchSpec {
             !mcp.is_empty() && !mcp.eq_ignore_ascii_case(DEFAULT_MCP_BASE_URL);
         let base_trimmed = base_url.trim().trim_end_matches('/');
         let custom_base_url_override = !base_trimmed.is_empty()
-            && !base_trimmed.eq_ignore_ascii_case(DEFAULT_OPENAI_BASE_URL);
+            && !base_trimmed.eq_ignore_ascii_case(DEFAULT_OPENAI_BASE_URL)
+            && !is_allowlisted_provider_base_url(&base_url, &allowed_provider_hosts);
         Self {
             agent_id: cfg.agent_id.clone(),
             model_id: model,

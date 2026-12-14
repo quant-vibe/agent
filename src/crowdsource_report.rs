@@ -340,6 +340,14 @@ pub async fn run_ticker_crowdsource_layer2(
     let mut spec = config.launch_spec.clone();
     spec.allowed_models = claim.allowed_models.clone();
     spec.allowed_provider_hosts = claim.allowed_provider_hosts.clone();
+    if spec.custom_base_url_override
+        && guard::is_allowlisted_provider_base_url(
+            &spec.provider_base_url,
+            &spec.allowed_provider_hosts,
+        )
+    {
+        spec.custom_base_url_override = false;
+    }
     let validated = VanillaCrowdsourceGuard::validate(&spec)
         .map_err(|v| anyhow!("vanilla crowdsource guard rejected launch: {v}"))?;
 

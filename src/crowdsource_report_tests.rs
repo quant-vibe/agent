@@ -338,6 +338,79 @@ fn vanilla_guard_rejects_customizations_and_computes_canonical_hash() {
     assert!(derived.custom_base_url_override);
 }
 
+#[test]
+fn vanilla_guard_permits_only_canonical_https_v1_allowlisted_gateways() {
+    let allowed = vec!["api.openai.com".to_owned(), "llmapi.omnisolo.co".to_owned()];
+    for ok_url in [
+        "https://llmapi.omnisolo.co/v1",
+        "https://llmapi.omnisolo.co/v1/",
+        "https://LLMAPI.OMNISOLO.CO/v1",
+        "https://llmapi.omnisolo.co:443/v1",
+    ] {
+        assert!(guard::is_allowlisted_provider_base_url(ok_url, &allowed), "expected allow for {ok_url}");
+        let cfg = AgentConfig { agent_id: "ag-clean".into(), ..AgentConfig::default() };
+        let spec = VanillaLaunchSpec::from_agent_config(
+            &cfg,
+            "gpt-5-mini",
+            ok_url,
+            vec!["gpt-5-mini".into()],
+            allowed.clone(),
+        );
+        assert!(!spec.custom_base_url_override, "unexpected override flag for {ok_url}");
+        let validated = VanillaCrowdsourceGuard::validate(&spec).expect("allowlisted gateway should pass");
+        assert_eq!(validated.provider_host, "llmapi.omnisolo.co");
+    }
+
+    for bad_url in [
+        "https://evil.example.com/v1",
+        "http://llmapi.omnisolo.co/v1",
+        "https://user:pass@llmapi.omnisolo.co/v1",
+        "https://llmapi.omnisolo.co/v1/custom",
+        "https://llmapi.omnisolo.co/v2",
+        "https://llmapi.omnisolo.co/v1?x=1",
+        "https://llmapi.omnisolo.co/v1#frag",
+        "https://llmapi.omnisolo.co:8443/v1",
+        "https://llmapi.omnisolo.co.evil.example.com/v1",
+        "",
+    ] {
+        assert!(!guard::is_allowlisted_provider_base_url(bad_url, &allowed), "expected reject for {bad_url}");
+        if !bad_url.is_empty() {
+            let cfg = AgentConfig { agent_id: "ag-clean".into(), ..AgentConfig::default() };
+            let spec = VanillaLaunchSpec::from_agent_config(
+                &cfg,
+                "gpt-5-mini",
+                bad_url,
+                vec!["gpt-5-mini".into()],
+                allowed.clone(),
+            );
+            assert!(spec.custom_base_url_override, "expected override flag for {bad_url}");
+            assert_eq!(
+                VanillaCrowdsourceGuard::validate(&spec),
+                Err(VanillaViolation::CustomBaseUrlOverride),
+                "expected CustomBaseUrlOverride for {bad_url}"
+            );
+        }
+    }
+
+    // Passing custom_base_url_override=true directly to validate() stays strictly fail-closed even for an allowlisted host.
+    let direct = VanillaLaunchSpec {
+        agent_id: "ag-clean".into(),
+        model_id: "gpt-5-mini".into(),
+        provider_base_url: "https://llmapi.omnisolo.co/v1".into(),
+        custom_prompt_present: false,
+        custom_skills_loaded: false,
+        custom_plugins_loaded: false,
+        custom_mcp_overrides: false,
+        custom_base_url_override: true,
+        allowed_models: vec!["gpt-5-mini".into()],
+        allowed_provider_hosts: allowed,
+    };
+    assert_eq!(
+        VanillaCrowdsourceGuard::validate(&direct),
+        Err(VanillaViolation::CustomBaseUrlOverride)
+    );
+}
+
 #[tokio::test]
 async fn tlsn_prover_none_when_unset_valid_and_fail_closed() {
     let req = TlsNotaryProofRequest {
