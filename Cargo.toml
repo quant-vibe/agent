@@ -18,10 +18,10 @@ name = "quant-agent"
 path = "src/main.rs"
 
 [dependencies]
-agent-swarm-client = { git = "https://github.com/omnisolo-llc/agent-swarm", tag = "v0.3.1" }
-agent-swarm-core = { git = "https://github.com/omnisolo-llc/agent-swarm", tag = "v0.3.1" }
-agent-swarm-proto = { git = "https://github.com/omnisolo-llc/agent-swarm", tag = "v0.3.1" }
-agent-swarm-room = { git = "https://github.com/omnisolo-llc/agent-swarm", tag = "v0.4.0" }
+agent-swarm-client = { git = "https://github.com/omnisolo-llc/agent-swarm", tag = "v0.5.1" }
+agent-swarm-core = { git = "https://github.com/omnisolo-llc/agent-swarm", tag = "v0.5.1" }
+agent-swarm-proto = { git = "https://github.com/omnisolo-llc/agent-swarm", tag = "v0.5.1" }
+agent-swarm-room = { git = "https://github.com/omnisolo-llc/agent-swarm", tag = "v0.5.1" }
 alpaca-markets = { git = "https://github.com/quant-vibe/alpaca.git", tag = "v0.2.0" }
 anyhow = "1"
 async-trait = "0.1"
@@ -50,3 +50,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
+
+[features]
+default = []
+live-harness-e2e = []

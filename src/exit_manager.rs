@@ -34,6 +34,51 @@ use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex as TokioMutex, Notify};
 use tokio::task::JoinHandle;
 
+/// Sums active open exit order `remaining_quantity` for `(symbol, side)`, deduplicating sibling
+/// legs (e.g. OCO/bracket take-profit + stop-loss) that share a non-empty `parent_order_id` by
+/// taking the maximum remaining quantity per parent rather than double-counting both legs.
+pub(crate) fn covered_exit_qty_deduped(
+    open_orders: &[OpenOrder],
+    symbol: &str,
+    side: OrderSide,
+) -> FixedDecimal {
+    let mut standalone = FixedDecimal::ZERO;
+    let mut by_parent: std::collections::BTreeMap<&str, FixedDecimal> =
+        std::collections::BTreeMap::new();
+
+    for o in open_orders {
+        if !symbols_equal(&o.symbol, symbol)
+            || o.side != side
+            || !o.remaining_quantity.is_positive()
+        {
+            continue;
+        }
+        if let Some(pid) = o
+            .parent_order_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            by_parent
+                .entry(pid)
+                .and_modify(|max_q| {
+                    if o.remaining_quantity > *max_q {
+                        *max_q = o.remaining_quantity;
+                    }
+                })
+                .or_insert(o.remaining_quantity);
+        } else {
+            standalone = standalone
+                .checked_add(o.remaining_quantity)
+                .unwrap_or(standalone);
+        }
+    }
+
+    by_parent
+        .into_values()
+        .fold(standalone, |acc, q| acc.checked_add(q).unwrap_or(acc))
+}
+
 /// Process-wide async serialization lock preventing concurrent fill callbacks (`ws-*`) and the
 /// 60s background fill monitor (`monitor-*`) from racing duplicate exit orders for the same entry.
 static EXIT_FILL_MUTEX: OnceLock<TokioMutex<()>> = OnceLock::new();
@@ -43,10 +88,7 @@ static EXIT_FILL_MUTEX: OnceLock<TokioMutex<()>> = OnceLock::new();
 static LAST_UNPROTECTED_WAKE_UNIX: AtomicI64 = AtomicI64::new(0);
 const UNPROTECTED_WAKE_COOLDOWN_SECS: i64 = 60;
 
-fn notify_priority_review_if_unprotected(
-    notify: Option<&Arc<Notify>>,
-    outcome: &ExitFillOutcome,
-) {
+fn notify_priority_review_if_unprotected(notify: Option<&Arc<Notify>>, outcome: &ExitFillOutcome) {
     let Some(n) = notify else {
         return;
     };
@@ -593,7 +635,10 @@ impl ExitOrderManager {
             return Err("OrderFillCallbackEvent missing symbol".to_string());
         }
         let side_lower = event.side.trim().to_ascii_lowercase();
-        let is_partial_entry = event.order_status.trim().eq_ignore_ascii_case("partially_filled");
+        let is_partial_entry = event
+            .order_status
+            .trim()
+            .eq_ignore_ascii_case("partially_filled");
 
         // 1. Check idempotency ledger & existing PendingExitPlan under corrupt-safe load.
         let (initial_state, _quarantined) = state_store.load_or_quarantine();
@@ -601,8 +646,7 @@ impl ExitOrderManager {
             return Ok(ExitFillOutcome::DuplicateFillIgnored);
         }
 
-        let plan_key =
-            initial_state.find_exit_plan_key(&event.order_id, &event.client_order_id);
+        let plan_key = initial_state.find_exit_plan_key(&event.order_id, &event.client_order_id);
         let existing_plan = plan_key
             .as_deref()
             .and_then(|k| initial_state.pending_exit_plans.get(k))
@@ -618,11 +662,26 @@ impl ExitOrderManager {
         } else {
             OrderSide::Buy
         };
+        let event_order_id = event.order_id.trim();
+        let matches_short_exit_plan = side_lower == "buy"
+            && initial_state.pending_exit_plans.values().any(|p| {
+                p.side == OrderSide::Sell
+                    && !p.status.is_terminal()
+                    && symbols_equal(&p.symbol, &symbol)
+                    && ((!event_order_id.is_empty()
+                        && p.exit_order_ids
+                            .iter()
+                            .any(|id| id.trim() == event_order_id))
+                        || event.parent_order_id.as_deref().is_some_and(|pid| {
+                            let clean_pid = pid.trim();
+                            !clean_pid.is_empty() && clean_pid == p.entry_order_id.trim()
+                        }))
+            });
         let is_closing_fill = !is_short_entry
-            && matches!(
+            && (matches!(
                 side_lower.as_str(),
                 "sell" | "sell_to_close" | "buy_to_close" | "buy_to_cover"
-            );
+            ) || matches_short_exit_plan);
 
         // 2. Closing fill -> only mark matching PendingExitPlan Closed once cumulative filled qty
         //    covers `plan.qty` (partial fills leave tracking open on the remaining shares).
@@ -844,11 +903,7 @@ impl ExitOrderManager {
             })
             .map(|o| o.broker_order_ref.clone())
             .collect();
-        let covered_sell_qty: FixedDecimal = matching_closing_sells
-            .iter()
-            .fold(FixedDecimal::ZERO, |acc, o| {
-                acc.checked_add(o.remaining_quantity).unwrap_or(acc)
-            });
+        let covered_sell_qty = covered_exit_qty_deduped(&open_orders, &symbol, expected_exit_side);
 
         if !linked_child_ids.is_empty()
             || (event.has_active_child_legs && !matching_closing_sells.is_empty())
@@ -876,8 +931,7 @@ impl ExitOrderManager {
             let plan_to_save = match existing_plan {
                 Some(mut p) => {
                     p.status = resolved_status;
-                    p.bracket_attached_natively =
-                        p.bracket_attached_natively || is_native_bracket;
+                    p.bracket_attached_natively = p.bracket_attached_natively || is_native_bracket;
                     if filled_qty.is_positive() {
                         p.qty = filled_qty;
                     }
@@ -897,12 +951,8 @@ impl ExitOrderManager {
                     side: entry_side,
                     qty: filled_qty,
                     entry_price: Some(filled_avg_price),
-                    take_profit_price: matching_closing_sells
-                        .iter()
-                        .find_map(|o| o.limit_price),
-                    stop_loss_price: matching_closing_sells
-                        .iter()
-                        .find_map(|o| o.stop_price),
+                    take_profit_price: matching_closing_sells.iter().find_map(|o| o.limit_price),
+                    stop_loss_price: matching_closing_sells.iter().find_map(|o| o.stop_price),
                     stop_loss_limit_price: None,
                     bracket_attached_natively: is_native_bracket,
                     exit_order_ids: rec_clone,
@@ -1213,9 +1263,7 @@ impl ExitOrderManager {
             };
             let st_lower = snap.status.trim().to_ascii_lowercase();
             if snap.filled_quantity.is_positive()
-                && (st_lower == "filled"
-                    || st_lower == "partially_filled"
-                    || snap.is_terminal())
+                && (st_lower == "filled" || st_lower == "partially_filled" || snap.is_terminal())
             {
                 let fill_px = snap
                     .filled_avg_price
@@ -1333,16 +1381,7 @@ impl ExitOrderManager {
             if sym.is_empty() {
                 continue;
             }
-            let covered_sell_qty: FixedDecimal = open_orders
-                .iter()
-                .filter(|o| {
-                    symbols_equal(&o.symbol, &sym)
-                        && o.side == OrderSide::Sell
-                        && o.remaining_quantity.is_positive()
-                })
-                .fold(FixedDecimal::ZERO, |acc, o| {
-                    acc.checked_add(o.remaining_quantity).unwrap_or(acc)
-                });
+            let covered_sell_qty = covered_exit_qty_deduped(open_orders, &sym, OrderSide::Sell);
             if covered_sell_qty >= pos.quantity {
                 continue;
             }
@@ -1405,11 +1444,7 @@ impl ExitOrderManager {
                         && market_session.is_some_and(|ms| {
                             ms.overnight_tradable_by_symbol.get(&sym) == Some(&false)
                         })));
-            if !policy.auto_place_exit_orders
-                || dry_run
-                || market_closed
-                || ext_hours_ineligible
-            {
+            if !policy.auto_place_exit_orders || dry_run || market_closed || ext_hours_ineligible {
                 let reason = if is_extended_hours || market_closed {
                     "Recovered AI exit plan deferred (extended-hours / closed session — GTC stop/bracket arming resumes automatically at RTH open). HOLD intact position rather than panic-selling into thin extended-hours spreads.".to_string()
                 } else {
@@ -1573,7 +1608,10 @@ pub async fn handle_order_filled_http_request(
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
 
-    let body_bytes = match Limited::new(req.into_body(), MAX_CALLBACK_BODY_BYTES).collect().await {
+    let body_bytes = match Limited::new(req.into_body(), MAX_CALLBACK_BODY_BYTES)
+        .collect()
+        .await
+    {
         Ok(collected) => collected.to_bytes(),
         Err(_) => {
             return json_http_response(
@@ -1620,10 +1658,7 @@ pub async fn handle_order_filled_http_request(
     {
         Ok(outcome) => {
             notify_priority_review_if_unprotected(ctx.priority_review_notify.as_ref(), &outcome);
-            json_http_response(
-                StatusCode::OK,
-                json!({ "ok": true, "outcome": outcome }),
-            )
+            json_http_response(StatusCode::OK, json!({ "ok": true, "outcome": outcome }))
         }
         Err(err) => json_http_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1917,8 +1952,8 @@ mod tests {
             now.clone(),
             now.clone(),
         );
-        let broker = crate::broker::test_broker::MockBroker::new(50_000.0)
-            .with_market_clock(ah_clock);
+        let broker =
+            crate::broker::test_broker::MockBroker::new(50_000.0).with_market_clock(ah_clock);
         let entry_ord = OrderIntent {
             client_order_id: "cid-fill-sl-only".to_string(),
             symbol: "AAPL".to_string(),
@@ -1977,7 +2012,9 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Broker for SnapshotErrBroker {
-        async fn get_account_snapshot(&self) -> Result<AccountSnapshot, crate::broker::BrokerError> {
+        async fn get_account_snapshot(
+            &self,
+        ) -> Result<AccountSnapshot, crate::broker::BrokerError> {
             Err(crate::broker::BrokerError::HttpStatus {
                 status: 503,
                 body: "snapshot unavailable".into(),
@@ -2008,13 +2045,21 @@ mod tests {
         ) -> Result<OrderSubmission, crate::broker::BrokerError> {
             panic!("must not submit exit order when snapshot fails");
         }
-        async fn cancel_order(&self, _broker_order_ref: &str) -> Result<(), crate::broker::BrokerError> {
+        async fn cancel_order(
+            &self,
+            _broker_order_ref: &str,
+        ) -> Result<(), crate::broker::BrokerError> {
             Ok(())
         }
-        async fn get_market_clock(&self) -> Result<crate::broker::MarketClock, crate::broker::BrokerError> {
+        async fn get_market_clock(
+            &self,
+        ) -> Result<crate::broker::MarketClock, crate::broker::BrokerError> {
             Ok(crate::broker::MarketClock::default())
         }
-        async fn get_asset_spec(&self, _symbol: &str) -> Result<crate::broker::AssetSpec, crate::broker::BrokerError> {
+        async fn get_asset_spec(
+            &self,
+            _symbol: &str,
+        ) -> Result<crate::broker::AssetSpec, crate::broker::BrokerError> {
             Ok(crate::broker::AssetSpec::default())
         }
         fn is_live(&self) -> bool {
@@ -2099,10 +2144,15 @@ mod tests {
             armed_exit_order_ids: Vec::new(),
             occurred_at_utc: now,
         };
-        assert!(ExitOrderManager::on_entry_fill(&broker, &store, &policy, &entry_ev)
-            .await
-            .is_err());
-        assert!(!store.load().unwrap().is_callback_fill_processed("fill-entry-snap-err"));
+        assert!(
+            ExitOrderManager::on_entry_fill(&broker, &store, &policy, &entry_ev)
+                .await
+                .is_err()
+        );
+        assert!(!store
+            .load()
+            .unwrap()
+            .is_callback_fill_processed("fill-entry-snap-err"));
 
         let short_exit = build_exit_order_intent_for_side(
             "AAPL",
@@ -2119,6 +2169,132 @@ mod tests {
         )
         .unwrap();
         assert_eq!(short_exit.side, OrderSide::Buy);
-        assert_eq!(short_exit.position_intent, Some(PositionIntentKind::BuyToClose));
+        assert_eq!(
+            short_exit.position_intent,
+            Some(PositionIntentKind::BuyToClose)
+        );
+    }
+
+    #[tokio::test]
+    async fn short_cover_buy_fill_closes_short_plan_and_dedups_sibling_oco_legs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RuntimeStateStore::new(dir.path().join("state.json"));
+        let now = Utc::now().to_rfc3339();
+        store
+            .update(|st| {
+                st.record_pending_exit_plan(PendingExitPlan {
+                    entry_order_id: "ent-short-1".into(),
+                    client_order_id: "cid-short-ent".into(),
+                    symbol: "TSLA".into(),
+                    asset_type: AssetType::Equity,
+                    side: OrderSide::Sell,
+                    qty: FixedDecimal::from_i64(5).unwrap(),
+                    entry_price: Some(FixedDecimal::from_i64(250).unwrap()),
+                    take_profit_price: Some(FixedDecimal::from_i64(220).unwrap()),
+                    stop_loss_price: Some(FixedDecimal::from_i64(265).unwrap()),
+                    stop_loss_limit_price: None,
+                    bracket_attached_natively: false,
+                    exit_order_ids: vec!["buy-cover-1".into()],
+                    status: PendingExitPlanStatus::ExitOrderPlaced,
+                    created_at_utc: now.clone(),
+                    updated_at_utc: now.clone(),
+                });
+            })
+            .unwrap();
+
+        let cover_fill = OrderFillCallbackEvent {
+            fill_id: "fill-cover-1".into(),
+            order_id: "buy-cover-1".into(),
+            client_order_id: "cid-buy-cover-1".into(),
+            parent_order_id: Some("ent-short-1".into()),
+            plugin_id: "alpaca".into(),
+            symbol: "TSLA".into(),
+            asset_type: "equity".into(),
+            side: "buy".into(),
+            filled_qty: "5".into(),
+            filled_avg_price: "220.00".into(),
+            order_status: "filled".into(),
+            order_class: "oco".into(),
+            has_active_child_legs: false,
+            armed_exit_order_ids: Vec::new(),
+            occurred_at_utc: now,
+        };
+
+        let broker = SnapshotErrBroker;
+        let outcome =
+            ExitOrderManager::on_entry_fill(&broker, &store, &RiskPolicy::default(), &cover_fill)
+                .await
+                .unwrap();
+        assert_eq!(outcome, ExitFillOutcome::ClosingFillRecorded);
+        let st = store.load().unwrap();
+        assert_eq!(
+            st.pending_exit_plans["ent-short-1"].status,
+            PendingExitPlanStatus::Closed
+        );
+
+        // Sibling TP + SL legs sharing parent_order_id must take max (5), not sum (10).
+        let orders = vec![
+            OpenOrder {
+                broker_order_ref: "tp-leg".into(),
+                client_order_id: "cid-tp".into(),
+                symbol: "NVDA".into(),
+                asset_type: AssetType::Equity,
+                side: OrderSide::Sell,
+                order_type: OrderType::Limit,
+                quantity: FixedDecimal::from_i64(5).unwrap(),
+                filled_quantity: FixedDecimal::ZERO,
+                remaining_quantity: FixedDecimal::from_i64(5).unwrap(),
+                notional: None,
+                limit_price: Some(FixedDecimal::from_i64(150).unwrap()),
+                stop_price: None,
+                status: "new".into(),
+                order_class: Some("bracket".into()),
+                time_in_force: Some("gtc".into()),
+                submitted_at_utc: None,
+                parent_order_id: Some("parent-nvda".into()),
+            },
+            OpenOrder {
+                broker_order_ref: "sl-leg".into(),
+                client_order_id: "cid-sl".into(),
+                symbol: "NVDA".into(),
+                asset_type: AssetType::Equity,
+                side: OrderSide::Sell,
+                order_type: OrderType::Stop,
+                quantity: FixedDecimal::from_i64(5).unwrap(),
+                filled_quantity: FixedDecimal::ZERO,
+                remaining_quantity: FixedDecimal::from_i64(5).unwrap(),
+                notional: None,
+                limit_price: None,
+                stop_price: Some(FixedDecimal::from_i64(120).unwrap()),
+                status: "held".into(),
+                order_class: Some("bracket".into()),
+                time_in_force: Some("gtc".into()),
+                submitted_at_utc: None,
+                parent_order_id: Some("parent-nvda".into()),
+            },
+            OpenOrder {
+                broker_order_ref: "standalone-sell".into(),
+                client_order_id: "cid-std".into(),
+                symbol: "NVDA".into(),
+                asset_type: AssetType::Equity,
+                side: OrderSide::Sell,
+                order_type: OrderType::Limit,
+                quantity: FixedDecimal::from_i64(2).unwrap(),
+                filled_quantity: FixedDecimal::ZERO,
+                remaining_quantity: FixedDecimal::from_i64(2).unwrap(),
+                notional: None,
+                limit_price: Some(FixedDecimal::from_i64(152).unwrap()),
+                stop_price: None,
+                status: "new".into(),
+                order_class: None,
+                time_in_force: Some("day".into()),
+                submitted_at_utc: None,
+                parent_order_id: None,
+            },
+        ];
+        assert_eq!(
+            covered_exit_qty_deduped(&orders, "NVDA", OrderSide::Sell),
+            FixedDecimal::from_i64(7).unwrap()
+        );
     }
 }

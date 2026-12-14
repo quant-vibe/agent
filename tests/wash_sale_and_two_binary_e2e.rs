@@ -675,6 +675,9 @@ impl DecisionAdapter for ProposeBuyAdapter {
             run_analysis: AutoTradeRunAnalysisProto::default(),
             cited_metrics: BTreeMap::new(),
             ground_truth_snapshot_id: String::new(),
+            tool_calls_count: 0,
+            tool_names: Vec::new(),
+            web_searches_count: 0,
         })
     }
 }

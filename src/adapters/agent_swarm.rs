@@ -230,6 +230,7 @@ pub struct AgentSwarmAdapter {
     agent_ai_api_key: Option<String>,
     api_base_url: Option<String>,
     mcp_base_url: Option<String>,
+    swarm_mcp_url: Option<String>,
     no_quantvibe_endpoints: bool,
     env_overrides: Option<Vec<(String, String)>>,
     isolation_policy: SwarmIsolationPolicy,
@@ -339,6 +340,7 @@ impl AgentSwarmAdapter {
             agent_ai_api_key: None,
             api_base_url: None,
             mcp_base_url: None,
+            swarm_mcp_url: None,
             no_quantvibe_endpoints: false,
             env_overrides: None,
             isolation_policy: SwarmIsolationPolicy::SharedSandbox,
@@ -365,10 +367,21 @@ impl AgentSwarmAdapter {
         self
     }
 
+    pub fn with_swarm_mcp_url(mut self, swarm_mcp_url: Option<String>) -> Self {
+        let cleaned = swarm_mcp_url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if !self.no_quantvibe_endpoints {
+            self.swarm_mcp_url = cleaned;
+        }
+        self
+    }
+
     pub fn without_quantvibe_endpoints(mut self) -> Self {
         self.no_quantvibe_endpoints = true;
         self.api_base_url = None;
         self.mcp_base_url = None;
+        self.swarm_mcp_url = None;
         self
     }
 
@@ -417,15 +430,22 @@ impl AgentSwarmAdapter {
         &self.harness
     }
 
-    fn extra_secrets(&self) -> Vec<&str> {
-        let mut out = Vec::with_capacity(2);
+    fn extra_secrets_with<'a>(&'a self, api_key: Option<&'a str>) -> Vec<&'a str> {
+        let mut out = Vec::with_capacity(3);
         if let Some(ref tok) = self.auth_token {
             out.push(tok.as_str());
         }
         if let Some(ref key) = self.agent_ai_api_key {
             out.push(key.as_str());
         }
+        if let Some(k) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
+            out.push(k);
+        }
         out
+    }
+
+    fn extra_secrets(&self) -> Vec<&str> {
+        self.extra_secrets_with(None)
     }
 
     fn build_rpc_headers(&self) -> Result<HeaderMap, AdapterError> {
@@ -454,8 +474,8 @@ impl AgentSwarmAdapter {
         Ok(headers)
     }
 
-    fn map_swarm_client_error(&self, err: SwarmClientError) -> AdapterError {
-        let extra = self.extra_secrets();
+    fn map_swarm_client_error(&self, err: SwarmClientError, api_key: Option<&str>) -> AdapterError {
+        let extra = self.extra_secrets_with(api_key);
         match err {
             SwarmClientError::InvalidEndpoint(msg) => {
                 AdapterError::Configuration(redact_secrets(&msg, &extra))
@@ -488,13 +508,23 @@ impl AgentSwarmAdapter {
         rpc_path: &str,
         req_msg: &Req,
     ) -> Result<Resp, AdapterError> {
+        self.call_protobuf_with_redaction(rpc_path, req_msg, None)
+            .await
+    }
+
+    async fn call_protobuf_with_redaction<Req: Message, Resp: Message + Default>(
+        &self,
+        rpc_path: &str,
+        req_msg: &Req,
+        api_key: Option<&str>,
+    ) -> Result<Resp, AdapterError> {
         let headers = self.build_rpc_headers()?;
         if self.agent_ai_api_key.is_none() {
             if let Some(ref client) = self.swarm_client {
                 return client
                     .call_rpc::<Req, Resp>(rpc_path, req_msg)
                     .await
-                    .map_err(|e| self.map_swarm_client_error(e));
+                    .map_err(|e| self.map_swarm_client_error(e, api_key));
             }
         }
 
@@ -526,7 +556,7 @@ impl AgentSwarmAdapter {
         let raw_bytes = resp.bytes().await.unwrap_or_default();
 
         if !status.is_success() {
-            let extra = self.extra_secrets();
+            let extra = self.extra_secrets_with(api_key);
             if is_pb {
                 if let Ok(api_err) = pb::ApiError::decode(raw_bytes.as_ref()) {
                     let msg =
@@ -558,7 +588,7 @@ impl AgentSwarmAdapter {
                 return client
                     .get_pool_status()
                     .await
-                    .map_err(|e| self.map_swarm_client_error(e));
+                    .map_err(|e| self.map_swarm_client_error(e, None));
             }
         }
         self.call_protobuf(rpc_paths::GET_POOL_STATUS, &pb::GetPoolStatusRequest {})
@@ -571,7 +601,7 @@ impl AgentSwarmAdapter {
             client
                 .healthz()
                 .await
-                .map_err(|e| self.map_swarm_client_error(e))?
+                .map_err(|e| self.map_swarm_client_error(e, None))?
                 .status
         } else {
             let healthz_url = format!("{}/healthz", self.endpoint);
@@ -672,7 +702,7 @@ impl AgentSwarmAdapter {
                 .close_session(&agent_swarm_core::SessionId::new(session_id))
                 .await
                 .map(|_| ())
-                .map_err(|e| self.map_swarm_client_error(e)),
+                .map_err(|e| self.map_swarm_client_error(e, None)),
             _ => {
                 let req = pb::CloseSessionRequest {
                     session_id: session_id.to_string(),
@@ -716,6 +746,7 @@ impl AgentSwarmAdapter {
         &self,
         task_id: &str,
         initial_result: Option<pb::TaskResult>,
+        api_key: Option<&str>,
     ) -> Result<pb::TaskResult, AdapterError> {
         if let Some(res) = initial_result {
             return Ok(res);
@@ -729,14 +760,15 @@ impl AgentSwarmAdapter {
                         client
                             .get_task(&TaskId::new(task_id))
                             .await
-                            .map_err(|e| self.map_swarm_client_error(e))?
+                            .map_err(|e| self.map_swarm_client_error(e, api_key))?
                     }
                     _ => {
-                        self.call_protobuf(
+                        self.call_protobuf_with_redaction(
                             rpc_paths::GET_TASK,
                             &pb::GetTaskRequest {
                                 task_id: task_id.to_string(),
                             },
+                            api_key,
                         )
                         .await?
                     }
@@ -755,7 +787,7 @@ impl AgentSwarmAdapter {
                     if let Some(ref res) = status_resp.result {
                         self.best_effort_close_session(&res.session_id).await;
                     }
-                    let extra = self.extra_secrets();
+                    let extra = self.extra_secrets_with(api_key);
                     let detail = status_resp
                         .error
                         .map(|e| format!("{}: {}", e.code, e.message))
@@ -782,6 +814,14 @@ impl AgentSwarmAdapter {
 }
 
 pub fn build_swarm_prompt(ctx: &CycleContext, decision_mode: &str) -> Result<String, AdapterError> {
+    build_swarm_prompt_with_tools(ctx, decision_mode, true)
+}
+
+pub(crate) fn build_swarm_prompt_with_tools(
+    ctx: &CycleContext,
+    decision_mode: &str,
+    allow_tools: bool,
+) -> Result<String, AdapterError> {
     let compact_cards = compact_desk_cards_for_prompt(&ctx.desk_cards);
     let effective_buy_funds = ctx.effective_buy_funds_summary();
     let invested_cap = ctx.invested_cap_state();
@@ -834,13 +874,14 @@ pub fn build_swarm_prompt(ctx: &CycleContext, decision_mode: &str) -> Result<Str
         "{}\n\n",
         capital_productivity_prompt_banner(invested_cap.as_ref(), &effective_buy_funds)
     );
-    let buy_funds_block = format!("{}\n\n", effective_buy_funds_prompt_banner(&effective_buy_funds));
-    let unprotected_block = unprotected_holdings_prompt_banner(
-        &ctx.unprotected_holdings,
-        ctx.market_session.as_ref(),
-    )
-    .map(|b| format!("{b}\n\n"))
-    .unwrap_or_default();
+    let buy_funds_block = format!(
+        "{}\n\n",
+        effective_buy_funds_prompt_banner(&effective_buy_funds)
+    );
+    let unprotected_block =
+        unprotected_holdings_prompt_banner(&ctx.unprotected_holdings, ctx.market_session.as_ref())
+            .map(|b| format!("{b}\n\n"))
+            .unwrap_or_default();
     let wash_sale_block = wash_sale_cooldown_prompt_banner(
         ctx.risk_policy.wash_sale_policy,
         &ctx.wash_sale_cooldowns,
@@ -857,8 +898,8 @@ pub fn build_swarm_prompt(ctx: &CycleContext, decision_mode: &str) -> Result<Str
         &ctx.watched_symbols,
         &ctx.strategy_pool_items,
     )
-        .map(|b| format!("{b}\n\n"))
-        .unwrap_or_default();
+    .map(|b| format!("{b}\n\n"))
+    .unwrap_or_default();
     let options_block =
         hydrated_options_prompt_banner(&ctx.option_chains, ctx.risk_policy.allow_options)
             .map(|b| format!("{b}\n\n"))
@@ -869,10 +910,15 @@ pub fn build_swarm_prompt(ctx: &CycleContext, decision_mode: &str) -> Result<Str
     )
     .map(|b| format!("{b}\n\n"))
     .unwrap_or_default();
+    let tool_guidance = if allow_tools {
+        "All core portfolio, quote, ground-truth, option-chain, desk-card, and market-session data is pre-loaded inline below. Bounded read-only research tools (configured `quantvibe` MCP server, installed read-only agent skills, and web search) are available when deeper research or verification improves conviction; do NOT perform mutating trades/shell actions or probe outside the workspace, verify cited numbers within 1.0% of GroundTruthPacks for Dexter grounding, and reply with ONLY the single strict JSON decision object."
+    } else {
+        "All required portfolio, quote, ground-truth, option-chain, desk-card, and market-session data is already provided inline below. Analyze the inline JSON directly without external MCP tools or web search, verify cited numbers within 1.0% of GroundTruthPacks for Dexter grounding, and reply with ONLY the single strict JSON decision object."
+    };
     let prompt = format!(
         "You are running inside an isolated BYOA `agent-swarm` sidecar orchestrated by `quant-agent`.\n\
          This worker container has ZERO broker credentials or execution access.\n\
-         All required portfolio, quote, ground-truth, option-chain, desk-card, and market-session data is already provided inline below. Do NOT execute shell commands, read local files, or invoke tools — analyze the inline JSON directly and reply in a single turn with ONLY the single JSON decision object.\n\n\
+         {tool_guidance}\n\n\
          Strategy template (`{}`):\n{}\n\n\
          {}\
          {}\
@@ -922,11 +968,16 @@ impl DecisionAdapter for AgentSwarmAdapter {
     }
 
     async fn decide(&self, ctx: &CycleContext) -> Result<AdapterDecision, AdapterError> {
-        let prompt = build_swarm_prompt(ctx, self.name())?;
+        let prompt = build_swarm_prompt_with_tools(ctx, self.name(), !self.no_quantvibe_endpoints)?;
         let parent_env: Vec<(String, String)> = self
             .env_overrides
             .clone()
             .unwrap_or_else(|| std::env::vars().collect());
+        let quantvibe_api_key = parent_env
+            .iter()
+            .find(|(k, _)| k == "QUANTVIBE_API_KEY")
+            .map(|(_, v)| v.trim().to_string())
+            .filter(|s| !s.is_empty());
         let mut child_env = build_sanitized_swarm_env(&parent_env);
         if self.no_quantvibe_endpoints {
             child_env.remove("QUANTVIBE_API_BASE_URL");
@@ -972,6 +1023,29 @@ impl DecisionAdapter for AgentSwarmAdapter {
         task_req.timeout_ms = Some(timeout_ms);
         task_req.payer = PayerMode::ByokApi;
         task_req.metadata = metadata;
+        if !self.no_quantvibe_endpoints {
+            if let Some(raw_url) = self
+                .swarm_mcp_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                crate::config::validate_swarm_mcp_url(
+                    raw_url,
+                    crate::config::UploadPolicy::Allowlist,
+                    &[],
+                )
+                .map_err(|e| AdapterError::Configuration(e.to_string()))?;
+                if scan_text(raw_url, DlpScanMode::ConfigFile).passed {
+                    task_req.mcp_servers.push(
+                        crate::adapters::mcp_config::build_quantvibe_http_mcp_spec(
+                            raw_url,
+                            quantvibe_api_key.as_deref(),
+                        ),
+                    );
+                }
+            }
+        }
         match self.isolation_policy {
             SwarmIsolationPolicy::SharedSandbox => {
                 task_req.policy = SessionPolicy::FreshSession {
@@ -998,26 +1072,34 @@ impl DecisionAdapter for AgentSwarmAdapter {
                     client
                         .submit_task(&task_req, false)
                         .await
-                        .map_err(|e| self.map_swarm_client_error(e))?
+                        .map_err(|e| self.map_swarm_client_error(e, quantvibe_api_key.as_deref()))?
                 }
                 _ => {
                     let submit_req = pb::SubmitTaskRequest {
                         task: Some(task_request_to_pb(&task_req)),
                         wait: false,
                     };
-                    self.call_protobuf(rpc_paths::SUBMIT_TASK, &submit_req)
-                        .await?
+                    self.call_protobuf_with_redaction(
+                        rpc_paths::SUBMIT_TASK,
+                        &submit_req,
+                        quantvibe_api_key.as_deref(),
+                    )
+                    .await?
                 }
             };
         let task_result = self
-            .await_task_completion(&submitted.task_id, submitted.result)
+            .await_task_completion(
+                &submitted.task_id,
+                submitted.result,
+                quantvibe_api_key.as_deref(),
+            )
             .await?;
         let session_id = task_result.session_id.clone();
 
         let status =
             pb::TaskStatus::try_from(task_result.status).unwrap_or(pb::TaskStatus::Unspecified);
         let parsed_result = if status != pb::TaskStatus::Completed {
-            let extra = self.extra_secrets();
+            let extra = self.extra_secrets_with(quantvibe_api_key.as_deref());
             let err_msg = task_result
                 .error
                 .unwrap_or_else(|| format!("task finished with status `{status:?}`"));
@@ -1028,13 +1110,16 @@ impl DecisionAdapter for AgentSwarmAdapter {
             )))
         } else {
             match parse_adapter_decision_json(&task_result.output, ctx, self.name()) {
-                Ok(decision) => Ok(decision),
+                Ok(mut decision) => {
+                    decision.tool_calls_count = task_result.tool_calls_count;
+                    decision.tool_names = task_result.tool_names;
+                    decision.web_searches_count = task_result.web_searches_count;
+                    Ok(decision)
+                }
                 Err(AdapterError::Parse(msg)) => {
-                    let extra = self.extra_secrets();
-                    let preview = crate::adapters::format_parse_failure_preview(
-                        &task_result.output,
-                        &extra,
-                    );
+                    let extra = self.extra_secrets_with(quantvibe_api_key.as_deref());
+                    let preview =
+                        crate::adapters::format_parse_failure_preview(&task_result.output, &extra);
                     let safe_msg = redact_secrets(&msg, &extra);
                     tracing::warn!(
                         task_id = %submitted.task_id,
@@ -1571,6 +1656,9 @@ mod tests {
                         auth_slot: None,
                         loss_report: None,
                         last_event_seq: 1,
+                        tool_calls_count: 0,
+                        tool_names: vec![],
+                        web_searches_count: 0,
                     }),
                     error: None,
                 };
@@ -1682,6 +1770,9 @@ mod tests {
                             auth_slot: None,
                             loss_report: None,
                             last_event_seq: 1,
+                            tool_calls_count: 0,
+                            tool_names: vec![],
+                            web_searches_count: 0,
                         }),
                         error: Some(pb::ApiError {
                             code: "HARNESS_ERROR".into(),
@@ -1773,5 +1864,183 @@ mod tests {
         .unwrap();
         assert_eq!(adapter.endpoint(), "https://agent-swarm:8443");
         assert!(adapter.swarm_client.is_none());
+    }
+
+    #[tokio::test]
+    async fn agent_swarm_attaches_mcp_server_strips_api_key_from_env_and_forwards_telemetry() {
+        use std::sync::{Arc, Mutex};
+
+        let recorded_tasks = Arc::new(Mutex::new(Vec::<pb::TaskRequest>::new()));
+        let tasks_ref = Arc::clone(&recorded_tasks);
+        let qv_canary = "qv_secret_mcp_canary_987654321";
+
+        let decision_json = json!({
+            "orders": [],
+            "run_analysis": {
+                "schema_version": 1,
+                "decision_mode": "agent_swarm",
+                "executive_summary": "Verified via MCP and web search."
+            },
+            "cited_metrics": {},
+            "ground_truth_snapshot_id": "gt-mcp-1"
+        })
+        .to_string();
+
+        let addr = spawn_test_pb_server(move |path, _headers, body| {
+            if path == "/healthz" {
+                return (
+                    200,
+                    "application/json",
+                    br#"{"status":"ok","version":"0.5.1"}"#.to_vec(),
+                );
+            }
+            if path == rpc_paths::SUBMIT_TASK {
+                let sub = pb::SubmitTaskRequest::decode(body.as_slice()).unwrap();
+                tasks_ref.lock().unwrap().push(sub.task.unwrap());
+                let resp = pb::SubmitTaskResponse {
+                    task_id: "tsk_mcp_1".into(),
+                    events_url: String::new(),
+                    status_url: String::new(),
+                    result: None,
+                };
+                (200, PROTOBUF_CONTENT_TYPE, resp.encode_to_vec())
+            } else if path == rpc_paths::GET_TASK {
+                let resp = pb::TaskStatusResponse {
+                    task_id: "tsk_mcp_1".into(),
+                    state: pb::TaskState::Completed as i32,
+                    result: Some(pb::TaskResult {
+                        task_id: "tsk_mcp_1".into(),
+                        session_id: "ses_mcp_1".into(),
+                        slot_id: "slot-0".into(),
+                        harness: Some(pb::Harness {
+                            kind: pb::HarnessKind::AcpV1 as i32,
+                            custom_name: String::new(),
+                        }),
+                        tier: pb::SandboxTier::Gvisor as i32,
+                        status: pb::TaskStatus::Completed as i32,
+                        output: decision_json.clone(),
+                        error: None,
+                        fence: 1,
+                        usage: None,
+                        auth_slot: None,
+                        loss_report: None,
+                        last_event_seq: 1,
+                        tool_calls_count: 3,
+                        tool_names: vec![
+                            "quantvibe.get_quote".to_string(),
+                            "web_search".to_string(),
+                        ],
+                        web_searches_count: 1,
+                    }),
+                    error: None,
+                };
+                (200, PROTOBUF_CONTENT_TYPE, resp.encode_to_vec())
+            } else if path == rpc_paths::CLOSE_SESSION {
+                (
+                    200,
+                    PROTOBUF_CONTENT_TYPE,
+                    pb::CloseSessionResponse { closed: true }.encode_to_vec(),
+                )
+            } else {
+                (404, "text/plain", b"not found".to_vec())
+            }
+        })
+        .await;
+
+        let ctx = minimal_cycle_context();
+        let prompt = build_swarm_prompt(&ctx, "agent_swarm").unwrap();
+        assert!(!prompt.contains("Do NOT execute shell commands"));
+        assert!(prompt.contains("`quantvibe` MCP server"));
+        assert!(prompt.contains("web search"));
+
+        let adapter = AgentSwarmAdapter::new(
+            SwarmAdapterMode::Swarm,
+            format!("http://{addr}"),
+            SwarmHarness::Auto,
+            None,
+            None,
+        )
+        .unwrap()
+        .with_quantvibe_endpoints("https://api.quantvibe.app", "https://mcp.quantvibe.app")
+        .with_swarm_mcp_url(Some("https://mcp.quantvibe.app".to_string()))
+        .with_env_overrides(vec![(
+            "QUANTVIBE_API_KEY".to_string(),
+            qv_canary.to_string(),
+        )])
+        .with_poll_interval(Duration::from_millis(5));
+
+        let decision = adapter.decide(&ctx).await.unwrap();
+        assert_eq!(decision.tool_calls_count, 3);
+        assert_eq!(
+            decision.tool_names,
+            vec!["quantvibe.get_quote", "web_search"]
+        );
+        assert_eq!(decision.web_searches_count, 1);
+
+        let isolated = AgentSwarmAdapter::new(
+            SwarmAdapterMode::Swarm,
+            format!("http://{addr}"),
+            SwarmHarness::Auto,
+            None,
+            None,
+        )
+        .unwrap()
+        .with_swarm_mcp_url(Some("https://mcp.quantvibe.app".to_string()))
+        .without_quantvibe_endpoints()
+        .with_poll_interval(Duration::from_millis(5));
+        let _ = isolated.decide(&ctx).await.unwrap();
+
+        let default_no_swarm_mcp = AgentSwarmAdapter::new(
+            SwarmAdapterMode::Swarm,
+            format!("http://{addr}"),
+            SwarmHarness::Auto,
+            None,
+            None,
+        )
+        .unwrap()
+        .with_quantvibe_endpoints("https://api.quantvibe.app", "https://mcp.quantvibe.app")
+        .with_poll_interval(Duration::from_millis(5));
+        let _ = default_no_swarm_mcp.decide(&ctx).await.unwrap();
+
+        let bad_url_adapter = AgentSwarmAdapter::new(
+            SwarmAdapterMode::Swarm,
+            format!("http://{addr}"),
+            SwarmHarness::Auto,
+            None,
+            None,
+        )
+        .unwrap()
+        .with_swarm_mcp_url(Some("https://169.254.169.254/latest".to_string()));
+        assert!(matches!(
+            bad_url_adapter.decide(&ctx).await.unwrap_err(),
+            AdapterError::Configuration(_)
+        ));
+
+        let tasks = recorded_tasks.lock().unwrap();
+        assert_eq!(tasks.len(), 3);
+        let core_first = agent_swarm_proto::task_request_from_pb(tasks[0].clone()).unwrap();
+        assert!(!core_first.env.contains_key("QUANTVIBE_API_KEY"));
+        assert_eq!(core_first.mcp_servers.len(), 1);
+        assert_eq!(core_first.mcp_servers[0].name, "quantvibe");
+        match &core_first.mcp_servers[0].transport {
+            agent_swarm_core::McpTransportSpec::Http { url, headers } => {
+                assert_eq!(url, "https://mcp.quantvibe.app/api/v1/platform/mcp");
+                assert_eq!(
+                    headers.get("Authorization").map(String::as_str),
+                    Some("Bearer qv_secret_mcp_canary_987654321")
+                );
+            }
+            other => panic!("expected Http transport, got {other:?}"),
+        }
+
+        let core_isolated = agent_swarm_proto::task_request_from_pb(tasks[1].clone()).unwrap();
+        assert!(core_isolated.mcp_servers.is_empty());
+        assert!(build_swarm_prompt_with_tools(&ctx, "agent_swarm", false)
+            .unwrap()
+            .contains("without external MCP tools or web search"));
+
+        let core_default_no_swarm_mcp =
+            agent_swarm_proto::task_request_from_pb(tasks[2].clone()).unwrap();
+        assert!(core_default_no_swarm_mcp.mcp_servers.is_empty());
     }
 }

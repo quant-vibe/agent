@@ -323,6 +323,9 @@ impl DecisionAdapter for CitedStandPatAdapter {
             },
             cited_metrics: BTreeMap::from([("AMD.spot_price".to_string(), 162.0)]),
             ground_truth_snapshot_id: "gt_NVDA_snap1".to_string(),
+            tool_calls_count: 0,
+            tool_names: Vec::new(),
+            web_searches_count: 0,
         })
     }
     fn name(&self) -> &'static str {

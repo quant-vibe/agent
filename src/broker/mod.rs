@@ -1,4 +1,5 @@
 pub mod alpaca;
+pub mod alpaca_bracket;
 pub mod gateway;
 #[cfg(test)]
 pub(crate) mod test_broker;

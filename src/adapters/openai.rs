@@ -139,9 +139,10 @@ impl OpenAiCompatibleAdapter {
                 "OPENAI_API_KEY must not contain control characters".into(),
             ));
         }
+        let timeout = resolve_openai_timeout(&model);
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(90))
+            .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(format!("quant-agent/{}", env!("CARGO_PKG_VERSION")))
             .build()?;
@@ -154,6 +155,35 @@ impl OpenAiCompatibleAdapter {
     }
 }
 
+pub(crate) fn is_reasoning_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    let leaf = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    leaf.starts_with("o1")
+        || leaf.starts_with("o3")
+        || leaf.starts_with("o4")
+        || leaf.starts_with("gpt-5")
+        || leaf.starts_with("gpt-6")
+}
+
+fn resolve_openai_timeout(model: &str) -> Duration {
+    let raw = std::env::var("QUANT_AGENT_OPENAI_TIMEOUT_SECS").ok();
+    resolve_openai_timeout_with_override(model, raw.as_deref())
+}
+
+fn resolve_openai_timeout_with_override(model: &str, raw_override: Option<&str>) -> Duration {
+    if let Some(secs) = raw_override
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|&s| s > 0)
+    {
+        return Duration::from_secs(secs.clamp(5, 600));
+    }
+    if is_reasoning_model(model) {
+        Duration::from_secs(180)
+    } else {
+        Duration::from_secs(90)
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct ChatMessage {
     role: &'static str,
@@ -163,7 +193,8 @@ struct ChatMessage {
 #[derive(Debug, Serialize)]
 struct ChatCompletionRequest {
     model: String,
-    temperature: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     response_format: Option<serde_json::Value>,
     messages: Vec<ChatMessage>,
@@ -214,16 +245,14 @@ pub fn build_openai_system_prompt(ctx: &CycleContext) -> String {
         invested_cap.as_ref(),
         &buy_funds,
     ));
-    if let Some(banner) = unprotected_holdings_prompt_banner(
-        &ctx.unprotected_holdings,
-        ctx.market_session.as_ref(),
-    ) {
+    if let Some(banner) =
+        unprotected_holdings_prompt_banner(&ctx.unprotected_holdings, ctx.market_session.as_ref())
+    {
         sections.push(banner);
     }
-    if let Some(banner) = wash_sale_cooldown_prompt_banner(
-        ctx.risk_policy.wash_sale_policy,
-        &ctx.wash_sale_cooldowns,
-    ) {
+    if let Some(banner) =
+        wash_sale_cooldown_prompt_banner(ctx.risk_policy.wash_sale_policy, &ctx.wash_sale_cooldowns)
+    {
         sections.push(banner);
     }
     if let Some(banner) = same_session_churn_cooldown_prompt_banner(
@@ -311,7 +340,11 @@ impl DecisionAdapter for OpenAiCompatibleAdapter {
 
         let mut req_body = ChatCompletionRequest {
             model: self.model.clone(),
-            temperature: 0.1,
+            temperature: if is_reasoning_model(&self.model) {
+                None
+            } else {
+                Some(0.1)
+            },
             response_format: Some(json!({ "type": "json_object" })),
             messages: vec![
                 ChatMessage {
@@ -344,11 +377,19 @@ impl DecisionAdapter for OpenAiCompatibleAdapter {
 
         let mut status = resp.status();
         let mut text = read_bounded_response_text(resp).await?;
+        let text_lower = text.to_ascii_lowercase();
         if (status.as_u16() == 400 || status.as_u16() == 422)
-            && (text.contains("response_format") || text.contains("json_object"))
+            && ((req_body.response_format.is_some()
+                && (text_lower.contains("response_format") || text_lower.contains("json_object")))
+                || (req_body.temperature.is_some() && text_lower.contains("temperature")))
         {
-            // Preserve compatibility with OpenAI-compatible gateways that reject `response_format`.
-            req_body.response_format = None;
+            // Preserve compatibility with gateways that reject `response_format` or `temperature`.
+            if text_lower.contains("response_format") || text_lower.contains("json_object") {
+                req_body.response_format = None;
+            }
+            if text_lower.contains("temperature") {
+                req_body.temperature = None;
+            }
             let retry_resp = self
                 .http
                 .post(&url)
@@ -534,9 +575,171 @@ mod tests {
 
     #[test]
     fn openai_adapter_blocks_plaintext_remote_http_and_allows_https_and_loopback() {
-        assert!(OpenAiCompatibleAdapter::new("https://api.openai.com/v1", "gpt-4.1", "sk-test").is_ok());
-        assert!(OpenAiCompatibleAdapter::new("http://127.0.0.1:8080/v1", "gpt-4.1", "sk-test").is_ok());
-        assert!(OpenAiCompatibleAdapter::new("http://api.openai.com/v1", "gpt-4.1", "sk-test").is_err());
-        assert!(OpenAiCompatibleAdapter::new("https://user:pass@api.openai.com/v1", "gpt-4.1", "sk-test").is_err());
+        assert!(
+            OpenAiCompatibleAdapter::new("https://api.openai.com/v1", "gpt-4.1", "sk-test").is_ok()
+        );
+        assert!(
+            OpenAiCompatibleAdapter::new("http://127.0.0.1:8080/v1", "gpt-4.1", "sk-test").is_ok()
+        );
+        assert!(
+            OpenAiCompatibleAdapter::new("http://api.openai.com/v1", "gpt-4.1", "sk-test").is_err()
+        );
+        assert!(OpenAiCompatibleAdapter::new(
+            "https://user:pass@api.openai.com/v1",
+            "gpt-4.1",
+            "sk-test"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn reasoning_model_detection_and_timeout_defaults() {
+        assert!(!is_reasoning_model("gpt-4.1"));
+        assert!(!is_reasoning_model("gpt-4o"));
+        assert!(is_reasoning_model("o1-mini"));
+        assert!(is_reasoning_model("o3"));
+        assert!(is_reasoning_model("o4-mini"));
+        assert!(is_reasoning_model("gpt-5.4"));
+        assert!(is_reasoning_model("openai/gpt-6.2-sol"));
+
+        assert_eq!(resolve_openai_timeout("gpt-4.1"), Duration::from_secs(90));
+        assert_eq!(resolve_openai_timeout("gpt-5"), Duration::from_secs(180));
+        assert_eq!(
+            resolve_openai_timeout_with_override("gpt-4.1", Some("1")),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            resolve_openai_timeout_with_override("gpt-5", Some("999999")),
+            Duration::from_secs(600)
+        );
+        assert_eq!(
+            resolve_openai_timeout_with_override("gpt-5", Some("240")),
+            Duration::from_secs(240)
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_reasoning_model_omits_temperature_over_loopback() {
+        use bytes::Bytes;
+        use http_body_util::{BodyExt, Full};
+        use hyper::body::Incoming;
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper::{Request, Response, StatusCode};
+        use hyper_util::rt::TokioIo;
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bodies = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let bodies_ref = Arc::clone(&bodies);
+
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let b_ref = Arc::clone(&bodies_ref);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let b_ref = Arc::clone(&b_ref);
+                        async move {
+                            let bytes = req
+                                .into_body()
+                                .collect()
+                                .await
+                                .map(|c| c.to_bytes())
+                                .unwrap_or_default();
+                            let parsed: serde_json::Value =
+                                serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+                            b_ref.lock().unwrap().push(parsed);
+                            let content = serde_json::json!({
+                                "orders": [],
+                                "cited_metrics": {},
+                                "run_analysis": {
+                                    "schema_version": 1,
+                                    "decision_mode": "openai_compatible",
+                                    "executive_summary": "ok"
+                                }
+                            })
+                            .to_string();
+                            let resp_json = serde_json::json!({
+                                "choices": [{ "message": { "content": content } }]
+                            })
+                            .to_string();
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(resp_json)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let ctx = CycleContext {
+            run_id: "run-oai-1".to_string(),
+            agent_id: "ag-oai".to_string(),
+            template: ParsedTemplate {
+                slug: "test".to_string(),
+                name: "Test".to_string(),
+                summary: "Test".to_string(),
+                category: "value".to_string(),
+                version: "1.0.0".to_string(),
+                recommended_adapter: crate::config::AdapterKind::OpenAiCompatible,
+                risk_profile: Default::default(),
+                required_mcp_tools: vec![],
+                body_markdown: "Check SPY.".to_string(),
+                raw_markdown: "Check SPY.".to_string(),
+                content_sha256: compute_content_sha256("Check SPY."),
+            },
+            account: AccountSnapshot {
+                as_of_utc: "2026-12-05T12:00:00Z".to_string(),
+                equity_nav: FixedDecimal::from_str_exact("100000").unwrap(),
+                cash: FixedDecimal::from_str_exact("100000").unwrap(),
+                buying_power: FixedDecimal::from_str_exact("100000").unwrap(),
+                last_equity: FixedDecimal::from_str_exact("100000").unwrap(),
+                ..Default::default()
+            },
+            open_orders: vec![],
+            quotes: BTreeMap::new(),
+            ground_truth: BTreeMap::<String, GroundTruthPackProto>::new(),
+            desk_cards: BTreeMap::new(),
+            symbols: vec!["SPY".to_string()],
+            benchmark_symbol: "SPY".to_string(),
+            risk_policy: RiskPolicy::default(),
+            market_session: None,
+            permission_summary: None,
+            permission_feedback: Vec::new(),
+            unprotected_holdings: Vec::new(),
+            wash_sale_cooldowns: Vec::new(),
+            same_session_closed: Vec::new(),
+            watched_symbols: Vec::new(),
+            strategy_pool_items: Vec::new(),
+            option_chains: BTreeMap::new(),
+            market_cycle: None,
+            effective_regime_guidance: None,
+        };
+
+        let reasoning =
+            OpenAiCompatibleAdapter::new(format!("http://{addr}/v1"), "gpt-5.4", "sk-test")
+                .unwrap();
+        reasoning.decide(&ctx).await.unwrap();
+
+        let standard =
+            OpenAiCompatibleAdapter::new(format!("http://{addr}/v1"), "gpt-4.1", "sk-test")
+                .unwrap();
+        standard.decide(&ctx).await.unwrap();
+
+        let sent = bodies.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert!(sent[0].get("temperature").is_none());
+        assert_eq!(
+            sent[1].get("temperature").and_then(|v| v.as_f64()),
+            Some(0.1)
+        );
     }
 }

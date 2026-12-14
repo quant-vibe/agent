@@ -365,6 +365,7 @@ pub struct AgentConfig {
     pub starting_cash_usd: f64,
     pub mcp_external_bind: String,
     pub swarm_endpoint: Option<String>,
+    pub swarm_mcp_url: Option<String>,
     pub swarm_harness: Option<String>,
     pub swarm_model: Option<String>,
     /// Optional isolation policy for `agent-swarm` (`shared_sandbox` default | `per_session_microvm`).
@@ -439,7 +440,10 @@ fn mask_webhook_for_debug(raw: &str) -> String {
 
 impl fmt::Debug for AgentConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let redacted_webhook = self.approval_webhook_url.as_deref().map(mask_webhook_for_debug);
+        let redacted_webhook = self
+            .approval_webhook_url
+            .as_deref()
+            .map(mask_webhook_for_debug);
         f.debug_struct("AgentConfig")
             .field("agent_id", &self.agent_id)
             .field("template_slug", &self.template_slug)
@@ -462,7 +466,10 @@ impl fmt::Debug for AgentConfig {
             .field("ui_bind", &self.ui_bind)
             .field("callback_bind", &self.callback_bind)
             .field("fill_callback_url", &self.fill_callback_url)
-            .field("exit_monitor_interval_secs", &self.exit_monitor_interval_secs)
+            .field(
+                "exit_monitor_interval_secs",
+                &self.exit_monitor_interval_secs,
+            )
             .field("sync_all_account_fills", &self.sync_all_account_fills)
             .field("prompt_mode", &self.prompt_mode)
             .field("enabled_prompt_modules", &self.enabled_prompt_modules)
@@ -473,6 +480,7 @@ impl fmt::Debug for AgentConfig {
             .field("starting_cash_usd", &self.starting_cash_usd)
             .field("mcp_external_bind", &self.mcp_external_bind)
             .field("swarm_endpoint", &self.swarm_endpoint)
+            .field("swarm_mcp_url", &self.swarm_mcp_url)
             .field("swarm_harness", &self.swarm_harness)
             .field("swarm_model", &self.swarm_model)
             .field("swarm_isolation_policy", &self.swarm_isolation_policy)
@@ -480,11 +488,20 @@ impl fmt::Debug for AgentConfig {
             .field("risk_overrides", &self.risk_overrides)
             .field("confirm_live_trading", &self.confirm_live_trading)
             .field("upload_policy", &self.upload_policy)
-            .field("allow_local_anonymous_reads", &self.allow_local_anonymous_reads)
+            .field(
+                "allow_local_anonymous_reads",
+                &self.allow_local_anonymous_reads,
+            )
             .field("allowed_upload_hosts", &self.allowed_upload_hosts)
             .field("kill_switch_file", &self.kill_switch_file)
-            .field("kill_switch_allow_risk_reducing", &self.kill_switch_allow_risk_reducing)
-            .field("manage_only_configured_symbols", &self.manage_only_configured_symbols)
+            .field(
+                "kill_switch_allow_risk_reducing",
+                &self.kill_switch_allow_risk_reducing,
+            )
+            .field(
+                "manage_only_configured_symbols",
+                &self.manage_only_configured_symbols,
+            )
             .field("approval_queue_path", &self.approval_queue_path)
             .field("approval_ttl_seconds", &self.approval_ttl_seconds)
             .field("approval_webhook_url", &redacted_webhook)
@@ -499,10 +516,16 @@ impl fmt::Debug for AgentConfig {
                 "agent_room_api_key",
                 &self.agent_room_api_key.as_ref().map(|_| "[REDACTED]"),
             )
-            .field("agent_room_consent_enabled", &self.agent_room_consent_enabled)
+            .field(
+                "agent_room_consent_enabled",
+                &self.agent_room_consent_enabled,
+            )
             .field("agent_room_deadline_secs", &self.agent_room_deadline_secs)
             .field("agent_room_id", &self.agent_room_id)
-            .field("crowdsource_reports_enabled", &self.crowdsource_reports_enabled)
+            .field(
+                "crowdsource_reports_enabled",
+                &self.crowdsource_reports_enabled,
+            )
             .finish()
     }
 }
@@ -539,6 +562,7 @@ impl Default for AgentConfig {
             starting_cash_usd: DEFAULT_STARTING_CASH_USD,
             mcp_external_bind: DEFAULT_MCP_EXTERNAL_BIND.to_string(),
             swarm_endpoint: None,
+            swarm_mcp_url: None,
             swarm_harness: None,
             swarm_model: None,
             swarm_isolation_policy: None,
@@ -748,6 +772,10 @@ impl AgentConfig {
                     let s = value.expect_string(&key)?;
                     cfg.swarm_endpoint = if s.trim().is_empty() { None } else { Some(s) };
                 }
+                "swarm_mcp_url" => {
+                    let s = value.expect_string(&key)?;
+                    cfg.swarm_mcp_url = if s.trim().is_empty() { None } else { Some(s) };
+                }
                 "swarm_harness" => {
                     let s = value.expect_string(&key)?;
                     cfg.swarm_harness = if s.trim().is_empty() { None } else { Some(s) };
@@ -804,7 +832,8 @@ impl AgentConfig {
                     cfg.risk_overrides.regime_policy = Some(parse_regime_policy_block(block)?);
                 }
                 "max_orders_per_cycle" => {
-                    cfg.risk_overrides.max_orders_per_cycle = Some(value.expect_u64(&key)? as usize);
+                    cfg.risk_overrides.max_orders_per_cycle =
+                        Some(value.expect_u64(&key)? as usize);
                 }
                 "allow_market_orders" => {
                     cfg.risk_overrides.allow_market_orders = Some(value.expect_bool(&key)?);
@@ -859,13 +888,14 @@ impl AgentConfig {
                 }
                 "wash_sale_policy" => {
                     let s = value.expect_string(&key)?;
-                    let parsed = crate::wash_sale::WashSalePolicy::parse_str(&s).map_err(
-                        |reason| ConfigError::InvalidField {
-                            field: key.clone(),
-                            value: s,
-                            reason,
-                        },
-                    )?;
+                    let parsed =
+                        crate::wash_sale::WashSalePolicy::parse_str(&s).map_err(|reason| {
+                            ConfigError::InvalidField {
+                                field: key.clone(),
+                                value: s,
+                                reason,
+                            }
+                        })?;
                     cfg.risk_overrides.wash_sale_policy = Some(parsed);
                 }
                 "callback_bind" => {
@@ -1012,7 +1042,9 @@ impl AgentConfig {
         let prev_adapter = self.adapter;
         let adapter_env = non_empty_env(env, "QUANTVIBE_ADAPTER")
             .map(|v| ("QUANTVIBE_ADAPTER", v))
-            .or_else(|| non_empty_env(env, "QUANT_AGENT_ADAPTER").map(|v| ("QUANT_AGENT_ADAPTER", v)));
+            .or_else(|| {
+                non_empty_env(env, "QUANT_AGENT_ADAPTER").map(|v| ("QUANT_AGENT_ADAPTER", v))
+            });
         if let Some((field, v)) = adapter_env {
             self.adapter = AdapterKind::parse(&v).map_err(|reason| ConfigError::InvalidField {
                 field: field.to_string(),
@@ -1073,13 +1105,14 @@ impl AgentConfig {
         if let Some(v) = non_empty_env(env, "QUANT_AGENT_BROKER")
             .or_else(|| non_empty_env(env, "QUANTVIBE_BROKER"))
         {
-            self.broker = Some(BrokerKind::parse(&v).map_err(|reason| {
-                ConfigError::InvalidField {
-                    field: "QUANT_AGENT_BROKER".to_string(),
-                    value: v,
-                    reason,
-                }
-            })?);
+            self.broker =
+                Some(
+                    BrokerKind::parse(&v).map_err(|reason| ConfigError::InvalidField {
+                        field: "QUANT_AGENT_BROKER".to_string(),
+                        value: v,
+                        reason,
+                    })?,
+                );
         }
         if let Some(v) = non_empty_env(env, "TRADE_GATEWAY_URL")
             .or_else(|| non_empty_env(env, "QUANTVIBE_TRADE_GATEWAY_URL"))
@@ -1108,13 +1141,12 @@ impl AgentConfig {
             }
         }
         if let Some(v) = non_empty_env(env, "QUANTVIBE_UPLOAD_POLICY") {
-            self.upload_policy = UploadPolicy::parse(&v).map_err(|reason| {
-                ConfigError::InvalidField {
+            self.upload_policy =
+                UploadPolicy::parse(&v).map_err(|reason| ConfigError::InvalidField {
                     field: "QUANTVIBE_UPLOAD_POLICY".to_string(),
                     value: v,
                     reason,
-                }
-            })?;
+                })?;
         }
         // QUANTVIBE_LOCAL_ONLY=1|true is a one-way hardening lock that forces local_only mode
         // and enables anonymous read-only calls to a validated local QuantVibe Platform (Public Edition).
@@ -1151,6 +1183,9 @@ impl AgentConfig {
         }
         if let Some(v) = non_empty_env(env, "QUANTVIBE_SWARM_ENDPOINT") {
             self.swarm_endpoint = Some(v);
+        }
+        if let Some(v) = non_empty_env(env, "QUANTVIBE_SWARM_MCP_URL") {
+            self.swarm_mcp_url = Some(v);
         }
         if let Some(v) = non_empty_env(env, "QUANTVIBE_SWARM_HARNESS") {
             self.swarm_harness = Some(v);
@@ -1228,11 +1263,14 @@ impl AgentConfig {
             self.agent_room_consent_enabled = consent;
         }
         if let Some(v) = non_empty_env(env, "QUANT_AGENT_ROOM_DEADLINE_SECS") {
-            let secs = v.trim().parse::<u64>().map_err(|_| ConfigError::InvalidField {
-                field: "QUANT_AGENT_ROOM_DEADLINE_SECS".to_string(),
-                value: v,
-                reason: "expected positive integer seconds".to_string(),
-            })?;
+            let secs = v
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| ConfigError::InvalidField {
+                    field: "QUANT_AGENT_ROOM_DEADLINE_SECS".to_string(),
+                    value: v,
+                    reason: "expected positive integer seconds".to_string(),
+                })?;
             self.agent_room_deadline_secs = secs.clamp(15, 300);
         }
         if let Some(v) = non_empty_env(env, "QUANT_AGENT_ROOM_ID") {
@@ -1291,9 +1329,8 @@ impl AgentConfig {
         &self,
     ) -> Result<crate::adapters::agent_swarm::SwarmHarness, ConfigError> {
         if let Some(ref raw) = self.swarm_harness {
-            return crate::adapters::agent_swarm::SwarmHarness::parse(raw).map_err(|e| {
-                ConfigError::Validation(format!("swarm_harness rejected: {e}"))
-            });
+            return crate::adapters::agent_swarm::SwarmHarness::parse(raw)
+                .map_err(|e| ConfigError::Validation(format!("swarm_harness rejected: {e}")));
         }
         Ok(match self.adapter {
             AdapterKind::AgentCodex => crate::adapters::agent_swarm::SwarmHarness::Codex,
@@ -1444,6 +1481,12 @@ impl AgentConfig {
                 ));
             }
         }
+        if let Some(ref mcp_url) = self.swarm_mcp_url {
+            let trimmed = mcp_url.trim();
+            if !trimmed.is_empty() {
+                validate_swarm_mcp_url(trimmed, self.upload_policy, &self.allowed_upload_hosts)?;
+            }
+        }
         if self.adapter.is_swarm() {
             let endpoint = self.effective_swarm_endpoint().ok_or_else(|| {
                 ConfigError::Validation(
@@ -1566,6 +1609,90 @@ impl AgentConfig {
         }
         Ok(())
     }
+}
+
+/// Validates `swarm_mcp_url` against strict MCP URL syntax, unconditional forbidden IP
+/// ranges (unspecified, multicast, link-local / IMDS), and either upload allowlist policy or
+/// loopback / `*.svc.cluster.local` rules.
+pub(crate) fn validate_swarm_mcp_url(
+    raw: &str,
+    upload_policy: UploadPolicy,
+    allowed_upload_hosts: &[String],
+) -> Result<(), ConfigError> {
+    let trimmed = raw.trim();
+    agent_swarm_core::validate_mcp_url(trimmed)
+        .map_err(|e| ConfigError::Validation(format!("swarm_mcp_url rejected: {e}")))?;
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|e| ConfigError::Validation(format!("swarm_mcp_url rejected: {e}")))?;
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(ConfigError::Validation(
+            "swarm_mcp_url rejected: query and fragment are forbidden".into(),
+        ));
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(ConfigError::Validation(
+            "swarm_mcp_url rejected: missing host".into(),
+        ));
+    };
+    let bare_host = host.trim_matches(['[', ']']);
+    if bare_host.is_empty() || bare_host.ends_with('.') || parsed.port() == Some(0) {
+        return Err(ConfigError::Validation(
+            "swarm_mcp_url rejected: invalid host or port".into(),
+        ));
+    }
+    if let Ok(ip) = bare_host.parse::<std::net::IpAddr>() {
+        let mapped = match ip {
+            std::net::IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .map(std::net::IpAddr::V4)
+                .unwrap_or(std::net::IpAddr::V6(v6)),
+            other => other,
+        };
+        let is_link_local_or_imds = match mapped {
+            std::net::IpAddr::V4(v4) => {
+                let o = v4.octets();
+                (o[0] == 169 && o[1] == 254) || o == [100, 100, 100, 200]
+            }
+            std::net::IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+        };
+        if mapped.is_unspecified() || mapped.is_multicast() || is_link_local_or_imds {
+            return Err(ConfigError::Validation(
+                "swarm_mcp_url rejected: unspecified, multicast, or link-local IP forbidden".into(),
+            ));
+        }
+    }
+    let normalized = crate::adapters::mcp_config::normalize_platform_mcp_url(trimmed);
+    agent_swarm_core::validate_mcp_url(&normalized)
+        .map_err(|e| ConfigError::Validation(format!("swarm_mcp_url rejected: {e}")))?;
+
+    if validate_upload_target(trimmed, upload_policy, allowed_upload_hosts).is_ok() {
+        return Ok(());
+    }
+
+    if upload_policy != UploadPolicy::LocalOnly {
+        let lower_host = bare_host.to_ascii_lowercase();
+        let is_svc_cluster_local = lower_host
+            .strip_suffix(".svc.cluster.local")
+            .is_some_and(|prefix| !prefix.is_empty() && !prefix.starts_with('.'));
+        let path_ok = matches!(parsed.path(), "" | "/" | "/api/v1/platform/mcp");
+        let allowed_by_list = allowed_upload_hosts.is_empty()
+            || allowed_upload_hosts.iter().any(|entry| {
+                let pat = entry.trim().to_ascii_lowercase();
+                if let Some(suffix) = pat.strip_prefix("*.") {
+                    !suffix.is_empty()
+                        && (lower_host == suffix || lower_host.ends_with(&format!(".{suffix}")))
+                } else {
+                    lower_host == pat
+                }
+            });
+        if is_svc_cluster_local && path_ok && allowed_by_list {
+            return Ok(());
+        }
+    }
+
+    Err(ConfigError::Validation(format!(
+        "swarm_mcp_url rejected: host `{bare_host}` not permitted under {upload_policy:?}"
+    )))
 }
 
 fn validate_optional_ratio(
@@ -1726,20 +1853,24 @@ impl TxtpbValue {
 
     fn expect_u64(self, field: &str) -> Result<u64, ConfigError> {
         let raw = self.expect_scalar_string(field)?;
-        raw.trim().parse::<u64>().map_err(|e| ConfigError::InvalidField {
-            field: field.to_string(),
-            value: raw,
-            reason: e.to_string(),
-        })
+        raw.trim()
+            .parse::<u64>()
+            .map_err(|e| ConfigError::InvalidField {
+                field: field.to_string(),
+                value: raw,
+                reason: e.to_string(),
+            })
     }
 
     fn expect_f64(self, field: &str) -> Result<f64, ConfigError> {
         let raw = self.expect_scalar_string(field)?;
-        raw.trim().parse::<f64>().map_err(|e| ConfigError::InvalidField {
-            field: field.to_string(),
-            value: raw,
-            reason: e.to_string(),
-        })
+        raw.trim()
+            .parse::<f64>()
+            .map_err(|e| ConfigError::InvalidField {
+                field: field.to_string(),
+                value: raw,
+                reason: e.to_string(),
+            })
     }
 
     fn expect_string_or_list(self, field: &str) -> Result<Vec<String>, ConfigError> {
@@ -1856,7 +1987,11 @@ impl<'a> TxtpbParser<'a> {
         })
     }
 
-    fn parse_block(&mut self, open: char, close: char) -> Result<Vec<(String, TxtpbValue)>, ConfigError> {
+    fn parse_block(
+        &mut self,
+        open: char,
+        close: char,
+    ) -> Result<Vec<(String, TxtpbValue)>, ConfigError> {
         let start = self.pos;
         self.next_char(); // consume open
         let mut entries = Vec::new();
@@ -2008,7 +2143,8 @@ fn parse_regime_policy_block(
     for (k, v) in entries {
         let key = k.to_ascii_lowercase();
         let field = format!("regime_policy.{key}");
-        let is_null = matches!(&v, TxtpbValue::Ident(s) if s.eq_ignore_ascii_case("null") || s == "~");
+        let is_null =
+            matches!(&v, TxtpbValue::Ident(s) if s.eq_ignore_ascii_case("null") || s == "~");
         let parse_dec = || -> Result<crate::decimal::FixedDecimal, ConfigError> {
             let s = match &v {
                 TxtpbValue::Number(n) => n.clone(),
@@ -2050,13 +2186,14 @@ fn parse_regime_policy_block(
             }
             "bear_short_instrument_mode" => {
                 let s = v.expect_scalar_string(&field)?;
-                let parsed = crate::regime_policy::BearShortInstrumentMode::parse(&s).map_err(
-                    |reason| ConfigError::InvalidField {
-                        field: field.clone(),
-                        value: s,
-                        reason,
-                    },
-                )?;
+                let parsed =
+                    crate::regime_policy::BearShortInstrumentMode::parse(&s).map_err(|reason| {
+                        ConfigError::InvalidField {
+                            field: field.clone(),
+                            value: s,
+                            reason,
+                        }
+                    })?;
                 rp.bear_short_instrument_mode = Some(parsed);
             }
             "max_short_vix_ratio" => {
@@ -2091,14 +2228,13 @@ fn parse_permission_policy_block(
             }
             "default_action" => {
                 let raw = value.expect_scalar_string(&key)?;
-                cfg.default_action =
-                    Some(PermissionAction::parse(&raw).map_err(|reason| {
-                        ConfigError::InvalidField {
-                            field: key,
-                            value: raw,
-                            reason,
-                        }
-                    })?);
+                cfg.default_action = Some(PermissionAction::parse(&raw).map_err(|reason| {
+                    ConfigError::InvalidField {
+                        field: key,
+                        value: raw,
+                        reason,
+                    }
+                })?);
             }
             "agent_decides_min_conviction" | "min_conviction" => {
                 let f = value.expect_f64(&key)?;
@@ -2136,7 +2272,8 @@ fn parse_permission_policy_block(
                 }
             }
             "risk_reducing_policy" => {
-                cfg.risk_reducing_policy = parse_risk_reducing_policy_block(value.expect_block(&key)?)?;
+                cfg.risk_reducing_policy =
+                    parse_risk_reducing_policy_block(value.expect_block(&key)?)?;
             }
             "turbo_mode" => {
                 cfg.turbo_mode = parse_turbo_mode_block(value.expect_block(&key)?)?;
@@ -2164,7 +2301,8 @@ fn parse_permission_policy_block(
             }
             "regime_adjustments" | "regime_adjustment" => match value {
                 TxtpbValue::Block(b) => {
-                    cfg.regime_adjustments.push(parse_regime_adjustment_block(b)?);
+                    cfg.regime_adjustments
+                        .push(parse_regime_adjustment_block(b)?);
                 }
                 TxtpbValue::List(items) => {
                     for item in items {
@@ -2246,7 +2384,9 @@ fn parse_risk_reducing_policy_block(
     let mut p = RiskReducingPolicy::default();
     for (key, value) in entries {
         match key.to_ascii_lowercase().as_str() {
-            "auto_allow_protective_exits" => p.auto_allow_protective_exits = value.expect_bool(&key)?,
+            "auto_allow_protective_exits" => {
+                p.auto_allow_protective_exits = value.expect_bool(&key)?
+            }
             "allow_during_kill_switch" => p.allow_during_kill_switch = value.expect_bool(&key)?,
             _ => {}
         }
@@ -2294,13 +2434,12 @@ fn parse_turbo_scope_block(
             }
             "asset_classes" | "asset_class" => {
                 for raw in value.expect_string_or_list(&key)? {
-                    let parsed = parse_asset_type_str(&raw).map_err(|reason| {
-                        ConfigError::InvalidField {
+                    let parsed =
+                        parse_asset_type_str(&raw).map_err(|reason| ConfigError::InvalidField {
                             field: key.clone(),
                             value: raw,
                             reason,
-                        }
-                    })?;
+                        })?;
                     if !s.asset_classes.contains(&parsed) {
                         s.asset_classes.push(parsed);
                     }
@@ -2350,13 +2489,12 @@ fn parse_turbo_scope_block(
             }
             "market_sessions" | "market_session" | "sessions" | "session" => {
                 for raw in value.expect_string_or_list(&key)? {
-                    let parsed = MarketSession::parse(&raw).map_err(|reason| {
-                        ConfigError::InvalidField {
+                    let parsed =
+                        MarketSession::parse(&raw).map_err(|reason| ConfigError::InvalidField {
                             field: key.clone(),
                             value: raw,
                             reason,
-                        }
-                    })?;
+                        })?;
                     if !s.market_sessions.contains(&parsed) {
                         s.market_sessions.push(parsed);
                     }
@@ -2414,11 +2552,12 @@ fn parse_turbo_mode_block(
         match key.to_ascii_lowercase().as_str() {
             "mode" => {
                 let raw = value.expect_scalar_string(&key)?;
-                tm.mode = TurboModeKind::parse(&raw).map_err(|reason| ConfigError::InvalidField {
-                    field: key,
-                    value: raw,
-                    reason,
-                })?;
+                tm.mode =
+                    TurboModeKind::parse(&raw).map_err(|reason| ConfigError::InvalidField {
+                        field: key,
+                        value: raw,
+                        reason,
+                    })?;
             }
             "confirm_full_turbo" => tm.confirm_full_turbo = value.expect_bool(&key)?,
             "execution_mode" => {
@@ -2460,7 +2599,8 @@ fn parse_turbo_mode_block(
                 tm.auto_demote_on = parse_auto_demote_block(value.expect_block(&key)?)?;
             }
             "auto_demote_drawdown_pct" => {
-                tm.auto_demote_on.auto_demote_drawdown_pct = Some(value.expect_fixed_decimal(&key)?);
+                tm.auto_demote_on.auto_demote_drawdown_pct =
+                    Some(value.expect_fixed_decimal(&key)?);
             }
             "auto_demote_consecutive_losses" => {
                 tm.auto_demote_on.auto_demote_consecutive_losses =
@@ -2523,7 +2663,9 @@ fn parse_concentration_caps_block(
     let mut c = ConcentrationCaps::default();
     for (key, value) in entries {
         match key.to_ascii_lowercase().as_str() {
-            "max_single_name_pct" => c.max_single_name_pct = Some(value.expect_fixed_decimal(&key)?),
+            "max_single_name_pct" => {
+                c.max_single_name_pct = Some(value.expect_fixed_decimal(&key)?)
+            }
             "max_sector_pct" => c.max_sector_pct = Some(value.expect_fixed_decimal(&key)?),
             "max_leveraged_etf_pct" => {
                 c.max_leveraged_etf_pct = Some(value.expect_fixed_decimal(&key)?);
@@ -2579,13 +2721,14 @@ fn parse_regime_adjustment_block(
             }
             "risk_increasing_floor" => {
                 let raw = value.expect_scalar_string(&key)?;
-                r.risk_increasing_floor = Some(PermissionAction::parse(&raw).map_err(|reason| {
-                    ConfigError::InvalidField {
-                        field: key,
-                        value: raw,
-                        reason,
-                    }
-                })?);
+                r.risk_increasing_floor =
+                    Some(PermissionAction::parse(&raw).map_err(|reason| {
+                        ConfigError::InvalidField {
+                            field: key,
+                            value: raw,
+                            reason,
+                        }
+                    })?);
             }
             "demote_turbo" => r.demote_turbo = value.expect_bool(&key)?,
             _ => {}
@@ -2620,13 +2763,14 @@ fn parse_drawdown_tier_block(
             "demote_turbo" => d.demote_turbo = value.expect_bool(&key)?,
             "risk_increasing_floor" => {
                 let raw = value.expect_scalar_string(&key)?;
-                d.risk_increasing_floor = Some(PermissionAction::parse(&raw).map_err(|reason| {
-                    ConfigError::InvalidField {
-                        field: key,
-                        value: raw,
-                        reason,
-                    }
-                })?);
+                d.risk_increasing_floor =
+                    Some(PermissionAction::parse(&raw).map_err(|reason| {
+                        ConfigError::InvalidField {
+                            field: key,
+                            value: raw,
+                            reason,
+                        }
+                    })?);
             }
             _ => {}
         }
@@ -2675,8 +2819,12 @@ fn parse_governance_block(
     let mut g = PolicyGovernanceConfig::default();
     for (key, value) in entries {
         match key.to_ascii_lowercase().as_str() {
-            "approval_ttl_seconds_equity" => g.approval_ttl_seconds_equity = value.expect_u64(&key)?,
-            "approval_ttl_seconds_option" => g.approval_ttl_seconds_option = value.expect_u64(&key)?,
+            "approval_ttl_seconds_equity" => {
+                g.approval_ttl_seconds_equity = value.expect_u64(&key)?
+            }
+            "approval_ttl_seconds_option" => {
+                g.approval_ttl_seconds_option = value.expect_u64(&key)?
+            }
             "max_approval_slippage_bps" => {
                 g.max_approval_slippage_bps = value.expect_u64(&key)? as u32;
             }
@@ -2707,13 +2855,12 @@ fn apply_rule_matcher_entries(
         match key_lower.as_str() {
             "broker_envs" | "broker_env" => {
                 for raw in value.expect_string_or_list(&key)? {
-                    let parsed = ExecutionEnv::parse(&raw).map_err(|reason| {
-                        ConfigError::InvalidField {
+                    let parsed =
+                        ExecutionEnv::parse(&raw).map_err(|reason| ConfigError::InvalidField {
                             field: key.clone(),
                             value: raw,
                             reason,
-                        }
-                    })?;
+                        })?;
                     if !rule.broker_envs.contains(&parsed) {
                         rule.broker_envs.push(parsed);
                     }
@@ -2778,13 +2925,12 @@ fn apply_rule_matcher_entries(
             }
             "asset_classes" | "asset_class" => {
                 for raw in value.expect_string_or_list(&key)? {
-                    let parsed = parse_asset_type_str(&raw).map_err(|reason| {
-                        ConfigError::InvalidField {
+                    let parsed =
+                        parse_asset_type_str(&raw).map_err(|reason| ConfigError::InvalidField {
                             field: key.clone(),
                             value: raw,
                             reason,
-                        }
-                    })?;
+                        })?;
                     if !rule.asset_classes.contains(&parsed) {
                         rule.asset_classes.push(parsed);
                     }
@@ -2824,13 +2970,12 @@ fn apply_rule_matcher_entries(
             }
             "market_sessions" | "market_session" | "sessions" | "session" => {
                 for raw in value.expect_string_or_list(&key)? {
-                    let parsed = MarketSession::parse(&raw).map_err(|reason| {
-                        ConfigError::InvalidField {
+                    let parsed =
+                        MarketSession::parse(&raw).map_err(|reason| ConfigError::InvalidField {
                             field: key.clone(),
                             value: raw,
                             reason,
-                        }
-                    })?;
+                        })?;
                     if !rule.market_sessions.contains(&parsed) {
                         rule.market_sessions.push(parsed);
                     }
@@ -2854,23 +2999,21 @@ fn parse_permission_rule_block(
             "description" => rule.description = value.expect_string(&key)?,
             "action" => {
                 let raw = value.expect_scalar_string(&key)?;
-                rule.action = PermissionAction::parse(&raw).map_err(|reason| {
-                    ConfigError::InvalidField {
+                rule.action =
+                    PermissionAction::parse(&raw).map_err(|reason| ConfigError::InvalidField {
                         field: key,
                         value: raw,
                         reason,
-                    }
-                })?;
+                    })?;
             }
             "review_tier" => {
                 let raw = value.expect_scalar_string(&key)?;
-                rule.review_tier = ReviewTier::parse(&raw).map_err(|reason| {
-                    ConfigError::InvalidField {
+                rule.review_tier =
+                    ReviewTier::parse(&raw).map_err(|reason| ConfigError::InvalidField {
                         field: key,
                         value: raw,
                         reason,
-                    }
-                })?;
+                    })?;
             }
             "risk_reducing_exempt" => rule.risk_reducing_exempt = value.expect_bool(&key)?,
             "shadow" => rule.shadow = value.expect_bool(&key)?,
@@ -3049,16 +3192,22 @@ mod tests {
         assert_eq!(p, Some(PathBuf::from("/k8s/agent_config.txtpb")));
 
         // 3. /etc/quantvibe wins over /etc/quant-agent and ./agent_config.txtpb
-        let p = resolve_config_path_with(None, |_| None, |path| {
-            path == Path::new("/etc/quantvibe/agent_config.txtpb")
-                || path == Path::new("./agent_config.txtpb")
-        });
+        let p = resolve_config_path_with(
+            None,
+            |_| None,
+            |path| {
+                path == Path::new("/etc/quantvibe/agent_config.txtpb")
+                    || path == Path::new("./agent_config.txtpb")
+            },
+        );
         assert_eq!(p, Some(PathBuf::from("/etc/quantvibe/agent_config.txtpb")));
 
         // 4. Fallback to ./agent_config.txtpb
-        let p = resolve_config_path_with(None, |_| None, |path| {
-            path == Path::new("./agent_config.txtpb")
-        });
+        let p = resolve_config_path_with(
+            None,
+            |_| None,
+            |path| path == Path::new("./agent_config.txtpb"),
+        );
         assert_eq!(p, Some(PathBuf::from("./agent_config.txtpb")));
     }
 
@@ -3141,7 +3290,10 @@ mod tests {
         "#,
         )
         .unwrap();
-        assert!(matches!(bad_live.validate(), Err(ConfigError::Validation(_))));
+        assert!(matches!(
+            bad_live.validate(),
+            Err(ConfigError::Validation(_))
+        ));
 
         // Mismatched (Paper, alpaca_paper=false) fails validate()
         let bad_paper = AgentConfig::parse_txtpb(
@@ -3153,7 +3305,10 @@ mod tests {
         "#,
         )
         .unwrap();
-        assert!(matches!(bad_paper.validate(), Err(ConfigError::Validation(_))));
+        assert!(matches!(
+            bad_paper.validate(),
+            Err(ConfigError::Validation(_))
+        ));
 
         // QUANTVIBE_LOCAL_ONLY=1 locks upload_policy and blocks api.quantvibe.app
         let mut local_cfg = AgentConfig::parse_txtpb(
@@ -3391,5 +3546,90 @@ mod tests {
 
         let bad = AgentConfig::parse_txtpb(r#"schedule_mode: "invalid_mode""#);
         assert!(bad.is_err());
+    }
+
+    #[test]
+    fn swarm_mcp_url_parses_overrides_and_validates_policy() {
+        let cfg = AgentConfig::parse_txtpb(
+            r#"
+            agent_id: "byoa-swarm-mcp"
+            adapter: "agent_swarm"
+            swarm_endpoint: "http://agent-swarm:7777"
+            swarm_mcp_url: "https://mcp.quantvibe.app"
+        "#,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(
+            cfg.swarm_mcp_url.as_deref(),
+            Some("https://mcp.quantvibe.app")
+        );
+
+        let mut env_cfg = cfg.clone();
+        let mut env = BTreeMap::new();
+        env.insert(
+            "QUANTVIBE_SWARM_MCP_URL".to_string(),
+            "http://127.0.0.1:9000/mcp".to_string(),
+        );
+        env_cfg.apply_env_map(&env).unwrap();
+        env_cfg.validate().unwrap();
+        assert_eq!(
+            env_cfg.swarm_mcp_url.as_deref(),
+            Some("http://127.0.0.1:9000/mcp")
+        );
+
+        for cluster_url in [
+            "http://platform-api.example.svc.cluster.local:8501",
+            "http://platform-api.example.svc.cluster.local:8501/api/v1/platform/mcp",
+            "http://[::1]:8501",
+        ] {
+            let mut cluster_cfg = cfg.clone();
+            cluster_cfg.swarm_mcp_url = Some(cluster_url.to_string());
+            cluster_cfg.validate().unwrap();
+        }
+
+        // Also validate when adapter is codex_cli (swarm-routed via swarm_endpoint).
+        let codex_swarm_cfg = AgentConfig::parse_txtpb(
+            r#"
+            agent_id: "codex-swarm"
+            adapter: "codex_cli"
+            swarm_endpoint: "http://agent-codex:7778"
+            swarm_mcp_url: "http://remote.example/mcp"
+        "#,
+        )
+        .unwrap();
+        assert!(codex_swarm_cfg.validate().is_err());
+
+        let mut local_cfg = cfg.clone();
+        local_cfg.upload_policy = UploadPolicy::LocalOnly;
+        assert!(local_cfg.validate().is_err());
+
+        let mut local_cluster_cfg = cfg.clone();
+        local_cluster_cfg.upload_policy = UploadPolicy::LocalOnly;
+        local_cluster_cfg.swarm_mcp_url =
+            Some("http://platform-api.example.svc.cluster.local:8501".to_string());
+        assert!(local_cluster_cfg.validate().is_err());
+
+        for bad_url in [
+            "http://remote.example/mcp",
+            "http://169.254.169.254/latest",
+            "https://169.254.169.254/",
+            "https://[fe80::1]/",
+            "https://0.0.0.0/",
+            "http://metadata.internal/",
+            "http://svc.cluster.local:8501",
+            "file:///etc/passwd",
+            "ftp://platform-api.example.svc.cluster.local:8501",
+            "https://user:pass@mcp.quantvibe.app",
+            "http://user:pass@platform-api.example.svc.cluster.local:8501",
+            "https://mcp.quantvibe.app/../escape",
+        ] {
+            let mut bad_cfg = cfg.clone();
+            bad_cfg.swarm_mcp_url = Some(bad_url.to_string());
+            assert!(
+                bad_cfg.validate().is_err(),
+                "expected bad swarm_mcp_url `{bad_url}` to be rejected"
+            );
+        }
     }
 }

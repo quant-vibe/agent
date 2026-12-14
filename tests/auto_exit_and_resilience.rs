@@ -429,6 +429,9 @@ impl DecisionAdapter for ScriptedAdapter {
             },
             cited_metrics: cited,
             ground_truth_snapshot_id: ctx.primary_ground_truth_snapshot_id(),
+            tool_calls_count: 0,
+            tool_names: Vec::new(),
+            web_searches_count: 0,
         })
     }
 

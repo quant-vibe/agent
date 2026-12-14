@@ -11,7 +11,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 [[package]]
 name = "agent-swarm-client"
 version = "0.3.0"
-source = "git+https://github.com/omnisolo-llc/agent-swarm?tag=v0.3.1#1d94bd2fc328d38e73f693a689168b4c47a2f7a9"
+source = "git+https://github.com/omnisolo-llc/agent-swarm?tag=v0.5.1#db4f093d5319128e9636cfa4b26c24fe77efafd3"
 dependencies = [
  "agent-swarm-core",
  "agent-swarm-proto",
@@ -28,18 +28,22 @@ dependencies = [
 [[package]]
 name = "agent-swarm-core"
 version = "0.3.0"
-source = "git+https://github.com/omnisolo-llc/agent-swarm?tag=v0.3.1#1d94bd2fc328d38e73f693a689168b4c47a2f7a9"
+source = "git+https://github.com/omnisolo-llc/agent-swarm?tag=v0.5.1#db4f093d5319128e9636cfa4b26c24fe77efafd3"
 dependencies = [
+ "hex",
  "serde",
  "serde_json",
+ "sha2",
+ "subtle",
  "thiserror 2.0.21",
+ "url",
  "uuid",
 ]
 
 [[package]]
 name = "agent-swarm-proto"
 version = "0.3.0"
-source = "git+https://github.com/omnisolo-llc/agent-swarm?tag=v0.3.1#1d94bd2fc328d38e73f693a689168b4c47a2f7a9"
+source = "git+https://github.com/omnisolo-llc/agent-swarm?tag=v0.5.1#db4f093d5319128e9636cfa4b26c24fe77efafd3"
 dependencies = [
  "agent-swarm-core",
  "prost",
@@ -50,7 +54,7 @@ dependencies = [
 [[package]]
 name = "agent-swarm-room"
 version = "0.3.0"
-source = "git+https://github.com/omnisolo-llc/agent-swarm?tag=v0.4.0#b4fbabbd4ae9437690930936beafd7b356b373cd"
+source = "git+https://github.com/omnisolo-llc/agent-swarm?tag=v0.5.1#db4f093d5319128e9636cfa4b26c24fe77efafd3"
 dependencies = [
  "async-trait",
  "hex",
@@ -1705,7 +1709,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6e4d69d0fa3e7f6f9cf6b53a0e83e4fc99ba3586f65ce166cff30bd13bb4ad2"
 dependencies = [
  "heck",
- "itertools 0.15.0",
+ "itertools 0.14.0",
  "log",
  "multimap",
  "petgraph 0.8.3",
@@ -1724,7 +1728,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.15.0",
+ "itertools 0.14.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",

@@ -445,6 +445,9 @@ async fn brk_b_full_stack_canonicalization_alpaca_dexter_risk_engine_never_regre
             },
             ground_truth_snapshot_id: "gt-brkb-20261206".into(),
             cited_metrics: cited,
+            tool_calls_count: 0,
+            tool_names: Vec::new(),
+            web_searches_count: 0,
         },
     };
 
@@ -995,6 +998,9 @@ async fn alpaca_legacy_ids_and_chronological_realized_pnl_sync_while_excluding_m
             run_analysis: AutoTradeRunAnalysisProto::default(),
             ground_truth_snapshot_id: String::new(),
             cited_metrics: BTreeMap::new(),
+            tool_calls_count: 0,
+            tool_names: Vec::new(),
+            web_searches_count: 0,
         },
     };
 
@@ -2312,6 +2318,9 @@ async fn two_layer_engine_enforces_common_layer_and_additive_broker_validation()
             },
             ground_truth_snapshot_id: "gt-msft-2layer".into(),
             cited_metrics: cited,
+            tool_calls_count: 0,
+            tool_names: Vec::new(),
+            web_searches_count: 0,
         },
     };
 
@@ -2817,6 +2826,9 @@ async fn trade_gateway_multi_cycle_delayed_fill_preserves_ai_rationale_e2e() {
                 },
                 ground_truth_snapshot_id: ctx.primary_ground_truth_snapshot_id(),
                 cited_metrics: cited,
+                tool_calls_count: 0,
+                tool_names: Vec::new(),
+                web_searches_count: 0,
             })
         }
     }

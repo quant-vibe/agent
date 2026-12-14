@@ -761,6 +761,9 @@ impl DecisionAdapter for DeterministicAdapter {
             run_analysis,
             cited_metrics,
             ground_truth_snapshot_id: ctx.primary_ground_truth_snapshot_id(),
+            tool_calls_count: 0,
+            tool_names: Vec::new(),
+            web_searches_count: 0,
         })
     }
 

@@ -149,6 +149,12 @@ pub struct CycleSummary {
     pub subscription_warnings: Vec<String>,
     pub dexter_report: DexterReport,
     pub post_trade_snapshot: AccountSnapshot,
+    #[serde(default)]
+    pub tool_calls_count: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_names: Vec<String>,
+    #[serde(default)]
+    pub web_searches_count: u32,
 }
 
 /// Deterministic agent-scoped `client_order_id` prefix (`qv-{sha256(agent_id)[..8]}-`, 12 chars).
@@ -731,7 +737,8 @@ pub fn build_adapter_from_config_with_secrets(
                     )?
                     .with_agent_ai_api_key(agent_ai_key())
                     .with_isolation_policy(isolation_policy)
-                    .with_quantvibe_endpoints(&config.api_base_url, &config.mcp_base_url),
+                    .with_quantvibe_endpoints(&config.api_base_url, &config.mcp_base_url)
+                    .with_swarm_mcp_url(config.swarm_mcp_url.clone()),
                 ));
             }
             let model = if config.openai_model.trim().is_empty() {
@@ -769,7 +776,8 @@ pub fn build_adapter_from_config_with_secrets(
                     )?
                     .with_agent_ai_api_key(agent_ai_key())
                     .with_isolation_policy(isolation_policy)
-                    .with_quantvibe_endpoints(&config.api_base_url, &config.mcp_base_url),
+                    .with_quantvibe_endpoints(&config.api_base_url, &config.mcp_base_url)
+                    .with_swarm_mcp_url(config.swarm_mcp_url.clone()),
                 ));
             }
             Ok(Box::new(McpExternalAdapter::new(
@@ -797,7 +805,8 @@ pub fn build_adapter_from_config_with_secrets(
                 AgentSwarmAdapter::new(mode, endpoint, harness, model, swarm_auth_token())?
                     .with_agent_ai_api_key(agent_ai_key())
                     .with_isolation_policy(isolation_policy)
-                    .with_quantvibe_endpoints(&config.api_base_url, &config.mcp_base_url),
+                    .with_quantvibe_endpoints(&config.api_base_url, &config.mcp_base_url)
+                    .with_swarm_mcp_url(config.swarm_mcp_url.clone()),
             ))
         }
     }
@@ -2231,6 +2240,9 @@ pub async fn run_once_cycle(
 
     // 4. Invoke configured decision adapter (Turn 0)
     let mut decision = adapter.decide(&temp_ctx).await?;
+    let mut tool_calls_count = decision.tool_calls_count;
+    let mut web_searches_count = decision.web_searches_count;
+    let mut tool_names = decision.tool_names.clone();
     let mut orders_proposed = decision.orders.len();
     let orig_orders_snapshot = decision.orders.clone();
     // Snapshot original conviction per symbol for the `#333` anti-conviction-gaming clamp.
@@ -2310,6 +2322,13 @@ pub async fn run_once_cycle(
         retry_ctx.permission_feedback = adaptable_feedback.clone();
 
         let mut retry_decision = adapter.decide(&retry_ctx).await?;
+        tool_calls_count = tool_calls_count.saturating_add(retry_decision.tool_calls_count);
+        web_searches_count = web_searches_count.saturating_add(retry_decision.web_searches_count);
+        for name in &retry_decision.tool_names {
+            if !tool_names.contains(name) {
+                tool_names.push(name.clone());
+            }
+        }
         let adapted_orders_snapshot = retry_decision.orders.clone();
         orders_proposed = retry_decision.orders.len();
 
@@ -3384,6 +3403,9 @@ pub async fn run_once_cycle(
         subscription_warnings,
         dexter_report,
         post_trade_snapshot,
+        tool_calls_count,
+        tool_names,
+        web_searches_count,
     };
 
     if !opts.dry_run {
@@ -5107,16 +5129,11 @@ pub async fn execute_order_adjustments(
                         continue;
                     }
                 }
-                let covered: FixedDecimal = open_orders
-                    .iter()
-                    .filter(|o| {
-                        symbols_equal(&o.symbol, &sym)
-                            && o.side == OrderSide::Sell
-                            && o.remaining_quantity.is_positive()
-                    })
-                    .fold(FixedDecimal::ZERO, |acc, o| {
-                        acc.checked_add(o.remaining_quantity).unwrap_or(acc)
-                    });
+                let covered = crate::exit_manager::covered_exit_qty_deduped(
+                    open_orders,
+                    &sym,
+                    OrderSide::Sell,
+                );
                 let uncovered = pos
                     .quantity
                     .checked_sub(covered)
