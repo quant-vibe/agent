@@ -3150,6 +3150,76 @@ pub async fn run_once_cycle(
 
         sanitize_run_analysis_floats(&mut decision.run_analysis);
 
+        // Best-effort cross-replica ground-truth persistence strictly AFTER DLP and ONLY when
+        // telemetry is enabled: ensures server-side ingest on another replica can verify any `gt_`
+        // snapshot ID or cited ground-truth metrics without altering `snapshot_id` or failing
+        // the cycle on older replicas that return 403/404/405/501/503.
+        if platform_enabled && !platform_unreachable {
+            let mut persist_syms: BTreeSet<String> = BTreeSet::new();
+            let snap_id = decision.ground_truth_snapshot_id.trim();
+            if snap_id.starts_with("gt_") {
+                for (gt_key, pack) in &temp_ctx.ground_truth {
+                    if pack.snapshot_id.trim() == snap_id {
+                        let sym = if !pack.symbol.trim().is_empty() {
+                            canonicalize_symbol(&pack.symbol)
+                        } else {
+                            canonicalize_symbol(gt_key)
+                        };
+                        if !sym.is_empty() {
+                            persist_syms.insert(sym);
+                        }
+                    }
+                }
+            }
+            for metric_key in telemetry_cited_metrics.keys() {
+                if let Some((canon_prefix, _)) = crate::symbols::split_cited_metric_key(metric_key) {
+                    for (gt_key, pack) in &temp_ctx.ground_truth {
+                        let pack_sym = if !pack.symbol.trim().is_empty() {
+                            canonicalize_symbol(&pack.symbol)
+                        } else {
+                            canonicalize_symbol(gt_key)
+                        };
+                        if !pack_sym.is_empty()
+                            && (pack_sym == canon_prefix || canonicalize_symbol(gt_key) == canon_prefix)
+                        {
+                            persist_syms.insert(pack_sym);
+                        }
+                    }
+                }
+            }
+            for sym in persist_syms {
+                if let Err(err) = client.persist_ground_truth(&sym).await {
+                    match err {
+                        QuantVibeClientError::HttpStatus {
+                            status: 403 | 405 | 501 | 503,
+                            ..
+                        } => {
+                            tracing::debug!(
+                                symbol = %sym,
+                                error = %err,
+                                "platform POST ground-truth persistence unsupported/unavailable on replica; skipping remaining persistence calls"
+                            );
+                            break;
+                        }
+                        QuantVibeClientError::HttpStatus { status: 404, .. } => {
+                            tracing::debug!(
+                                symbol = %sym,
+                                "ground-truth symbol not found during best-effort POST persistence; continuing"
+                            );
+                        }
+                        other => {
+                            let msg = redact_secrets(&other.to_string(), &[]);
+                            tracing::warn!(
+                                symbol = %sym,
+                                error = %msg,
+                                "best-effort ground-truth POST persistence failed; continuing"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         let run_req = TelemetryRunRequest {
             agent_id: config.agent_id.clone(),
             idempotency_key: format!("run-{run_id}"),
@@ -4436,6 +4506,98 @@ pub fn is_order_chain_replace_conflict(err: &BrokerError) -> bool {
         || msg.contains("cannot be replaced while")
 }
 
+fn is_compound_exit_order_class(order_class: Option<&str>) -> bool {
+    order_class
+        .map(str::trim)
+        .is_some_and(|c| c.eq_ignore_ascii_case("oco") || c.eq_ignore_ascii_case("bracket"))
+}
+
+/// Returns a sibling or parent order in `open_orders` that is currently in-flight
+/// (`pending_replace` / `pending_cancel`) on the same symbol and side and shares the same order
+/// leg type or belongs to an OCO/bracket chain, so `replace_order` is deferred upfront without
+/// provoking `42210000 "order chain not fully replaced"` or issuing destructive cancellations.
+pub fn find_inflight_chain_blocker<'a>(
+    existing: &OpenOrder,
+    open_orders: &'a [OpenOrder],
+) -> Option<&'a OpenOrder> {
+    let existing_ref = existing.broker_order_ref.trim();
+    if existing_ref.is_empty() {
+        return None;
+    }
+    let existing_compound = is_compound_exit_order_class(existing.order_class.as_deref());
+    let existing_parent = existing
+        .parent_order_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    open_orders.iter().find(|other| {
+        let other_ref = other.broker_order_ref.trim();
+        if other_ref.is_empty()
+            || other_ref == existing_ref
+            || other.side != existing.side
+            || !symbols_equal(&other.symbol, &existing.symbol)
+        {
+            return false;
+        }
+        let is_inflight = matches!(
+            other.status.trim().to_ascii_lowercase().as_str(),
+            "pending_replace" | "pending_cancel"
+        );
+        if !is_inflight {
+            return false;
+        }
+        let other_parent = other
+            .parent_order_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let same_leg_type = other.order_type == existing.order_type;
+        let chain_linked = existing_compound
+            || is_compound_exit_order_class(other.order_class.as_deref())
+            || existing_parent.is_some_and(|p| p == other_ref)
+            || other_parent
+                .is_some_and(|p| p == existing_ref || existing_parent.is_some_and(|ep| ep == p));
+        same_leg_type || chain_linked
+    })
+}
+
+/// Returns `true` when cancelling `existing` during extended hours (`PreMarket` / `AfterHours`)
+/// would strip compound exit protection (because the broker cancels sibling OCO/bracket legs or
+/// the resting exit pairs with an active `Stop`/`StopLimit` leg while extended-hours fallback only
+/// submits a `Simple` `day` limit order).
+pub fn is_extended_hours_protected_compound_exit(
+    existing: &OpenOrder,
+    open_orders: &[OpenOrder],
+    runtime_state: &AgentRuntimeState,
+) -> bool {
+    if is_compound_exit_order_class(existing.order_class.as_deref()) {
+        return true;
+    }
+    let existing_ref = existing.broker_order_ref.trim();
+    let has_sibling_stop_open = open_orders.iter().any(|other| {
+        let other_ref = other.broker_order_ref.trim();
+        (existing_ref.is_empty() || other_ref != existing_ref)
+            && other.side == existing.side
+            && symbols_equal(&other.symbol, &existing.symbol)
+            && !is_terminal_open_order_status(&other.status)
+            && matches!(
+                other.order_type,
+                crate::risk::OrderType::Stop | crate::risk::OrderType::StopLimit
+            )
+    });
+    if has_sibling_stop_open {
+        return true;
+    }
+    runtime_state.pending_exit_plans.values().any(|plan| {
+        symbols_equal(&plan.symbol, &existing.symbol)
+            && !plan.status.is_terminal()
+            && plan.exit_order_ids.iter().any(|id| {
+                let clean = id.trim();
+                !clean.is_empty() && (existing_ref.is_empty() || clean != existing_ref)
+            })
+    })
+}
+
 fn remove_cancelled_exit_order_id(
     runtime_state: &mut AgentRuntimeState,
     sym: &str,
@@ -4560,6 +4722,18 @@ pub async fn execute_order_adjustments(
                     );
                     continue;
                 }
+                if let Some(blocker) = find_inflight_chain_blocker(existing, open_orders) {
+                    tracing::warn!(
+                        symbol = %sym,
+                        order_id = %oid,
+                        blocker_order_id = %blocker.broker_order_ref,
+                        blocker_status = %blocker.status,
+                        protection_at_risk = false,
+                        "deferring order_adjustment: sibling/parent order on symbol is in-flight ({}); preserving resting exit without replace or cancel",
+                        blocker.status
+                    );
+                    continue;
+                }
                 let replace_req = ReplaceOrderRequest {
                     quantity: adj.new_quantity,
                     limit_price: adj.new_limit_price,
@@ -4626,30 +4800,44 @@ pub async fn execute_order_adjustments(
                             );
                             continue;
                         }
-                        let (preview_tp, _, _) =
-                            if existing.order_type == crate::risk::OrderType::StopLimit {
-                                (
-                                    None,
-                                    adj.new_stop_price.or(existing.stop_price),
-                                    adj.new_stop_limit_price
-                                        .or(adj.new_limit_price)
-                                        .or(existing.limit_price),
-                                )
-                            } else {
-                                (
-                                    adj.new_limit_price.or(existing.limit_price),
-                                    adj.new_stop_price.or(existing.stop_price),
-                                    adj.new_stop_limit_price,
-                                )
-                            };
+                        let (preview_tp, preview_sl, _) = if matches!(
+                            existing.order_type,
+                            crate::risk::OrderType::Stop | crate::risk::OrderType::StopLimit
+                        ) {
+                            (
+                                None,
+                                adj.new_stop_price.or(existing.stop_price),
+                                adj.new_stop_limit_price
+                                    .or(adj.new_limit_price)
+                                    .or(existing.limit_price),
+                            )
+                        } else {
+                            (
+                                adj.new_limit_price.or(existing.limit_price),
+                                adj.new_stop_price.or(existing.stop_price),
+                                adj.new_stop_limit_price,
+                            )
+                        };
                         let is_overnight = market_session
                             .is_some_and(|ms| ms.session == MarketSession::Overnight);
+                        let ext_compound_exit = is_extended_hours
+                            && is_extended_hours_protected_compound_exit(
+                                existing,
+                                open_orders,
+                                runtime_state,
+                            );
+                        let regular_compound_drops_sl =
+                            is_compound_exit_order_class(existing.order_class.as_deref())
+                                && preview_sl.is_none()
+                                && preview_tp.is_some();
                         let preview_qty = adj
                             .new_quantity
                             .unwrap_or(existing.remaining_quantity)
                             .min(pos.quantity);
                         if market_closed
                             || is_overnight
+                            || ext_compound_exit
+                            || regular_compound_drops_sl
                             || (is_extended_hours
                                 && (!allow_extended_hours
                                     || preview_tp.is_none()
@@ -4660,12 +4848,15 @@ pub async fn execute_order_adjustments(
                             tracing::warn!(
                                 symbol = %sym,
                                 order_id = %oid,
+                                order_class = ?existing.order_class,
                                 error = %err,
                                 market_closed,
                                 is_overnight,
+                                ext_compound_exit,
+                                regular_compound_drops_sl,
                                 allow_extended_hours,
                                 protection_at_risk = false,
-                                "replace_order failed during closed, overnight, or ineligible extended hours; preserving existing resting exit order instead of canceling"
+                                "replace_order failed during closed, overnight, compound-exit protection, or ineligible extended hours; preserving existing resting exit order instead of canceling"
                             );
                             continue;
                         }

@@ -875,6 +875,9 @@ impl QuantVibeClient {
         self.get_json(&path).await
     }
 
+    /// Strictly read-only ground-truth lookup (`GET /api/v1/platform/ground-truth/{symbol}`
+    /// with transparent `404 -> to_dash_alias` `GET` fallback). Never emits `POST` requests,
+    /// preserving MCP, `--dry-run`, `--no-telemetry`, and pre-DLP read-only invariants.
     pub async fn get_ground_truth(
         &self,
         symbol: &str,
@@ -896,6 +899,42 @@ impl QuantVibeClient {
                         pack.symbol = canonicalize_symbol(&pack.symbol);
                     }
                     return Ok(pack);
+                }
+                Err(QuantVibeClientError::HttpStatus {
+                    status: 404,
+                    path,
+                    body: format!("ground truth not found for {canon}"),
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Best-effort cross-replica snapshot persistence (`POST /api/v1/platform/ground-truth/{sym}`
+    /// with `{}` JSON body and `retryable = false`). No-op when unauthenticated (`!self.has_api_key()`).
+    /// On HTTP `404` only, retries once with `to_dash_alias` when distinct (`retryable = false`).
+    pub async fn persist_ground_truth(&self, symbol: &str) -> Result<(), QuantVibeClientError> {
+        if !self.has_api_key() {
+            return Ok(());
+        }
+        let canon = canonicalize_symbol(symbol);
+        if canon.is_empty() {
+            return Ok(());
+        }
+        let path = format!("/api/v1/platform/ground-truth/{}", encode_segment(&canon));
+        let empty_body = serde_json::json!({});
+        match self
+            .post_json::<_, Value>(&path, &empty_body, None, false)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(QuantVibeClientError::HttpStatus { status: 404, .. }) => {
+                if let Some(dash) = to_dash_alias(&canon).filter(|d| d != &canon) {
+                    let alt = format!("/api/v1/platform/ground-truth/{}", encode_segment(&dash));
+                    let _ = self
+                        .post_json::<_, Value>(&alt, &empty_body, None, false)
+                        .await?;
+                    return Ok(());
                 }
                 Err(QuantVibeClientError::HttpStatus {
                     status: 404,
@@ -1327,6 +1366,7 @@ impl QuantVibeClient {
                     let should_retry = retryable
                         && attempt + 1 < attempts
                         && !retry_after_too_long
+                        && status != StatusCode::NOT_IMPLEMENTED
                         && (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error());
                     if should_retry {
                         let backoff_ms = self
