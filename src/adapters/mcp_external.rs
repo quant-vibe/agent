@@ -102,14 +102,14 @@ fn is_loopback_host_header(host: &str) -> bool {
         return rest.is_empty()
             || rest
                 .strip_prefix(':')
-                .is_some_and(|p| p.parse::<u16>().is_ok());
+                .is_some_and(|p| p.parse::<u16>().is_ok_and(|n| n > 0));
     }
     let (h, port_opt) = match trimmed.split_once(':') {
         Some((h, p)) => (h, Some(p)),
         None => (trimmed, None),
     };
     if let Some(p) = port_opt {
-        if p.parse::<u16>().is_err() {
+        if !p.parse::<u16>().is_ok_and(|n| n > 0) {
             return false;
         }
     }
@@ -203,7 +203,18 @@ fn validate_loopback_request_security(
 impl DecisionAdapter for McpExternalAdapter {
     async fn decide(&self, ctx: &CycleContext) -> Result<AdapterDecision, AdapterError> {
         if let Some(ref path) = self.decision_file {
-            let raw = fs::read_to_string(path)?;
+            use std::io::Read;
+            let file = fs::File::open(path)?;
+            let mut raw_bytes = Vec::new();
+            file.take((MAX_BODY_BYTES + 1) as u64)
+                .read_to_end(&mut raw_bytes)?;
+            if raw_bytes.len() > MAX_BODY_BYTES {
+                return Err(AdapterError::Parse(
+                    "decision file exceeds 4 MiB limit".into(),
+                ));
+            }
+            let raw = String::from_utf8(raw_bytes)
+                .map_err(|e| AdapterError::Parse(format!("decision file is not valid UTF-8: {e}")))?;
             return parse_adapter_decision_json(&raw, ctx, "mcp_external");
         }
 
@@ -411,6 +422,11 @@ async fn read_http_request<S: AsyncReadExt + Unpin>(
             let key_lower = key.to_ascii_lowercase();
             let val = v.trim().to_string();
             if key_lower == "content-length" {
+                if content_length.is_some() {
+                    return Err(HttpReadError::Malformed(
+                        "duplicate Content-Length header".into(),
+                    ));
+                }
                 let len = val
                     .parse::<usize>()
                     .map_err(|_| HttpReadError::Malformed("invalid Content-Length".into()))?;
@@ -423,8 +439,20 @@ async fn read_http_request<S: AsyncReadExt + Unpin>(
             {
                 is_chunked = true;
             }
+            if matches!(key_lower.as_str(), "host" | "authorization")
+                && headers.contains_key(&key_lower)
+            {
+                return Err(HttpReadError::Malformed(format!(
+                    "duplicate {key_lower} header"
+                )));
+            }
             headers.insert(key_lower, val);
         }
+    }
+    if is_chunked && content_length.is_some() {
+        return Err(HttpReadError::Malformed(
+            "conflicting Transfer-Encoding and Content-Length headers".into(),
+        ));
     }
 
     let body = if is_chunked {
@@ -453,6 +481,9 @@ async fn read_http_request<S: AsyncReadExt + Unpin>(
             if buf.len().saturating_sub(header_end) > MAX_BODY_BYTES {
                 return Err(HttpReadError::PayloadTooLarge);
             }
+        }
+        if buf.len() < header_end + expected {
+            return Err(HttpReadError::Malformed("truncated request body".into()));
         }
         let body_end = (header_end + expected).min(buf.len());
         String::from_utf8_lossy(&buf[header_end..body_end]).to_string()
@@ -651,5 +682,29 @@ mod tests {
             "McpExternalAdapter Debug leaked auth_token: {dbg}"
         );
         assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn rejects_smuggled_headers_truncated_bodies_and_port_zero_host() {
+        for bad_host in ["127.0.0.1:0", "[::1]:0", "localhost:0"] {
+            assert!(!is_loopback_host_header(bad_host), "expected reject for {bad_host}");
+        }
+        assert!(is_loopback_host_header("127.0.0.1:8787"));
+        assert!(is_loopback_host_header("[::1]:8787"));
+
+        for raw in [
+            b"POST /decision HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}".as_slice(),
+            b"POST /decision HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nHost: 127.0.0.1:8787\r\nContent-Length: 2\r\n\r\n{}".as_slice(),
+            b"POST /decision HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nAuthorization: Bearer a\r\nAuthorization: Bearer b\r\nContent-Length: 2\r\n\r\n{}".as_slice(),
+            b"POST /decision HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n0\r\n\r\n".as_slice(),
+            b"POST /decision HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nContent-Length: 50\r\n\r\nshort".as_slice(),
+        ] {
+            let mut cursor = std::io::Cursor::new(raw);
+            assert!(
+                matches!(read_http_request(&mut cursor).await, Err(HttpReadError::Malformed(_))),
+                "expected Malformed for {:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
     }
 }

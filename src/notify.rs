@@ -212,9 +212,19 @@ pub struct NotifyDeliveryReceipt {
 
 fn validate_notify_url(raw: &str, allow_loopback: bool) -> Result<String, String> {
     let trimmed = raw.trim().trim_end_matches('/');
-    let parsed = Url::parse(trimmed).map_err(|e| format!("invalid URL: {e}"))?;
+    if trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return Err("URL must not contain control characters".to_string());
+    }
+    let parsed = Url::parse(trimmed)
+        .map_err(|e| format!("invalid URL: {}", redact_secrets(&e.to_string(), &[])))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("URL must not contain userinfo credentials".to_string());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("URL must not contain query or fragment".to_string());
+    }
+    if parsed.port() == Some(0) {
+        return Err("URL port must be non-zero".to_string());
     }
     if parsed.host_str().is_none() {
         return Err("URL missing host".to_string());
@@ -265,7 +275,7 @@ fn decode_grpc_web_response(bytes: &[u8]) -> (Option<Vec<u8>>, Option<i32>, Opti
             bytes[pos + 4],
         ]) as usize;
         pos += 5;
-        if pos + len > bytes.len() {
+        if bytes.len().saturating_sub(pos) < len {
             break;
         }
         let frame = &bytes[pos..pos + len];
@@ -1021,5 +1031,20 @@ mod tests {
         assert_eq!(proto.tags.get("sub_event").map(String::as_str), Some("agent.test"));
         let parsed: serde_json::Value = serde_json::from_str(&proto.payload_json).unwrap();
         assert_eq!(parsed["sub_event"], "agent.test");
+    }
+
+    #[test]
+    fn notify_url_rejects_port_zero_query_control_and_grpc_frame_checks_overflow() {
+        for bad in [
+            "https://notify.example.com:0",
+            "https://notify.example.com?k=1",
+            "https://notify.example.com#frag",
+            "https://notify.example.com/a\nb",
+            "https://notify.example.com/a\tb",
+        ] {
+            assert!(validate_notify_url(bad, false).is_err(), "expected reject for {bad:?}");
+        }
+        let truncated = [0x00u8, 0xff, 0xff, 0xff, 0xff, 0x01];
+        assert_eq!(decode_grpc_web_response(&truncated), (None, None, None));
     }
 }

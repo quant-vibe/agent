@@ -215,7 +215,13 @@ pub fn authorize_broker_order(
             let denom = NANOS_PER_UNIT.saturating_mul(NANOS_PER_UNIT);
             i64::try_from(num.saturating_add(denom - 1) / denom).unwrap_or(i64::MAX)
         }
-        _ if order.quantity.scaled_nanos() > 0 => 1,
+        _ if order.quantity.scaled_nanos() > 0 => {
+            if !risk_reducing && config.risk_overrides.max_order_notional_usd.is_some() {
+                i64::MAX
+            } else {
+                1
+            }
+        }
         _ => 0,
     };
     let max_notional_cents = if risk_reducing {

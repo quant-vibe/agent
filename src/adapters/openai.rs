@@ -17,12 +17,41 @@ use std::fmt;
 use std::time::Duration;
 use url::Url;
 
+const MAX_LLM_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+async fn read_bounded_response_text(mut resp: reqwest::Response) -> Result<String, AdapterError> {
+    if resp
+        .content_length()
+        .is_some_and(|n| n > MAX_LLM_RESPONSE_BYTES as u64)
+    {
+        return Err(AdapterError::Parse(
+            "LLM response body exceeds 8 MiB limit".into(),
+        ));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url())? {
+        if buf.len().saturating_add(chunk.len()) > MAX_LLM_RESPONSE_BYTES {
+            return Err(AdapterError::Parse(
+                "LLM response body exceeds 8 MiB limit".into(),
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf)
+        .map_err(|e| AdapterError::Parse(format!("LLM response is not valid UTF-8: {e}")))
+}
+
 /// Enforces `https://` for non-loopback OpenAI-compatible gateways and rejects embedded userinfo.
 pub fn validate_openai_base_url(raw_url: &str) -> Result<Url, AdapterError> {
     let trimmed = raw_url.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return Err(AdapterError::Configuration(
             "openai_base_url is required for openai_compatible adapter".into(),
+        ));
+    }
+    if trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return Err(AdapterError::Configuration(
+            "openai_base_url must not contain control characters".into(),
         ));
     }
     let parsed = Url::parse(trimmed).map_err(|e| {
@@ -39,6 +68,11 @@ pub fn validate_openai_base_url(raw_url: &str) -> Result<Url, AdapterError> {
     if parsed.query().is_some() || parsed.fragment().is_some() {
         return Err(AdapterError::Configuration(
             "openai_base_url must not contain query or fragment".into(),
+        ));
+    }
+    if parsed.port() == Some(0) {
+        return Err(AdapterError::Configuration(
+            "openai_base_url port must be non-zero".into(),
         ));
     }
     let scheme = parsed.scheme().to_ascii_lowercase();
@@ -98,6 +132,11 @@ impl OpenAiCompatibleAdapter {
             return Err(AdapterError::Configuration(
                 "OPENAI_API_KEY environment variable is required for openai_compatible adapter"
                     .into(),
+            ));
+        }
+        if key.chars().any(char::is_control) {
+            return Err(AdapterError::Configuration(
+                "OPENAI_API_KEY must not contain control characters".into(),
             ));
         }
         let http = reqwest::Client::builder()
@@ -304,7 +343,7 @@ impl DecisionAdapter for OpenAiCompatibleAdapter {
             .map_err(|e| e.without_url())?;
 
         let mut status = resp.status();
-        let mut text = resp.text().await.unwrap_or_default();
+        let mut text = read_bounded_response_text(resp).await?;
         if (status.as_u16() == 400 || status.as_u16() == 422)
             && (text.contains("response_format") || text.contains("json_object"))
         {
@@ -319,7 +358,7 @@ impl DecisionAdapter for OpenAiCompatibleAdapter {
                 .await
                 .map_err(|e| e.without_url())?;
             status = retry_resp.status();
-            text = retry_resp.text().await.unwrap_or_default();
+            text = read_bounded_response_text(retry_resp).await?;
         }
         if !status.is_success() {
             return Err(AdapterError::HttpStatus {

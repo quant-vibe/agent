@@ -1,7 +1,11 @@
 use crate::quantvibe_client::QuantVibeClient;
 use crate::templates::get_bundled_template;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+/// Maximum accepted JSON-RPC line length on MCP stdio (1 MiB).
+pub const MAX_MCP_LINE_BYTES: usize = 1024 * 1024;
+const MAX_MCP_QUOTE_SYMBOLS: usize = 100;
 
 pub const READ_ONLY_MCP_TOOLS: &[&str] = &[
     "quantvibe_get_quotes",
@@ -184,13 +188,25 @@ fn tool_ok(payload: Value) -> Value {
 }
 
 fn tool_err(message: impl Into<String>) -> Value {
+    let safe = crate::dlp::redact_secrets(&message.into(), &[]);
     json!({
         "content": [{
             "type": "text",
-            "text": message.into()
+            "text": safe
         }],
         "isError": true
     })
+}
+
+fn require_non_empty_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, (i64, String)> {
+    let Some(raw) = args.get(key).and_then(Value::as_str) else {
+        return Err((-32602, format!("{key} is required")));
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err((-32602, format!("{key} must be non-empty without control chars")));
+    }
+    Ok(trimmed)
 }
 
 /// Handles a single JSON-RPC 2.0 MCP request against a strictly read-only `QuantVibeClient`.
@@ -242,7 +258,17 @@ pub async fn handle_jsonrpc_request(req: Value, client: &QuantVibeClient) -> Opt
             ) {
                 return Some(jsonrpc_error(req_id, -32601, msg));
             }
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            if params
+                .get("arguments")
+                .is_some_and(|v| !v.is_object() && !v.is_null())
+            {
+                return Some(jsonrpc_error(req_id, -32602, "arguments must be an object"));
+            }
+            let args = params
+                .get("arguments")
+                .filter(|v| v.is_object())
+                .cloned()
+                .unwrap_or_else(|| json!({}));
             let result = dispatch_readonly_tool(name, &args, client).await;
             match result {
                 Ok(val) => Some(jsonrpc_result(req_id, val)),
@@ -264,17 +290,27 @@ async fn dispatch_readonly_tool(
 ) -> Result<Value, (i64, String)> {
     match name {
         "quantvibe_get_quotes" => {
-            let symbols: Vec<String> = args
-                .get("symbols")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(crate::symbols::canonicalize_symbol)
-                        .filter(|s| !s.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default();
+            let Some(arr) = args.get("symbols").and_then(Value::as_array) else {
+                return Err((-32602, "symbols array must be non-empty".to_string()));
+            };
+            if arr.len() > MAX_MCP_QUOTE_SYMBOLS {
+                return Err((
+                    -32602,
+                    format!("symbols array exceeds limit of {MAX_MCP_QUOTE_SYMBOLS}"),
+                ));
+            }
+            let mut symbols = Vec::with_capacity(arr.len());
+            for item in arr {
+                if let Some(raw) = item.as_str() {
+                    if raw.chars().any(char::is_control) {
+                        return Err((-32602, "symbol must not contain control chars".to_string()));
+                    }
+                    let canon = crate::symbols::canonicalize_symbol(raw);
+                    if !canon.is_empty() {
+                        symbols.push(canon);
+                    }
+                }
+            }
             if symbols.is_empty() {
                 return Err((-32602, "symbols array must be non-empty".to_string()));
             }
@@ -284,13 +320,11 @@ async fn dispatch_readonly_tool(
             }
         }
         "quantvibe_get_candlestick" => {
-            let Some(symbol) = args.get("symbol").and_then(Value::as_str) else {
-                return Err((-32602, "symbol is required".to_string()));
-            };
+            let symbol = require_non_empty_arg(args, "symbol")?;
             let lookback_days = args
                 .get("lookback_days")
                 .and_then(Value::as_u64)
-                .map(|v| v as u32)
+                .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
                 .or_else(|| {
                     args.get("period")
                         .and_then(Value::as_str)
@@ -299,7 +333,7 @@ async fn dispatch_readonly_tool(
             let recent_bars = args
                 .get("recent_bars")
                 .and_then(Value::as_u64)
-                .map(|v| v as u32);
+                .map(|v| u32::try_from(v).unwrap_or(u32::MAX));
             match client
                 .get_candlestick(symbol, lookback_days, recent_bars)
                 .await
@@ -325,7 +359,7 @@ async fn dispatch_readonly_tool(
             let limit = args
                 .get("limit")
                 .and_then(Value::as_u64)
-                .map(|v| v as usize)
+                .map(|v| usize::try_from(v).unwrap_or(usize::MAX))
                 .or(Some(50));
             match client
                 .discover_opportunities_for(strategy, &categories, agent_id, limit)
@@ -338,51 +372,39 @@ async fn dispatch_readonly_tool(
             }
         }
         "quantvibe_get_options_chain" => {
-            let Some(symbol) = args.get("symbol").and_then(Value::as_str) else {
-                return Err((-32602, "symbol is required".to_string()));
-            };
+            let symbol = require_non_empty_arg(args, "symbol")?;
             let expiration = args.get("expiration").and_then(Value::as_str);
+            if expiration.is_some_and(|s| s.chars().any(char::is_control)) {
+                return Err((-32602, "expiration must not contain control chars".to_string()));
+            }
             match client.get_options_chain(symbol, expiration).await {
                 Ok(v) => Ok(tool_ok(v)),
                 Err(e) => Ok(tool_err(format!("quantvibe_get_options_chain error: {e}"))),
             }
         }
         "quantvibe_get_ground_truth" => {
-            let Some(symbol) = args.get("symbol").and_then(Value::as_str) else {
-                return Err((-32602, "symbol is required".to_string()));
-            };
+            let symbol = require_non_empty_arg(args, "symbol")?;
             match client.get_ground_truth(symbol).await {
                 Ok(pack) => Ok(tool_ok(serde_json::to_value(pack).unwrap_or_else(|_| json!({})))),
                 Err(e) => Ok(tool_err(format!("quantvibe_get_ground_truth error: {e}"))),
             }
         }
         "quantvibe_get_desk_card" => {
-            let Some(symbol) = args.get("symbol").and_then(Value::as_str) else {
-                return Err((-32602, "symbol is required".to_string()));
-            };
+            let symbol = require_non_empty_arg(args, "symbol")?;
             match client.get_desk_card(symbol).await {
                 Ok(v) => Ok(tool_ok(v)),
                 Err(e) => Ok(tool_err(format!("quantvibe_get_desk_card error: {e}"))),
             }
         }
         "quantvibe_get_tactical_card" => {
-            let Some(symbol) = args.get("symbol").and_then(Value::as_str) else {
-                return Err((-32602, "symbol is required".to_string()));
-            };
+            let symbol = require_non_empty_arg(args, "symbol")?;
             match client.get_tactical_card(symbol).await {
                 Ok(v) => Ok(tool_ok(v)),
                 Err(e) => Ok(tool_err(format!("quantvibe_get_tactical_card error: {e}"))),
             }
         }
         "quantvibe_get_agent_watchlist" => {
-            let Some(agent_id) = args
-                .get("agent_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                return Err((-32602, "agent_id is required".to_string()));
-            };
+            let agent_id = require_non_empty_arg(args, "agent_id")?;
             match client.get_agent_watchlist_and_focus(agent_id).await {
                 Ok(wl) => Ok(tool_ok(json!({
                     "agent_id": agent_id,
@@ -399,23 +421,14 @@ async fn dispatch_readonly_tool(
             }
         }
         "quantvibe_get_agent_focus" => {
-            let Some(agent_id) = args
-                .get("agent_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                return Err((-32602, "agent_id is required".to_string()));
-            };
+            let agent_id = require_non_empty_arg(args, "agent_id")?;
             match client.get_agent_focus(agent_id).await {
                 Ok(val) => Ok(tool_ok(val)),
                 Err(e) => Ok(tool_err(format!("quantvibe_get_agent_focus error: {e}"))),
             }
         }
         "quantvibe_get_template" => {
-            let Some(slug) = args.get("slug").and_then(Value::as_str) else {
-                return Err((-32602, "slug is required".to_string()));
-            };
+            let slug = require_non_empty_arg(args, "slug")?;
             match client.get_template(slug).await {
                 Ok(tpl) => Ok(tool_ok(serde_json::to_value(tpl).unwrap_or_else(|_| json!({})))),
                 Err(_) => {
@@ -452,13 +465,80 @@ fn legacy_period_to_lookback_days(period: &str) -> Option<u32> {
     }
 }
 
+/// Reads a single newline-delimited UTF-8 line capped at `max_bytes` without unbounded buffering.
+/// Oversized lines are drained to the next newline (or EOF) and return `ErrorKind::InvalidData`.
+pub async fn read_bounded_mcp_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    let mut out = Vec::new();
+    let mut overflow = false;
+    loop {
+        let avail = reader.fill_buf().await?;
+        if avail.is_empty() {
+            if overflow {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "MCP JSON-RPC line exceeds maximum size",
+                ));
+            }
+            if out.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        let nl = avail.iter().position(|&b| b == b'\n');
+        let slice = match nl {
+            Some(pos) => &avail[..pos],
+            None => avail,
+        };
+        if !overflow {
+            if out.len().saturating_add(slice.len()) > max_bytes {
+                overflow = true;
+                out.clear();
+            } else {
+                out.extend_from_slice(slice);
+            }
+        }
+        let consume_len = nl.map_or(avail.len(), |pos| pos + 1);
+        reader.consume(consume_len);
+        if nl.is_some() {
+            if overflow {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "MCP JSON-RPC line exceeds maximum size",
+                ));
+            }
+            break;
+        }
+    }
+    if out.last() == Some(&b'\r') {
+        out.pop();
+    }
+    String::from_utf8(out)
+        .map(Some)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
 /// Runs the stdio JSON-RPC 2.0 MCP server loop (`quant-agent mcp-serve`).
 pub async fn run_stdio_server(client: &QuantVibeClient) -> std::io::Result<()> {
     let stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
-    let mut reader = BufReader::new(stdin).lines();
+    let mut reader = BufReader::new(stdin);
 
-    while let Some(line) = reader.next_line().await? {
+    loop {
+        let line = match read_bounded_mcp_line(&mut reader, MAX_MCP_LINE_BYTES).await {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                let err_resp = jsonrpc_error(Value::Null, -32600, format!("Invalid Request: {e}"));
+                let out = format!("{}\n", err_resp);
+                stdout.write_all(out.as_bytes()).await?;
+                stdout.flush().await?;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
