@@ -837,15 +837,43 @@ fn position_intent_to_pb(pi: Option<PositionIntentKind>) -> i32 {
 }
 
 fn order_status_to_str(raw: i32, raw_status: &str) -> String {
+    let raw_lower = raw_status.trim().to_ascii_lowercase();
     match pb::OrderStatus::try_from(raw) {
         Ok(pb::OrderStatus::New) => "new".to_string(),
-        Ok(pb::OrderStatus::Submitted) => "submitted".to_string(),
+        Ok(pb::OrderStatus::Submitted) => match raw_lower.as_str() {
+            "pending_replace"
+            | "pending_cancel"
+            | "pending_new"
+            | "held"
+            | "accepted_for_bidding"
+            | "stopped"
+            | "calculated" => raw_lower,
+            _ => "submitted".to_string(),
+        },
         Ok(pb::OrderStatus::PartiallyFilled) => "partially_filled".to_string(),
         Ok(pb::OrderStatus::Filled) => "filled".to_string(),
-        Ok(pb::OrderStatus::Canceled) => "canceled".to_string(),
-        Ok(pb::OrderStatus::Expired) => "expired".to_string(),
-        Ok(pb::OrderStatus::Rejected) => "rejected".to_string(),
-        _ if !raw_status.trim().is_empty() => raw_status.trim().to_ascii_lowercase(),
+        Ok(pb::OrderStatus::Canceled) => {
+            if raw_lower == "replaced" {
+                "replaced".to_string()
+            } else {
+                "canceled".to_string()
+            }
+        }
+        Ok(pb::OrderStatus::Expired) => {
+            if raw_lower == "done_for_day" {
+                "done_for_day".to_string()
+            } else {
+                "expired".to_string()
+            }
+        }
+        Ok(pb::OrderStatus::Rejected) => {
+            if raw_lower == "suspended" {
+                "suspended".to_string()
+            } else {
+                "rejected".to_string()
+            }
+        }
+        _ if !raw_lower.is_empty() => raw_lower,
         _ => "submitted".to_string(),
     }
 }
@@ -853,10 +881,18 @@ fn order_status_to_str(raw: i32, raw_status: &str) -> String {
 fn order_status_str_to_pb(raw: &str) -> i32 {
     match raw.trim().to_ascii_lowercase().as_str() {
         "new" | "accepted" => pb::OrderStatus::New as i32,
-        "submitted" | "pending_new" | "pending" => pb::OrderStatus::Submitted as i32,
+        "submitted"
+        | "pending_new"
+        | "pending_replace"
+        | "pending_cancel"
+        | "pending"
+        | "held"
+        | "accepted_for_bidding"
+        | "stopped"
+        | "calculated" => pb::OrderStatus::Submitted as i32,
         "partially_filled" => pb::OrderStatus::PartiallyFilled as i32,
         "filled" => pb::OrderStatus::Filled as i32,
-        "canceled" | "cancelled" => pb::OrderStatus::Canceled as i32,
+        "canceled" | "cancelled" | "replaced" => pb::OrderStatus::Canceled as i32,
         "expired" | "done_for_day" => pb::OrderStatus::Expired as i32,
         "rejected" | "suspended" => pb::OrderStatus::Rejected as i32,
         _ => pb::OrderStatus::Unspecified as i32,
@@ -1734,7 +1770,14 @@ fn decode_pending_approval(
 fn is_terminal_order_status(status: &str) -> bool {
     matches!(
         status.trim().to_ascii_lowercase().as_str(),
-        "filled" | "canceled" | "cancelled" | "expired" | "rejected" | "suspended" | "done_for_day"
+        "filled"
+            | "canceled"
+            | "cancelled"
+            | "replaced"
+            | "expired"
+            | "rejected"
+            | "suspended"
+            | "done_for_day"
     )
 }
 
@@ -2905,7 +2948,14 @@ impl Broker for TradeGatewayBroker {
         let status_lower = status_str.trim().to_ascii_lowercase();
         let is_terminal = matches!(
             status_lower.as_str(),
-            "filled" | "rejected" | "canceled" | "cancelled" | "expired" | "suspended" | "done_for_day"
+            "filled"
+                | "rejected"
+                | "canceled"
+                | "cancelled"
+                | "replaced"
+                | "expired"
+                | "suspended"
+                | "done_for_day"
         );
         let filled_qty = pb_decimal_to_fixed(created.filled_qty)?;
         let client_id = if created.client_order_id.is_empty() {

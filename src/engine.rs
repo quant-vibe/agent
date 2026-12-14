@@ -4399,8 +4399,63 @@ fn is_foreign_order_conflict(
     false
 }
 
+/// Returns `true` when a resting order is in an in-flight (unsettled) or terminal state where
+/// issuing `replace_order` or destructive `cancel_order` is unsafe or invalid.
+pub fn is_non_replaceable_order_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "pending_replace"
+            | "pending_cancel"
+            | "pending_new"
+            | "held"
+            | "accepted_for_bidding"
+            | "replaced"
+            | "filled"
+            | "canceled"
+            | "cancelled"
+            | "expired"
+            | "rejected"
+            | "suspended"
+            | "done_for_day"
+            | "stopped"
+            | "calculated"
+    )
+}
+
+/// Returns `true` when `replace_order` failed because an earlier replacement or cancellation on
+/// the broker order chain has not settled yet (e.g. Alpaca `42210000` `"order chain not fully replaced"`).
+/// In these cases, falling back to `cancel_order` is unsafe and the existing resting exit must be preserved.
+pub fn is_order_chain_replace_conflict(err: &BrokerError) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("order chain not fully replaced")
+        || msg.contains("pending_replace")
+        || msg.contains("pending replace")
+        || msg.contains("pending_cancel")
+        || msg.contains("pending cancel")
+        || msg.contains("already being replaced")
+        || msg.contains("cannot be replaced while")
+}
+
+fn remove_cancelled_exit_order_id(
+    runtime_state: &mut AgentRuntimeState,
+    sym: &str,
+    cancelled_order_id: &str,
+) {
+    let now_iso = Utc::now().to_rfc3339();
+    for plan in runtime_state.pending_exit_plans.values_mut() {
+        if symbols_equal(&plan.symbol, sym) && !plan.status.is_terminal() {
+            let before = plan.exit_order_ids.len();
+            plan.exit_order_ids
+                .retain(|id| id.as_str() != cancelled_order_id);
+            if plan.exit_order_ids.len() != before {
+                plan.updated_at_utc = now_iso.clone();
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn execute_order_adjustments(
+pub async fn execute_order_adjustments(
     config: &AgentConfig,
     broker: &dyn Broker,
     broker_caps: &crate::broker::BrokerCapabilities,
@@ -4496,6 +4551,15 @@ async fn execute_order_adjustments(
                     tracing::warn!(symbol = %sym, order_id = %oid, "skipping order_adjustment on non-closing side");
                     continue;
                 }
+                if is_non_replaceable_order_status(&existing.status) {
+                    tracing::warn!(
+                        symbol = %sym,
+                        order_id = %oid,
+                        status = %existing.status,
+                        "deferring order_adjustment: resting exit order is in non-replaceable or in-flight status; preserving resting exit"
+                    );
+                    continue;
+                }
                 let replace_req = ReplaceOrderRequest {
                     quantity: adj.new_quantity,
                     limit_price: adj.new_limit_price,
@@ -4551,6 +4615,17 @@ async fn execute_order_adjustments(
                         );
                     }
                     Err(err) => {
+                        if is_order_chain_replace_conflict(&err) {
+                            tracing::warn!(
+                                symbol = %sym,
+                                order_id = %oid,
+                                status = %existing.status,
+                                error = %err,
+                                protection_at_risk = false,
+                                "replace_order rejected due to in-flight order chain / pending replace; preserving existing resting exit order without canceling"
+                            );
+                            continue;
+                        }
                         let (preview_tp, _, _) =
                             if existing.order_type == crate::risk::OrderType::StopLimit {
                                 (
@@ -4567,31 +4642,30 @@ async fn execute_order_adjustments(
                                     adj.new_stop_limit_price,
                                 )
                             };
-                        let overnight_blocked = market_session
-                            .is_some_and(|ms| ms.session == MarketSession::Overnight)
-                            && market_session.is_some_and(|ms| {
-                                ms.overnight_tradable_by_symbol.get(&sym) == Some(&false)
-                            });
+                        let is_overnight = market_session
+                            .is_some_and(|ms| ms.session == MarketSession::Overnight);
                         let preview_qty = adj
                             .new_quantity
                             .unwrap_or(existing.remaining_quantity)
                             .min(pos.quantity);
                         if market_closed
+                            || is_overnight
                             || (is_extended_hours
                                 && (!allow_extended_hours
                                     || preview_tp.is_none()
                                     || pos.asset_type == AssetType::Option
                                     || !preview_qty.is_whole_integer()
-                                    || !broker_caps.supports_extended_hours
-                                    || overnight_blocked))
+                                    || !broker_caps.supports_extended_hours))
                         {
                             tracing::warn!(
                                 symbol = %sym,
                                 order_id = %oid,
                                 error = %err,
                                 market_closed,
+                                is_overnight,
                                 allow_extended_hours,
-                                "replace_order failed during closed/extended hours; preserving existing resting exit order instead of canceling for an ineligible replacement"
+                                protection_at_risk = false,
+                                "replace_order failed during closed, overnight, or ineligible extended hours; preserving existing resting exit order instead of canceling"
                             );
                             continue;
                         }
@@ -4601,23 +4675,51 @@ async fn execute_order_adjustments(
                             error = %err,
                             "replace_order failed; attempting verified cancel+replace fallback"
                         );
-                        if broker.cancel_order(oid).await.is_err() {
+                        if let Err(cancel_err) = broker.cancel_order(oid).await {
+                            tracing::warn!(
+                                symbol = %sym,
+                                order_id = %oid,
+                                error = %cancel_err,
+                                protection_at_risk = false,
+                                "cancel_order failed during cancel+replace fallback; existing resting exit order preserved"
+                            );
                             continue;
                         }
-                        // Poll until terminal status (fail closed on error or non-terminal timeout)
-                        // so we NEVER double-sell if the resting exit filled during cancel!
+                        // Poll until a verified non-fill, non-replace cancellation terminal status
+                        // (fail closed on error, fill, replacement, or non-terminal timeout)
+                        // so we NEVER double-sell if the resting exit filled or replaced during cancel!
                         let mut cancel_settled_safely = false;
+                        let mut abort_logged = false;
+                        let mut last_status: Option<String> = None;
                         for attempt in 0..10u32 {
                             match broker.get_order_status(oid).await {
                                 Ok(st) => {
+                                    last_status = Some(st.status.clone());
                                     if st.status.trim().eq_ignore_ascii_case("filled")
                                         || st.filled_quantity > existing.filled_quantity
                                     {
                                         tracing::warn!(
                                             symbol = %sym,
                                             order_id = %oid,
-                                            "resting exit filled during cancel+replace fallback; aborting replacement"
+                                            status = %st.status,
+                                            filled_qty = %st.filled_quantity,
+                                            prior_filled_qty = %existing.filled_quantity,
+                                            protection_at_risk = false,
+                                            "resting exit filled during cancel+replace fallback; aborting replacement to prevent double-sell"
                                         );
+                                        abort_logged = true;
+                                        cancel_settled_safely = false;
+                                        break;
+                                    }
+                                    if st.status.trim().eq_ignore_ascii_case("replaced") {
+                                        tracing::warn!(
+                                            symbol = %sym,
+                                            order_id = %oid,
+                                            status = %st.status,
+                                            protection_at_risk = false,
+                                            "resting exit transitioned to replaced during cancel+replace fallback; aborting replacement to prevent double-sell"
+                                        );
+                                        abort_logged = true;
                                         cancel_settled_safely = false;
                                         break;
                                     }
@@ -4630,9 +4732,12 @@ async fn execute_order_adjustments(
                                     tracing::warn!(
                                         symbol = %sym,
                                         order_id = %oid,
+                                        attempt = attempt + 1,
                                         error = %poll_err,
-                                        "get_order_status failed during cancel+replace fallback; failing closed"
+                                        protection_at_risk = true,
+                                        "get_order_status failed during cancel+replace fallback; aborting replacement to prevent double-sell — next cycle exit reconciliation will verify protection"
                                     );
+                                    abort_logged = true;
                                     cancel_settled_safely = false;
                                     break;
                                 }
@@ -4642,20 +4747,45 @@ async fn execute_order_adjustments(
                             }
                         }
                         if !cancel_settled_safely {
+                            if !abort_logged {
+                                tracing::error!(
+                                    symbol = %sym,
+                                    order_id = %oid,
+                                    last_status = %last_status.as_deref().unwrap_or("unknown"),
+                                    attempts = 10u32,
+                                    protection_at_risk = true,
+                                    "cancel+replace fallback timed out waiting for terminal status after cancel_order; aborting replacement to prevent double-sell — next cycle exit reconciliation will verify protection"
+                                );
+                            }
                             continue;
                         }
-                        let fresh_qty = broker
-                            .get_account_snapshot()
-                            .await
-                            .ok()
-                            .and_then(|snap| {
-                                snap.positions
-                                    .into_iter()
-                                    .find(|p| symbols_equal(&p.symbol, &sym) && p.quantity.is_positive())
-                                    .map(|p| p.quantity)
-                            })
+                        let fresh_snap = match broker.get_account_snapshot().await {
+                            Ok(snap) => snap,
+                            Err(snap_err) => {
+                                remove_cancelled_exit_order_id(runtime_state, &sym, oid);
+                                tracing::error!(
+                                    symbol = %sym,
+                                    cancelled_order_id = %oid,
+                                    error = %snap_err,
+                                    protection_at_risk = true,
+                                    "get_account_snapshot failed after cancelling resting exit order in cancel+replace fallback; skipping replacement to prevent oversell — position may be unprotected until next cycle exit reconciliation"
+                                );
+                                continue;
+                            }
+                        };
+                        let fresh_qty = fresh_snap
+                            .positions
+                            .into_iter()
+                            .find(|p| symbols_equal(&p.symbol, &sym) && p.quantity.is_positive())
+                            .map(|p| p.quantity)
                             .unwrap_or(FixedDecimal::ZERO);
                         if !fresh_qty.is_positive() {
+                            remove_cancelled_exit_order_id(runtime_state, &sym, oid);
+                            tracing::info!(
+                                symbol = %sym,
+                                cancelled_order_id = %oid,
+                                "position already flat after cancelling resting exit order; skipping replacement"
+                            );
                             continue;
                         }
                         let target_qty = adj
@@ -4683,7 +4813,7 @@ async fn execute_order_adjustments(
                                     adj.new_stop_limit_price,
                                 )
                             };
-                        if let Ok(intent) = build_exit_order_intent(
+                        let intent = match build_exit_order_intent(
                             &sym,
                             pos.asset_type,
                             target_qty,
@@ -4699,23 +4829,80 @@ async fn execute_order_adjustments(
                                 adj.rationale.clone()
                             },
                         ) {
-                            if let Ok(OrderSubmission::Pending {
-                                broker_order_ref, ..
-                            }) = broker.submit_order(&intent, Some(pos.mark_price)).await
-                            {
+                            Ok(intent) => intent,
+                            Err(intent_err) => {
+                                remove_cancelled_exit_order_id(runtime_state, &sym, oid);
+                                tracing::error!(
+                                    symbol = %sym,
+                                    cancelled_order_id = %oid,
+                                    target_qty = %target_qty,
+                                    error = %intent_err,
+                                    protection_at_risk = true,
+                                    "build_exit_order_intent failed after cancelling resting exit order in cancel+replace fallback; position is unprotected until next cycle exit reconciliation"
+                                );
+                                continue;
+                            }
+                        };
+                        match broker.submit_order(&intent, Some(pos.mark_price)).await {
+                            Ok(OrderSubmission::Pending {
+                                broker_order_ref,
+                                status,
+                                ..
+                            }) => {
                                 adjusted_count += 1;
                                 let now_iso = Utc::now().to_rfc3339();
                                 for plan in runtime_state.pending_exit_plans.values_mut() {
                                     if symbols_equal(&plan.symbol, &sym)
                                         && !plan.status.is_terminal()
                                     {
-                                        plan.exit_order_ids = vec![broker_order_ref.clone()];
+                                        if let Some(slot) = plan
+                                            .exit_order_ids
+                                            .iter_mut()
+                                            .find(|id| id.as_str() == oid)
+                                        {
+                                            *slot = broker_order_ref.clone();
+                                        } else if !broker_order_ref.is_empty()
+                                            && !plan.exit_order_ids.contains(&broker_order_ref)
+                                        {
+                                            plan.exit_order_ids.push(broker_order_ref.clone());
+                                        }
                                         plan.take_profit_price = intent.take_profit_price;
                                         plan.stop_loss_price = intent.stop_loss_price;
                                         plan.stop_loss_limit_price = intent.stop_loss_limit_price;
                                         plan.updated_at_utc = now_iso.clone();
                                     }
                                 }
+                                tracing::info!(
+                                    symbol = %sym,
+                                    old_order_id = %oid,
+                                    new_order_id = %broker_order_ref,
+                                    status = %status,
+                                    target_qty = %target_qty,
+                                    "AI order_adjustment completed verified cancel+replace fallback cleanly"
+                                );
+                            }
+                            Ok(OrderSubmission::Filled(fill)) => {
+                                adjusted_count += 1;
+                                remove_cancelled_exit_order_id(runtime_state, &sym, oid);
+                                tracing::info!(
+                                    symbol = %sym,
+                                    old_order_id = %oid,
+                                    new_order_id = %fill.broker_order_ref,
+                                    fill_qty = %fill.quantity,
+                                    fill_price = %fill.fill_price,
+                                    "AI order_adjustment cancel+replace replacement filled immediately"
+                                );
+                            }
+                            Err(submit_err) => {
+                                remove_cancelled_exit_order_id(runtime_state, &sym, oid);
+                                tracing::error!(
+                                    symbol = %sym,
+                                    cancelled_order_id = %oid,
+                                    target_qty = %target_qty,
+                                    error = %submit_err,
+                                    protection_at_risk = true,
+                                    "submit_order failed after cancelling resting exit order in cancel+replace fallback; position is unprotected until next cycle exit reconciliation"
+                                );
                             }
                         }
                     }
@@ -5099,6 +5286,21 @@ async fn reconcile_open_orders(
                                     status_snap.status, initial_filled_qty, status_snap.filled_quantity
                                 )
                             });
+                    } else if status_lower == "replaced" {
+                        tracing::warn!(
+                            symbol = %sym,
+                            order_id = %id,
+                            status = %status_snap.status,
+                            "cancelled order transitioned to replaced during cancel race; blocking replacement fail-closed to prevent duplicate order"
+                        );
+                        failed_cancel_symbols
+                            .entry(sym.clone())
+                            .or_insert_with(|| {
+                                format!(
+                                    "resting order {id} transitioned to replaced during cancel (status={}); blocking replacement fail-closed",
+                                    status_snap.status
+                                )
+                            });
                     } else if !status_snap.is_terminal() {
                         failed_cancel_symbols
                             .entry(sym.clone())
@@ -5470,7 +5672,14 @@ async fn push_fills_batched(
 fn is_terminal_open_order_status(status: &str) -> bool {
     matches!(
         status.trim().to_ascii_lowercase().as_str(),
-        "filled" | "canceled" | "cancelled" | "expired" | "rejected" | "suspended" | "done_for_day"
+        "filled"
+            | "canceled"
+            | "cancelled"
+            | "replaced"
+            | "expired"
+            | "rejected"
+            | "suspended"
+            | "done_for_day"
     )
 }
 
@@ -8275,5 +8484,181 @@ mod tests {
             assert!(j.get("stop_order").is_none());
             assert!(j.get("reverse_target_order").is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn reconcile_open_orders_blocks_duplicate_submit_when_cancelled_order_becomes_replaced() {
+        use bytes::Bytes;
+        use http_body_util::{BodyExt, Full};
+        use hyper::body::Incoming;
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper::{Request, Response, StatusCode};
+        use hyper_util::rt::TokioIo;
+        use std::convert::Infallible;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<Incoming>| async move {
+                        let method = req.method().as_str().to_string();
+                        let path = req.uri().path().to_string();
+                        let _ = req.into_body().collect().await;
+                        let (code, body) = match (method.as_str(), path.as_str()) {
+                            ("DELETE", "/v1/orders/ord-exit-old") => {
+                                (200u16, serde_json::json!({ "canceled": true }))
+                            }
+                            ("GET", "/v1/orders") => (200u16, serde_json::json!({ "orders": [] })),
+                            ("GET", "/v1/orders/ord-exit-old") => (
+                                200u16,
+                                serde_json::json!({
+                                    "id": "ord-exit-old",
+                                    "client_order_id": "qv-ag-old-exit",
+                                    "plugin_id": "alpaca_paper",
+                                    "symbol": "NVDA",
+                                    "broker_symbol": "NVDA",
+                                    "asset_class": "us_equity",
+                                    "side": "sell",
+                                    "order_type": "limit",
+                                    "order_class": "simple",
+                                    "time_in_force": "gtc",
+                                    "qty": "10",
+                                    "filled_qty": "0",
+                                    "limit_price": "140",
+                                    "status": "canceled",
+                                    "raw_status": "replaced",
+                                    "submitted_at_utc": Utc::now().to_rfc3339()
+                                }),
+                            ),
+                            _ => (404u16, serde_json::json!({ "error": "unexpected_route" })),
+                        };
+                        let bytes = serde_json::to_vec(&body).unwrap();
+                        let resp = Response::builder()
+                            .status(StatusCode::from_u16(code).unwrap())
+                            .header("content-type", "application/json")
+                            .body(Full::new(Bytes::from(bytes)))
+                            .unwrap();
+                        Ok::<_, Infallible>(resp)
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let broker = crate::broker::gateway::TradeGatewayBroker::new(
+            format!("http://127.0.0.1:{}", addr.port()),
+            Some("loopback-reconcile-tok".to_string()),
+            crate::config::ExecutionEnv::Paper,
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+
+        let fd = |s: &str| FixedDecimal::from_str_exact(s).unwrap();
+        let mut pre_snapshot = AccountSnapshot {
+            equity_nav: fd("50000"),
+            cash: fd("40000"),
+            buying_power: fd("40000"),
+            last_equity: fd("50000"),
+            as_of_utc: Utc::now().to_rfc3339(),
+            positions: vec![crate::risk::PositionSnapshot {
+                symbol: "NVDA".to_string(),
+                asset_type: AssetType::Equity,
+                quantity: fd("10"),
+                avg_cost: fd("120"),
+                mark_price: fd("135"),
+                market_value: fd("1350"),
+                unrealized_pnl: fd("150"),
+                option_type: None,
+                strike: None,
+                expiration: None,
+            }],
+            ..Default::default()
+        };
+        let open_orders = vec![OpenOrder {
+            broker_order_ref: "ord-exit-old".to_string(),
+            client_order_id: "qv-ag-old-exit".to_string(),
+            symbol: "NVDA".to_string(),
+            asset_type: AssetType::Equity,
+            side: OrderSide::Sell,
+            order_type: OrderType::Limit,
+            quantity: fd("10"),
+            filled_quantity: FixedDecimal::ZERO,
+            remaining_quantity: fd("10"),
+            notional: None,
+            limit_price: Some(fd("140")),
+            stop_price: None,
+            status: "accepted".to_string(),
+            order_class: Some("simple".to_string()),
+            time_in_force: Some("gtc".to_string()),
+            submitted_at_utc: Some(Utc::now().to_rfc3339()),
+            parent_order_id: None,
+        }];
+        let approved_orders = vec![OrderIntent {
+            client_order_id: "qv-ag-close-nvda".to_string(),
+            symbol: "NVDA".to_string(),
+            asset_type: AssetType::Equity,
+            side: OrderSide::Sell,
+            quantity: fd("10"),
+            order_type: OrderType::Limit,
+            limit_price: Some(fd("134")),
+            stop_price: None,
+            option_type: None,
+            strike: None,
+            expiration: None,
+            order_class: None,
+            stop_loss_price: None,
+            stop_loss_limit_price: None,
+            take_profit_price: None,
+            time_in_force: Some("day".to_string()),
+            extended_hours: false,
+            position_intent: None,
+            rationale: "close NVDA position".to_string(),
+        }];
+        let mut spot_prices = BTreeMap::new();
+        spot_prices.insert("NVDA".to_string(), fd("135"));
+        let mut rejected_orders = Vec::new();
+        let risk_policy = RiskPolicy::default();
+        let ledger = crate::state::FundingPerformanceLedger::default();
+        let risk_ctx = RiskEvalContext::default();
+
+        let rec = reconcile_open_orders(
+            &broker,
+            &risk_policy,
+            &mut pre_snapshot,
+            &ledger,
+            FixedDecimal::ZERO,
+            &spot_prices,
+            &open_orders,
+            "qv-ag-",
+            &HashSet::new(),
+            &HashSet::new(),
+            approved_orders,
+            &mut rejected_orders,
+            &risk_ctx,
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            rec.orders_to_submit.is_empty(),
+            "order must be blocked fail-closed when cancelled resting order became replaced"
+        );
+        assert_eq!(rejected_orders.len(), 1);
+        assert!(
+            rejected_orders[0].reason.contains("replaced"),
+            "rejection reason should mention replaced: {}",
+            rejected_orders[0].reason
+        );
+        server.abort();
     }
 }
