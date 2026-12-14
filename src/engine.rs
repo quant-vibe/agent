@@ -4436,6 +4436,91 @@ pub fn is_order_chain_replace_conflict(err: &BrokerError) -> bool {
         || msg.contains("cannot be replaced while")
 }
 
+fn is_compound_exit_order_class(order_class: Option<&str>) -> bool {
+    order_class
+        .map(str::trim)
+        .is_some_and(|c| c.eq_ignore_ascii_case("oco") || c.eq_ignore_ascii_case("bracket"))
+}
+
+/// Returns a sibling or parent order in `open_orders` that is currently in-flight
+/// (`pending_replace` / `pending_cancel`) on the same symbol and side and shares the same order
+/// leg type or belongs to an OCO/bracket chain, so `replace_order` is deferred upfront without
+/// provoking `42210000 "order chain not fully replaced"` or issuing destructive cancellations.
+pub fn find_inflight_chain_blocker<'a>(
+    existing: &OpenOrder,
+    open_orders: &'a [OpenOrder],
+) -> Option<&'a OpenOrder> {
+    let existing_compound = is_compound_exit_order_class(existing.order_class.as_deref());
+    let existing_parent = existing
+        .parent_order_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    open_orders.iter().find(|other| {
+        if other.broker_order_ref == existing.broker_order_ref
+            || other.side != existing.side
+            || !symbols_equal(&other.symbol, &existing.symbol)
+        {
+            return false;
+        }
+        let is_inflight = matches!(
+            other.status.trim().to_ascii_lowercase().as_str(),
+            "pending_replace" | "pending_cancel"
+        );
+        if !is_inflight {
+            return false;
+        }
+        let same_leg_type = other.order_type == existing.order_type;
+        let chain_linked = existing_compound
+            || is_compound_exit_order_class(other.order_class.as_deref())
+            || existing_parent.is_some_and(|p| p == other.broker_order_ref.trim())
+            || other
+                .parent_order_id
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|p| {
+                    p == existing.broker_order_ref.trim()
+                        || existing_parent.is_some_and(|ep| ep == p)
+                });
+        same_leg_type || chain_linked
+    })
+}
+
+/// Returns `true` when cancelling `existing` during extended hours (`PreMarket` / `AfterHours`)
+/// would strip compound exit protection (because the broker cancels sibling OCO/bracket legs or
+/// the resting exit pairs with an active `Stop`/`StopLimit` leg while extended-hours fallback only
+/// submits a `Simple` `day` limit order).
+pub fn is_extended_hours_protected_compound_exit(
+    existing: &OpenOrder,
+    open_orders: &[OpenOrder],
+    runtime_state: &AgentRuntimeState,
+) -> bool {
+    if is_compound_exit_order_class(existing.order_class.as_deref()) {
+        return true;
+    }
+    let has_sibling_stop_open = open_orders.iter().any(|other| {
+        other.broker_order_ref != existing.broker_order_ref
+            && other.side == existing.side
+            && symbols_equal(&other.symbol, &existing.symbol)
+            && !is_terminal_open_order_status(&other.status)
+            && matches!(
+                other.order_type,
+                crate::risk::OrderType::Stop | crate::risk::OrderType::StopLimit
+            )
+    });
+    if has_sibling_stop_open {
+        return true;
+    }
+    runtime_state.pending_exit_plans.values().any(|plan| {
+        symbols_equal(&plan.symbol, &existing.symbol)
+            && !plan.status.is_terminal()
+            && plan.exit_order_ids.iter().any(|id| {
+                let clean = id.trim();
+                !clean.is_empty() && clean != existing.broker_order_ref.trim()
+            })
+    })
+}
+
 fn remove_cancelled_exit_order_id(
     runtime_state: &mut AgentRuntimeState,
     sym: &str,
@@ -4560,6 +4645,18 @@ pub async fn execute_order_adjustments(
                     );
                     continue;
                 }
+                if let Some(blocker) = find_inflight_chain_blocker(existing, open_orders) {
+                    tracing::warn!(
+                        symbol = %sym,
+                        order_id = %oid,
+                        blocker_order_id = %blocker.broker_order_ref,
+                        blocker_status = %blocker.status,
+                        protection_at_risk = false,
+                        "deferring order_adjustment: sibling/parent order on symbol is in-flight ({}); preserving resting exit without replace or cancel",
+                        blocker.status
+                    );
+                    continue;
+                }
                 let replace_req = ReplaceOrderRequest {
                     quantity: adj.new_quantity,
                     limit_price: adj.new_limit_price,
@@ -4644,12 +4741,19 @@ pub async fn execute_order_adjustments(
                             };
                         let is_overnight = market_session
                             .is_some_and(|ms| ms.session == MarketSession::Overnight);
+                        let ext_compound_exit = is_extended_hours
+                            && is_extended_hours_protected_compound_exit(
+                                existing,
+                                open_orders,
+                                runtime_state,
+                            );
                         let preview_qty = adj
                             .new_quantity
                             .unwrap_or(existing.remaining_quantity)
                             .min(pos.quantity);
                         if market_closed
                             || is_overnight
+                            || ext_compound_exit
                             || (is_extended_hours
                                 && (!allow_extended_hours
                                     || preview_tp.is_none()
@@ -4660,12 +4764,14 @@ pub async fn execute_order_adjustments(
                             tracing::warn!(
                                 symbol = %sym,
                                 order_id = %oid,
+                                order_class = ?existing.order_class,
                                 error = %err,
                                 market_closed,
                                 is_overnight,
+                                ext_compound_exit,
                                 allow_extended_hours,
                                 protection_at_risk = false,
-                                "replace_order failed during closed, overnight, or ineligible extended hours; preserving existing resting exit order instead of canceling"
+                                "replace_order failed during closed, overnight, compound extended-hours, or ineligible extended hours; preserving existing resting exit order instead of canceling"
                             );
                             continue;
                         }

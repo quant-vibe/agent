@@ -875,13 +875,41 @@ impl QuantVibeClient {
         self.get_json(&path).await
     }
 
+    async fn fetch_ground_truth_path(
+        &self,
+        path: &str,
+    ) -> Result<GroundTruthPackProto, QuantVibeClientError> {
+        if self.has_api_key() {
+            let empty_body = serde_json::json!({});
+            match self
+                .post_json::<_, GroundTruthPackProto>(path, &empty_body, None, true)
+                .await
+            {
+                Ok(pack) => return Ok(pack),
+                Err(QuantVibeClientError::HttpStatus {
+                    status: 404 | 405 | 501,
+                    ..
+                }) => {
+                    // Older platform replicas only expose GET /ground-truth/{sym}; fall back cleanly.
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        self.get_json::<GroundTruthPackProto>(path).await
+    }
+
+    /// Fetches deterministic ground-truth metrics for `symbol`.
+    /// When authenticated with an API key, calls `POST /api/v1/platform/ground-truth/{sym}` first
+    /// so multi-replica servers persist the generated snapshot for subsequent cross-replica
+    /// verification, falling back transparently to `GET` on HTTP `404`/`405`/`501` and retaining
+    /// anonymous `GET` compatibility when unauthenticated (`QUANTVIBE_LOCAL_ONLY=1`).
     pub async fn get_ground_truth(
         &self,
         symbol: &str,
     ) -> Result<GroundTruthPackProto, QuantVibeClientError> {
         let canon = canonicalize_symbol(symbol);
         let path = format!("/api/v1/platform/ground-truth/{}", encode_segment(&canon));
-        match self.get_json::<GroundTruthPackProto>(&path).await {
+        match self.fetch_ground_truth_path(&path).await {
             Ok(mut pack) => {
                 if !pack.symbol.trim().is_empty() {
                     pack.symbol = canonicalize_symbol(&pack.symbol);
@@ -891,7 +919,7 @@ impl QuantVibeClient {
             Err(QuantVibeClientError::HttpStatus { status: 404, .. }) => {
                 if let Some(dash) = to_dash_alias(&canon) {
                     let alt = format!("/api/v1/platform/ground-truth/{}", encode_segment(&dash));
-                    let mut pack: GroundTruthPackProto = self.get_json(&alt).await?;
+                    let mut pack = self.fetch_ground_truth_path(&alt).await?;
                     if !pack.symbol.trim().is_empty() {
                         pack.symbol = canonicalize_symbol(&pack.symbol);
                     }
