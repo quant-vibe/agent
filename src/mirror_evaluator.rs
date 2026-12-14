@@ -878,7 +878,7 @@ mod tests {
     #[test]
     fn config_redacts_agent_room_api_key_in_debug() {
         let cfg = AgentConfig {
-            agent_room_url: Some("https://room.omnisolo.co".to_string()),
+            agent_room_url: Some("https://agent-room.omnisolo.co".to_string()),
             agent_room_api_key: Some("ark_super_secret_room_key_999".to_string()),
             agent_room_consent_enabled: true,
             ..AgentConfig::default()

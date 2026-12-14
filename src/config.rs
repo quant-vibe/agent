@@ -403,7 +403,7 @@ pub struct AgentConfig {
     pub turbo_revoke_file: Option<String>,
     /// Stage B declarative fine-grained permission policy (`permission_policy` / `trade_permission_policy`).
     pub permission_policy: Option<PermissionPolicyConfig>,
-    /// Optional base URL of the bounded-time Agent Discussion Room service (`https://room.omnisolo.co`).
+    /// Optional base URL of the bounded-time Agent Discussion Room service (`https://agent-room.omnisolo.co`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_room_url: Option<String>,
     /// Runtime-only API key for Agent Discussion Room (loaded exclusively from env; never serialized or logged).
