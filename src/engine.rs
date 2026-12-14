@@ -4407,6 +4407,8 @@ pub fn is_non_replaceable_order_status(status: &str) -> bool {
         "pending_replace"
             | "pending_cancel"
             | "pending_new"
+            | "held"
+            | "accepted_for_bidding"
             | "replaced"
             | "filled"
             | "canceled"
@@ -5282,6 +5284,21 @@ async fn reconcile_open_orders(
                                 format!(
                                     "resting order {id} filled during cancel (status={}, filled_qty {} -> {})",
                                     status_snap.status, initial_filled_qty, status_snap.filled_quantity
+                                )
+                            });
+                    } else if status_lower == "replaced" {
+                        tracing::warn!(
+                            symbol = %sym,
+                            order_id = %id,
+                            status = %status_snap.status,
+                            "cancelled order transitioned to replaced during cancel race; blocking replacement fail-closed to prevent duplicate order"
+                        );
+                        failed_cancel_symbols
+                            .entry(sym.clone())
+                            .or_insert_with(|| {
+                                format!(
+                                    "resting order {id} transitioned to replaced during cancel (status={}); blocking replacement fail-closed",
+                                    status_snap.status
                                 )
                             });
                     } else if !status_snap.is_terminal() {
@@ -8467,5 +8484,181 @@ mod tests {
             assert!(j.get("stop_order").is_none());
             assert!(j.get("reverse_target_order").is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn reconcile_open_orders_blocks_duplicate_submit_when_cancelled_order_becomes_replaced() {
+        use bytes::Bytes;
+        use http_body_util::{BodyExt, Full};
+        use hyper::body::Incoming;
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper::{Request, Response, StatusCode};
+        use hyper_util::rt::TokioIo;
+        use std::convert::Infallible;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<Incoming>| async move {
+                        let method = req.method().as_str().to_string();
+                        let path = req.uri().path().to_string();
+                        let _ = req.into_body().collect().await;
+                        let (code, body) = match (method.as_str(), path.as_str()) {
+                            ("DELETE", "/v1/orders/ord-exit-old") => {
+                                (200u16, serde_json::json!({ "canceled": true }))
+                            }
+                            ("GET", "/v1/orders") => (200u16, serde_json::json!({ "orders": [] })),
+                            ("GET", "/v1/orders/ord-exit-old") => (
+                                200u16,
+                                serde_json::json!({
+                                    "id": "ord-exit-old",
+                                    "client_order_id": "qv-ag-old-exit",
+                                    "plugin_id": "alpaca_paper",
+                                    "symbol": "NVDA",
+                                    "broker_symbol": "NVDA",
+                                    "asset_class": "us_equity",
+                                    "side": "sell",
+                                    "order_type": "limit",
+                                    "order_class": "simple",
+                                    "time_in_force": "gtc",
+                                    "qty": "10",
+                                    "filled_qty": "0",
+                                    "limit_price": "140",
+                                    "status": "canceled",
+                                    "raw_status": "replaced",
+                                    "submitted_at_utc": Utc::now().to_rfc3339()
+                                }),
+                            ),
+                            _ => (404u16, serde_json::json!({ "error": "unexpected_route" })),
+                        };
+                        let bytes = serde_json::to_vec(&body).unwrap();
+                        let resp = Response::builder()
+                            .status(StatusCode::from_u16(code).unwrap())
+                            .header("content-type", "application/json")
+                            .body(Full::new(Bytes::from(bytes)))
+                            .unwrap();
+                        Ok::<_, Infallible>(resp)
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let broker = crate::broker::gateway::TradeGatewayBroker::new(
+            format!("http://127.0.0.1:{}", addr.port()),
+            Some("loopback-reconcile-tok".to_string()),
+            crate::config::ExecutionEnv::Paper,
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+
+        let fd = |s: &str| FixedDecimal::from_str_exact(s).unwrap();
+        let mut pre_snapshot = AccountSnapshot {
+            equity_nav: fd("50000"),
+            cash: fd("40000"),
+            buying_power: fd("40000"),
+            last_equity: fd("50000"),
+            as_of_utc: Utc::now().to_rfc3339(),
+            positions: vec![crate::risk::PositionSnapshot {
+                symbol: "NVDA".to_string(),
+                asset_type: AssetType::Equity,
+                quantity: fd("10"),
+                avg_cost: fd("120"),
+                mark_price: fd("135"),
+                market_value: fd("1350"),
+                unrealized_pnl: fd("150"),
+                option_type: None,
+                strike: None,
+                expiration: None,
+            }],
+            ..Default::default()
+        };
+        let open_orders = vec![OpenOrder {
+            broker_order_ref: "ord-exit-old".to_string(),
+            client_order_id: "qv-ag-old-exit".to_string(),
+            symbol: "NVDA".to_string(),
+            asset_type: AssetType::Equity,
+            side: OrderSide::Sell,
+            order_type: OrderType::Limit,
+            quantity: fd("10"),
+            filled_quantity: FixedDecimal::ZERO,
+            remaining_quantity: fd("10"),
+            notional: None,
+            limit_price: Some(fd("140")),
+            stop_price: None,
+            status: "accepted".to_string(),
+            order_class: Some("simple".to_string()),
+            time_in_force: Some("gtc".to_string()),
+            submitted_at_utc: Some(Utc::now().to_rfc3339()),
+            parent_order_id: None,
+        }];
+        let approved_orders = vec![OrderIntent {
+            client_order_id: "qv-ag-close-nvda".to_string(),
+            symbol: "NVDA".to_string(),
+            asset_type: AssetType::Equity,
+            side: OrderSide::Sell,
+            quantity: fd("10"),
+            order_type: OrderType::Limit,
+            limit_price: Some(fd("134")),
+            stop_price: None,
+            option_type: None,
+            strike: None,
+            expiration: None,
+            order_class: None,
+            stop_loss_price: None,
+            stop_loss_limit_price: None,
+            take_profit_price: None,
+            time_in_force: Some("day".to_string()),
+            extended_hours: false,
+            position_intent: None,
+            rationale: "close NVDA position".to_string(),
+        }];
+        let mut spot_prices = BTreeMap::new();
+        spot_prices.insert("NVDA".to_string(), fd("135"));
+        let mut rejected_orders = Vec::new();
+        let risk_policy = RiskPolicy::default();
+        let ledger = crate::state::FundingPerformanceLedger::default();
+        let risk_ctx = RiskEvalContext::default();
+
+        let rec = reconcile_open_orders(
+            &broker,
+            &risk_policy,
+            &mut pre_snapshot,
+            &ledger,
+            FixedDecimal::ZERO,
+            &spot_prices,
+            &open_orders,
+            "qv-ag-",
+            &HashSet::new(),
+            &HashSet::new(),
+            approved_orders,
+            &mut rejected_orders,
+            &risk_ctx,
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            rec.orders_to_submit.is_empty(),
+            "order must be blocked fail-closed when cancelled resting order became replaced"
+        );
+        assert_eq!(rejected_orders.len(), 1);
+        assert!(
+            rejected_orders[0].reason.contains("replaced"),
+            "rejection reason should mention replaced: {}",
+            rejected_orders[0].reason
+        );
+        server.abort();
     }
 }

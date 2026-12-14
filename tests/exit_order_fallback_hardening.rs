@@ -266,6 +266,8 @@ async fn skips_replace_for_pending_replace_pending_cancel_and_preserves_gateway_
         "pending_replace",
         "PENDING_CANCEL",
         "pending_new",
+        "held",
+        "accepted_for_bidding",
         "replaced",
         "done_for_day",
     ] {

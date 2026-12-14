@@ -881,9 +881,15 @@ fn order_status_to_str(raw: i32, raw_status: &str) -> String {
 fn order_status_str_to_pb(raw: &str) -> i32 {
     match raw.trim().to_ascii_lowercase().as_str() {
         "new" | "accepted" => pb::OrderStatus::New as i32,
-        "submitted" | "pending_new" | "pending_replace" | "pending_cancel" | "pending" => {
-            pb::OrderStatus::Submitted as i32
-        }
+        "submitted"
+        | "pending_new"
+        | "pending_replace"
+        | "pending_cancel"
+        | "pending"
+        | "held"
+        | "accepted_for_bidding"
+        | "stopped"
+        | "calculated" => pb::OrderStatus::Submitted as i32,
         "partially_filled" => pb::OrderStatus::PartiallyFilled as i32,
         "filled" => pb::OrderStatus::Filled as i32,
         "canceled" | "cancelled" | "replaced" => pb::OrderStatus::Canceled as i32,
