@@ -107,8 +107,33 @@ fn open_regular_file_nofollow(path: &Path) -> io::Result<fs::File> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         // Linux / BSD / macOS O_NOFOLLOW flag checks: avoid adding `libc` dep to public manifest.
-        #[cfg(target_os = "linux")]
-        opts.custom_flags(0o400000);
+        #[cfg(all(
+            target_os = "linux",
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "m68k"
+            )
+        ))]
+        opts.custom_flags(0x8000);
+        #[cfg(all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "riscv32",
+                target_arch = "s390x",
+                target_arch = "loongarch64",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64"
+            )
+        ))]
+        opts.custom_flags(0x20000);
         #[cfg(target_os = "macos")]
         opts.custom_flags(0x0100);
     }
@@ -368,6 +393,22 @@ mod tests {
         assert_eq!(
             fs::read_to_string(dup_dest.join("shared/SKILL.md")).unwrap(),
             "v2"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_file_nofollow_rejects_symlinks_directly() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("real.md");
+        fs::write(&target, "real content").unwrap();
+        let link = dir.path().join("link.md");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(open_regular_file_nofollow(&target).is_ok());
+        assert!(
+            open_regular_file_nofollow(&link).is_err(),
+            "O_NOFOLLOW must fail when opening symlink directly"
         );
     }
 }
