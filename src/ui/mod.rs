@@ -1721,6 +1721,7 @@ async fn build_ui_diagnostics(
         "error_count": err_count,
         "warning_count": warn_count,
         "checks": checks,
+        "wash_sale_status": ws_res,
     })
 }
 
@@ -2881,6 +2882,13 @@ mod tests {
         assert!(INDEX_HTML.contains("for=\"risk-wash-sale-policy\""));
         assert!(INDEX_HTML.contains("id=\"gw-pref-wash-sale-policy\""));
         assert!(INDEX_HTML.contains("for=\"gw-pref-wash-sale-policy\""));
+        assert!(INDEX_HTML.contains("value=\"info\""));
+        assert!(INDEX_HTML.contains("value=\"warn\""));
+        assert!(INDEX_HTML.contains("value=\"off\""));
+        assert!(INDEX_HTML.contains("id=\"ws-tax-rate\""));
+        assert!(!INDEX_HTML.contains("<option value=\"block\""));
+        assert!(!APP_JS.contains("? \"warn\" : \"block\""));
+        assert!(!APP_JS.contains("|| \"block\""));
         assert!(INDEX_HTML.contains("id=\"tab-status\""));
         assert!(INDEX_HTML.contains("id=\"panel-status\""));
         assert!(INDEX_HTML.contains("id=\"status-checks-grid\""));

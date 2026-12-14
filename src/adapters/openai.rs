@@ -323,7 +323,10 @@ impl DecisionAdapter for OpenAiCompatibleAdapter {
             "invested_capital_cap": invested_cap_json,
             "open_orders": ctx.open_orders,
             "unprotected_holdings": ctx.unprotected_holdings,
-            "wash_sale_cooldowns": ctx.wash_sale_cooldowns,
+            "wash_sale_cooldowns": crate::adapters::visible_wash_sale_cooldowns(
+                ctx.risk_policy.wash_sale_policy,
+                &ctx.wash_sale_cooldowns,
+            ),
             "quotes": ctx.quotes,
             "ground_truth": ctx.ground_truth,
             "option_chains": ctx.option_chains,

@@ -89,12 +89,12 @@ impl MarketSessionContext {
             MarketSession::Regular => {
                 if require_bracket_on_entry {
                     lines.push(
-                        "- Regular Trading Hours (09:30–16:00 ET): Every OPENING equity/ETF order MUST carry atomic broker-native bracket protection: `order_class: \"bracket\"`, `time_in_force: \"gtc\"`, `extended_hours: false`, whole-share integer `quantity >= 1`, AND both `take_profit_price` & `stop_loss_price` (`stop_loss_price < limit_price < take_profit_price` for BUY; `take_profit_price < limit_price < stop_loss_price` for SELL short; stop distance <= 50%, reward-to-risk >= 0.50). Defined-risk LONG options (when `allow_options=true`) use `order_class: \"simple\"`, `time_in_force: \"day\"`, AND MUST specify `take_profit_price` (target exit limit price > entry `limit_price`, plus optional `stop_loss_price`) in the SAME opening order instruction — once filled, the trade gateway & fill monitor automatically place the resting `SELL_TO_CLOSE` target limit order. You may adjust resting target/stop prices anytime via `order_adjustments`. Strictly risk-reducing CLOSING orders never require a bracket."
+                        "- Regular Trading Hours (09:30–16:00 ET): Every OPENING equity/ETF order MUST carry atomic broker-native bracket protection: `order_class: \"bracket\"`, `time_in_force: \"gtc\"`, `extended_hours: false`, whole-share integer `quantity >= 1`, AND both `take_profit_price` & `stop_loss_price` (`stop_loss_price < limit_price < take_profit_price` for BUY; `take_profit_price < limit_price < stop_loss_price` for SELL short; stop distance <= 50%, reward-to-risk >= 0.50). Defined-risk LONG options (when `allow_options=true`) use `order_class: \"simple\"`, `time_in_force: \"day\"`, AND MUST specify `take_profit_price` (target exit limit price > entry `limit_price`, plus optional `stop_loss_price`) in the SAME opening order instruction — once filled, the trade gateway & fill monitor automatically place the resting `SELL_TO_CLOSE` target limit order. You may adjust resting exits via `order_adjustments` ONLY to trail green winners higher, attach missing exits, or reflect a verified structural/catalyst change — do NOT lower take-profit limits on routine red pullbacks, collapse reward-to-risk below the entry plan, or emit tweaks on `status=held` child legs. Strictly risk-reducing CLOSING orders never require a bracket."
                             .to_string(),
                     );
                 } else {
                     lines.push(
-                        "- Regular Trading Hours (09:30–16:00 ET): Equities/ETFs (and Options if permitted by risk_policy.allow_options) are tradable. ALWAYS specify `take_profit_price` (and `stop_loss_price` for equities) in every opening order so automatic post-fill exit orders arm immediately upon fill; adjust resting exits anytime via `order_adjustments`."
+                        "- Regular Trading Hours (09:30–16:00 ET): Equities/ETFs (and Options if permitted by risk_policy.allow_options) are tradable. ALWAYS specify `take_profit_price` (and `stop_loss_price` for equities) in every opening order so automatic post-fill exit orders arm immediately upon fill; use `order_adjustments` ONLY to trail green winners higher, attach missing exits, or reflect a verified structural/catalyst change (never lower take-profits on routine red pullbacks or tweak `status=held` child legs)."
                             .to_string(),
                     );
                 }
@@ -541,7 +541,7 @@ pub fn unprotected_holdings_prompt_banner(
     let header = if defer_for_session {
         "EXTENDED_HOURS_UNPROTECTED_HOLDINGS_DEFERRED (resting GTC stop/bracket arming is deferred outside Regular Trading Hours — DO NOT panic-liquidate intact equity positions into thin extended-hours/overnight liquidity solely because they are flagged unprotected; output `\"orders\": []` (HOLD) and wait for RTH open to attach/re-arm GTC brackets via `order_adjustments`, reserving extended-hours exits strictly for breaking adverse catalysts or severe stop breaches):".to_string()
     } else {
-        "UNPROTECTED_HOLDINGS REQUIRING EXPLICIT AI DECISION (no active resting exit order and no recovered target plan — NEVER ignored; decide for each whether to attach target/stop via `order_adjustments` with `order_id: null`, or close via `orders`):".to_string()
+        "UNPROTECTED_HOLDINGS REQUIRING EXPLICIT AI DECISION (no active resting exit order and no recovered target plan — NEVER ignored; for thesis-intact holdings, prefer attaching a resting GTC target/stop via `order_adjustments` with `order_id: null` over closing; close via `orders` only on thesis invalidation or a material adverse catalyst):".to_string()
     };
     let mut lines = vec![header];
     for h in unprotected {
@@ -667,7 +667,7 @@ pub fn invested_capital_cap_prompt_banner(
             "TARGET_INVESTED_CAPITAL_CAP (PERMANENT HARD CEILING — MODE: `orderly_exit_to_target`, NO FORCE SELL):\n\
              - target_invested_cap_usd: ${cap} (permanent dollar ceiling; NEVER rises with realized gains or NAV growth)\n\
              - current_invested_usd: ${cur}, excess_invested_usd: ${excess}, remaining_investable_headroom_usd: $0, force_exit_to_target: false\n\
-             - Mandatory discipline: ALL opening/cap-breaching orders are hard-blocked until deployed capital falls below ${cap}. Honor `force_exit_to_target: false` — do NOT indiscriminately panic-dump into illiquid spreads. Channel profit urgency strictly into active, disciplined risk-reduction toward ${cap} each cycle: harvest winners into strength and exit broken theses or the weakest forward-EV laggards on orderly liquid bids/limit orders to shed ${excess} down to <= ${cap}, rather than stalling indefinitely hoping to get back to breakeven. Once at or below ${cap}, keep deployed capital permanently <= ${cap} even if realized gains push total account equity above ${cap}.",
+             - Mandatory discipline: ALL opening/cap-breaching orders are hard-blocked until deployed capital falls below ${cap}. Honor `force_exit_to_target: false` — do NOT panic-sell slightly red, thesis-intact bracketed positions during routine intraday pullbacks or oversold flushes while the resting stop holds, and do NOT dump into illiquid spreads. Channel profit urgency into active, disciplined risk-reduction toward ${cap} over orderly windows: harvest winners into strength and exit broken theses or multi-session weakest forward-EV laggards on liquid limit orders to shed ${excess} down to <= ${cap}, rather than stalling indefinitely hoping to get back to breakeven. Once at or below ${cap}, keep deployed capital permanently <= ${cap} even if realized gains push total account equity above ${cap}.",
             cap = st.target_invested_cap_usd,
             cur = st.current_invested_usd,
             excess = st.excess_invested_usd,
@@ -714,7 +714,7 @@ pub fn capital_productivity_prompt_banner(
     let deployment_line = match cap_res {
         Some(Err(_)) => "- Investment Cap priority (fail-closed): Cap valuation failed closed, so opening/risk-increasing orders are blocked. Focus urgency on active exit management, harvesting winners into strength, and cutting broken theses within execution safety rails.".to_string(),
         Some(Ok(st)) if st.mode == "orderly_exit_to_target" => format!(
-            "- Investment Cap priority (`orderly_exit_to_target`, `force_exit_to_target: false`): Deployed capital exceeds permanent cap ${cap} by ${excess}. Propose ZERO opening/cap-breaching orders. Channel profit urgency strictly into active, disciplined risk-reduction toward ${cap} — harvest winners into strength and exit broken or weakest forward-EV laggards via orderly liquid limit orders each cycle rather than stalling indefinitely hoping to get back to breakeven (no indiscriminate panic dumps into illiquid spreads).",
+            "- Investment Cap priority (`orderly_exit_to_target`, `force_exit_to_target: false`): Deployed capital exceeds permanent cap ${cap} by ${excess}. Propose ZERO opening/cap-breaching orders. Channel profit urgency into active, disciplined risk-reduction toward ${cap} — harvest winners into strength and exit broken or multi-session weakest forward-EV laggards via orderly liquid limit orders without panic-selling thesis-intact red positions on routine intraday pullbacks, rather than stalling indefinitely hoping to get back to breakeven (no indiscriminate panic dumps into illiquid spreads).",
             cap = st.target_invested_cap_usd,
             excess = st.excess_invested_usd,
         ),
@@ -748,9 +748,9 @@ pub fn capital_productivity_prompt_banner(
     format!(
         "CAPITAL_PRODUCTIVITY_AND_PROFIT_URGENCY (MANDATORY DECISION DISCIPLINE):\n\
          - Bottom-line objective: Maximize realized, risk-adjusted net dollar profit (after spread, slippage, fees, and taxes) strictly inside configured market-session, risk, and execution rails — not passive observation or indefinite re-analysis.\n\
-         - No inertia / earned `HOLD`: `HOLD` / stand-pat (`orders: []`) is allowed ONLY when justified by concrete, data-grounded evidence (e.g., current positions genuinely dominate all alternatives on forward net EV, regime/liquidity degrades edge below hurdle, or active risk/session/Investment Cap rails restrict action). Do NOT default to `HOLD` or \"wait for more confirmation\" out of hesitation when a qualifying asymmetric positive-EV opportunity exists.\n\
+         - No inertia / earned `HOLD`: Leaving open thesis-intact, bracket-protected holdings untouched is the default whenever their resting structural stop holds and no material adverse catalyst occurred. For NEW deployable-cash entries, `HOLD` / stand-pat (`orders: []`) should be justified by concrete, data-grounded evidence (e.g., current positions dominate alternatives on forward net EV, regime/liquidity degrades edge below hurdle, or active risk/session/Investment Cap rails restrict action) — do NOT \"wait for more confirmation\" on a fresh entry out of hesitation when a qualifying asymmetric positive-EV setup exists.\n\
          {deployment_line}\n\
-         - Dead-money recycling & active profit harvesting: Re-underwrite every open position each cycle on forward expected return per dollar at risk. Trim or scale winners decisively into strength, protect open gains with explicit profit-take/stop levels (via brackets or `order_adjustments`), and cut broken theses or stagnant low-conviction laggards cleanly to free capital for stronger candidates.\n\
+         - Dead-money recycling & active profit harvesting (RTH & extended-hours anti-panic discipline): NEVER panic-sell an intact, bracket-protected position during routine intraday pullbacks, sector dips, or oversold flushes while its resting structural stop-loss is unbreached and no material thesis-breaking catalyst occurred. Let pre-set stops absorb normal volatility — do NOT tighten stops inside normal ATR or repeatedly lower take-profit limits on red ticks just to lock in a tiny green exit. Trim or scale winners into strength, protect gains with ATR-scaled trailing stops (via brackets or `order_adjustments`), and evaluate \"stagnant low-conviction laggards\" only over multi-session horizons (never on 5-minute intraday noise); exit at a loss only on a structural stop breach, confirmed thesis invalidation, or material adverse catalyst.\n\
          - Safety rails & grounding inviolable: Profit urgency NEVER weakens hard position/sector/options/drawdown caps, `target_invested_cap_usd`, `force_exit_to_target`, PDT (FINRA 4210), opposite-side self-trade guard, covered-call encumbrance, stale-quote/spread guards, kill switches, or Dexter <= 1.0% numerical grounding (zero fabricated quotes or metrics). The IRS 30-day wash-sale rule is advisory only (not a hard block)."
     )
 }
@@ -767,7 +767,7 @@ pub fn effective_buy_funds_prompt_banner(summary: &EffectiveBuyFundsSummary) -> 
         "STAGE_A_BUY_FUNDS_CAP (HARD DETERMINISTIC EXECUTION LIMIT — EVERY opening BUY order notional AND TOTAL new BUY notional in this cycle MUST be <= ${eff}; same-cycle SELL proceeds CANNOT fund same-cycle BUYs until settled):\n\
          - effective_available_buy_funds: ${eff} (binding_cap=`{cap}`, allow_margin={margin})\n\
          - breakdown: cash=${cash}, buying_power=${bp}, non_marginable_buying_power={nmbp}, committed_open_buys=${committed}, max_single_position_usd=${max_pos}\n\
-         - Sizing discipline: NEVER emit a BUY order whose `quantity * limit_price` (or `quantity * limit_price * 100` for OPTION contracts) exceeds ${eff} (nor total BUYs > ${eff}). If high-priced equities exceed ${eff}, either (a) SELL/rotate stalled holdings first to free settled cash, or (b) select lower-ticket liquid equities, ETFs, or defined-risk >= 1 DTE options whose contract cost fits cleanly within ${eff}.",
+         - Sizing discipline: NEVER emit a BUY order whose `quantity * limit_price` (or `quantity * limit_price * 100` for OPTION contracts) exceeds ${eff} (nor total BUYs > ${eff}). If high-priced equities exceed ${eff}, either (a) harvest green winners or rotate flat/multi-session stalled holdings first (never dump slightly red thesis-intact positions) to free settled cash, or (b) select lower-ticket liquid equities, ETFs, or defined-risk >= 1 DTE options whose contract cost fits cleanly within ${eff}.",
         eff = summary.effective_available_buy_funds,
         cap = summary.binding_cap,
         margin = summary.allow_margin,
@@ -794,7 +794,8 @@ pub fn daily_drawdown_prompt_banner(
         return Some(format!(
             "DAILY_DRAWDOWN_BREAKER_ACTIVE (HARD DETERMINISTIC CIRCUIT BREAKER — {detail}):\n\
              - All NEW opening orders (BUY equity/ETF/option or SELL short) are HARD-BLOCKED for this session.\n\
-             - Output `\"orders\": []` unless submitting a strictly risk-reducing closing order on an existing holding or managing protective exits via `order_adjustments`."
+             - Output `\"orders\": []` unless submitting a strictly risk-reducing closing order on an invalidated holding or managing protective exits via `order_adjustments`.\n\
+             - Leave existing thesis-intact, bracket-protected holdings untouched — do NOT panic-liquidate them solely because the drawdown breaker fired; let resting structural stops manage downside."
         ));
     }
     let cap_usd = status.effective_max_loss_usd?;
@@ -935,6 +936,19 @@ pub fn hydrated_options_prompt_banner(
     Some(lines.join("\n"))
 }
 
+/// Returns active wash-sale cooldowns only when advisory hints are enabled (empty slice when `Off`)
+/// so disabled policies never leak `wash_sale_cooldowns` entries into prompt `context_json`.
+pub fn visible_wash_sale_cooldowns(
+    policy: WashSalePolicy,
+    cooldowns: &[WashSaleCooldown],
+) -> &[WashSaleCooldown] {
+    if !policy.surfaces_to_ai() {
+        &[]
+    } else {
+        cooldowns
+    }
+}
+
 /// Concise deterministic prompt section surfacing active IRS 30-day wash-sale cooldown windows
 /// in both `block` and `warn` modes so the AI avoids proposing blocked re-entries or weighs tax
 /// deferral explicitly.
@@ -942,14 +956,14 @@ pub fn wash_sale_cooldown_prompt_banner(
     policy: WashSalePolicy,
     cooldowns: &[WashSaleCooldown],
 ) -> Option<String> {
-    if policy == WashSalePolicy::Off || cooldowns.is_empty() {
+    if !policy.surfaces_to_ai() || cooldowns.is_empty() {
         return None;
     }
     let header = match policy {
         WashSalePolicy::Block | WashSalePolicy::Warn => {
             "WASH_SALE_GUIDELINE (IRS 30-Day Rule — ADVISORY ONLY, NOT a hard block; buying a listed symbol or underlying equity/CALL equivalent before safe_reentry_date defers the prior realized loss into replacement cost basis under IRC §1091 rather than permanently erasing it; weigh tax timing explicitly and DO NOT skip a clearly profitable positive-EV setup solely to avoid a wash sale; closing SELL exits are unaffected):"
         }
-        WashSalePolicy::Off => return None,
+        WashSalePolicy::Info | WashSalePolicy::Off => return None,
     };
     let mut lines = vec![header.to_string()];
     for c in cooldowns {
@@ -1093,7 +1107,9 @@ pub fn decision_output_contract_prompt(decision_mode: &str) -> String {
            target/stop orders in-place (`order_id` from `open_orders`, plus `new_limit_price` / `new_stop_price` / \
            `new_stop_limit_price` / `new_quantity`) OR to attach a resting exit order to any holding listed in \
            `unprotected_holdings` (`order_id: null`, specifying `symbol`, `new_limit_price` as take-profit target \
-           and/or `new_stop_price` as stop-loss).\n\
+           and/or `new_stop_price` as stop-loss). Do NOT lower resting take-profit limits on routine red pullbacks \
+           or compress reward-to-risk below the entry plan without a verified structural/catalyst change, and skip \
+           `open_orders` whose broker `status` is `held` (non-replaceable child legs).\n\
          - `run_analysis.reviewed_investments`: MUST be a JSON array of objects (never strings); \
            each `key_metrics` MUST be a JSON array of `{{\"label\": \"...\", \"value\": \"...\"}}` objects, \
            and `conviction` must be an integer `0..100`.\n\
@@ -2531,5 +2547,73 @@ Note an illustrative trailing example:
         );
         assert!(err_banner.contains("Investment Cap priority (fail-closed)"));
         assert!(!err_banner.contains("Idle-cash urgency"));
+    }
+
+    #[test]
+    fn anti_panic_guardrails_and_wash_sale_context_visibility() {
+        use crate::adapters::agent_swarm::build_swarm_prompt;
+
+        let mut ctx = sample_cycle_ctx();
+        ctx.risk_policy.max_daily_drawdown_pct = FixedDecimal::from_str_exact("0.025").unwrap();
+        ctx.account.last_equity = FixedDecimal::from_str_exact("100000").unwrap();
+        ctx.account.equity_nav = FixedDecimal::from_str_exact("96000").unwrap();
+        ctx.unprotected_holdings.push(UnprotectedHolding {
+            symbol: "NVDA".to_string(),
+            asset_type: AssetType::Equity,
+            quantity: FixedDecimal::from_str_exact("10").unwrap(),
+            uncovered_quantity: FixedDecimal::from_str_exact("10").unwrap(),
+            avg_cost: FixedDecimal::from_str_exact("130").unwrap(),
+            mark_price: FixedDecimal::from_str_exact("128").unwrap(),
+            unrealized_pnl_pct: "-1.54%".to_string(),
+            reason: "missing resting exit".to_string(),
+        });
+        ctx.wash_sale_cooldowns.push(WashSaleCooldown {
+            symbol: "SOXL".to_string(),
+            underlying: "SOXL".to_string(),
+            is_call_option: false,
+            is_put_option: false,
+            last_loss_date_utc: "2026-12-10T15:00:00Z".to_string(),
+            loss_date_et: "2026-12-10".to_string(),
+            safe_reentry_date: "2027-01-10".to_string(),
+            realized_loss: FixedDecimal::from_str_exact("125.00").unwrap(),
+        });
+
+        // Legacy Block serializes as "warn" and keeps advisory cooldown visible.
+        ctx.risk_policy.wash_sale_policy = WashSalePolicy::Block;
+        assert_eq!(visible_wash_sale_cooldowns(ctx.risk_policy.wash_sale_policy, &ctx.wash_sale_cooldowns).len(), 1);
+        let policy_json = serde_json::to_string(&ctx.risk_policy).unwrap();
+        assert!(policy_json.contains("\"wash_sale_policy\":\"warn\""));
+        assert!(!policy_json.contains("\"wash_sale_policy\":\"block\""));
+        let swarm_block = build_swarm_prompt(&ctx, "agent_acp").unwrap();
+        let codex_block = build_codex_prompt(&ctx).unwrap();
+        let openai_sys = build_openai_system_prompt(&ctx);
+        for prompt in [&swarm_block, &codex_block] {
+            assert!(prompt.contains("\"wash_sale_policy\":\"warn\""));
+            assert!(!prompt.contains("\"wash_sale_policy\":\"block\""));
+            assert!(prompt.contains("SOXL"));
+        }
+        for prompt in [&swarm_block, &codex_block, &openai_sys] {
+            assert!(prompt.contains("NEVER panic-sell an intact, bracket-protected position"));
+            assert!(prompt.contains("multi-session horizons"));
+            assert!(prompt.contains("Leave existing thesis-intact, bracket-protected holdings untouched"));
+            assert!(prompt.contains("prefer attaching a resting GTC target/stop"));
+            assert!(prompt.contains("Do NOT lower resting take-profit limits"));
+            assert!(prompt.contains("`held`"));
+        }
+
+        // Info (UI-only) and Off hide cooldown entries and banners completely across all adapters.
+        for (pol, expected_str) in [(WashSalePolicy::Info, "info"), (WashSalePolicy::Off, "off")] {
+            ctx.risk_policy.wash_sale_policy = pol;
+            assert!(visible_wash_sale_cooldowns(pol, &ctx.wash_sale_cooldowns).is_empty());
+            let swarm_p = build_swarm_prompt(&ctx, "agent_acp").unwrap();
+            let codex_p = build_codex_prompt(&ctx).unwrap();
+            let expected_field = format!("\"wash_sale_policy\":\"{expected_str}\"");
+            for prompt in [&swarm_p, &codex_p] {
+                assert!(prompt.contains(&expected_field));
+                assert!(prompt.contains("\"wash_sale_cooldowns\":[]"));
+                assert!(!prompt.contains("SOXL"));
+                assert!(!prompt.contains("WASH_SALE_GUIDELINE"));
+            }
+        }
     }
 }
