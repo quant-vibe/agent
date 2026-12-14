@@ -246,7 +246,10 @@ pub fn build_codex_prompt(ctx: &CycleContext) -> Result<String, AdapterError> {
         "invested_capital_cap": invested_cap_json,
         "open_orders": ctx.open_orders,
         "unprotected_holdings": ctx.unprotected_holdings,
-        "wash_sale_cooldowns": ctx.wash_sale_cooldowns,
+        "wash_sale_cooldowns": crate::adapters::visible_wash_sale_cooldowns(
+            ctx.risk_policy.wash_sale_policy,
+            &ctx.wash_sale_cooldowns,
+        ),
         "market_session": ctx.market_session,
         "risk_policy": ctx.risk_policy,
         "regime_policy": ctx.risk_policy.regime_policy,

@@ -384,11 +384,12 @@
         : prefs.approval_threshold_usd != null
         ? `Approval > ${fmtUsd(prefs.approval_threshold_usd)}`
         : "Approval: Policy-gated";
-      const washSaleLabel = String(prefs.wash_sale_policy || "block").toLowerCase() === "warn"
-        ? "Wash-Sale: WARN"
-        : String(prefs.wash_sale_policy || "block").toLowerCase() === "off"
+      const wsPol = normWashSalePolicy(prefs.wash_sale_policy);
+      const washSaleLabel = wsPol === "info"
+        ? "Wash-Sale: INFO (UI-only)"
+        : wsPol === "off"
         ? "Wash-Sale: OFF"
-        : "Wash-Sale: BLOCK (30d)";
+        : "Wash-Sale: WARN (advisory)";
       const investCapLabel = prefs.target_invested_cap_usd != null
         ? `Investment Cap: ${fmtUsd(prefs.target_invested_cap_usd)}`
         : "Investment Cap: Uncapped";
@@ -414,7 +415,7 @@
         if (gwCapEl) {
           gwCapEl.value = prefs.target_invested_cap_usd != null ? String(prefs.target_invested_cap_usd) : "";
         }
-        setVal("gw-pref-wash-sale-policy", String(prefs.wash_sale_policy || "block").toLowerCase() === "warn" ? "warn" : "block");
+        setVal("gw-pref-wash-sale-policy", normWashSalePolicy(prefs.wash_sale_policy));
         setChk("gw-pref-allow-short", prefs.allow_short_equity);
         setChk("gw-pref-allow-options", prefs.allow_options);
         setChk("gw-pref-allow-extended", prefs.allow_extended_hours);
@@ -663,6 +664,85 @@
     tbody.replaceChildren(...rows);
   }
 
+  let lastWashSaleStatus = null;
+
+  function normWashSalePolicy(raw) {
+    const s = String(raw || "warn").toLowerCase();
+    return s === "info" ? "info" : s === "off" ? "off" : "warn";
+  }
+
+  function renderWashSales(state) {
+    if (state !== undefined) {
+      lastWashSaleStatus = (state && state.diagnostics && state.diagnostics.wash_sale_status) || null;
+    }
+    const summaryEl = $("ws-impact-summary");
+    const pillEl = $("ws-policy-pill");
+    const emptyEl = $("ws-events-empty");
+    const tableEl = $("ws-events-table");
+    const tbodyEl = $("ws-events-tbody");
+    if (!summaryEl || !tbodyEl) return;
+    const rawRate = Number($("ws-tax-rate") ? $("ws-tax-rate").value : 24);
+    const ratePct = Number.isFinite(rawRate) ? Math.min(60, Math.max(0, rawRate)) : 24;
+    const data = lastWashSaleStatus;
+    if (!data) {
+      if (pillEl) pillEl.textContent = "—";
+      summaryEl.textContent = "Wash-sale telemetry unavailable (connect trade gateway).";
+      if (emptyEl) emptyEl.classList.remove("hidden");
+      if (tableEl) tableEl.classList.add("hidden");
+      tbodyEl.replaceChildren();
+      return;
+    }
+    const pol = normWashSalePolicy(data.wash_sale_policy);
+    if (pillEl) pillEl.textContent = pol.toUpperCase();
+    if (pol === "off" || !data.impact) {
+      summaryEl.textContent = "Wash-sale tracking is OFF (switch to Info for UI-only tracking without feeding AI).";
+      if (emptyEl) {
+        emptyEl.textContent = "Tracking disabled.";
+        emptyEl.classList.remove("hidden");
+      }
+      if (tableEl) tableEl.classList.add("hidden");
+      tbodyEl.replaceChildren();
+      return;
+    }
+    const imp = data.impact;
+    const total = Number(imp.total_disallowed_loss_usd) || 0;
+    const openDef = Number(imp.open_deferred_loss_usd) || 0;
+    const activeCd = Number(imp.active_cooldown_loss_usd) || 0;
+    const factor = ratePct / 100;
+    summaryEl.textContent =
+      `Triggered: ${imp.triggered_count || 0} (${imp.fills_analyzed || 0} fills) · ` +
+      `Disallowed Loss: ${fmtUsd(total)} (Est. Tax Deferred @ ${ratePct}%: ${fmtUsd(total * factor)}) · ` +
+      `Still Open Basis-Deferred: ${fmtUsd(openDef)} (${fmtUsd(openDef * factor)}) · ` +
+      `Active 30d Window: ${fmtUsd(activeCd)}`;
+    const events = Array.isArray(imp.events) ? imp.events : [];
+    if (events.length === 0) {
+      if (emptyEl) {
+        emptyEl.textContent = "No triggered wash sales in analyzed fills.";
+        emptyEl.classList.remove("hidden");
+      }
+      if (tableEl) tableEl.classList.add("hidden");
+      tbodyEl.replaceChildren();
+      return;
+    }
+    if (emptyEl) emptyEl.classList.add("hidden");
+    if (tableEl) tableEl.classList.remove("hidden");
+    const rows = events.map((ev) => {
+      const tr = document.createElement("tr");
+      const dis = Number(ev.disallowed_loss_usd) || 0;
+      const off = Number(ev.window_days_offset) || 0;
+      tr.appendChild(makeCell(ev.loss_date_et, "time-cell"));
+      tr.appendChild(makeCell(ev.loss_symbol));
+      tr.appendChild(makeCell(ev.replacement_symbol));
+      tr.appendChild(makeCell(`${ev.replacement_date_et} (${off >= 0 ? "+" : ""}${off}d)`, "num"));
+      tr.appendChild(makeCell(fmtNum(Number(ev.matched_share_equiv) || 0, 4), "num"));
+      tr.appendChild(makeCell(fmtUsd(dis), "num"));
+      tr.appendChild(makeCell(fmtUsd(dis * factor), "num neg-val"));
+      tr.appendChild(makeCell(ev.replacement_still_open ? "Open (deferred)" : "Closed"));
+      return tr;
+    });
+    tbodyEl.replaceChildren(...rows);
+  }
+
   function renderStrategyAndExecutionForms(state) {
     if (dirtyForms) return;
     const cfg = state.config;
@@ -826,8 +906,8 @@
     );
     const wsSel = $("risk-wash-sale-policy");
     if (wsSel) {
-      const effWs = String(r.wash_sale_policy || cfg.effective_wash_sale_policy || "block").toLowerCase();
-      wsSel.value = effWs === "warn" ? "warn" : "block";
+      const effWs = normWashSalePolicy(r.wash_sale_policy || cfg.effective_wash_sale_policy);
+      wsSel.value = effWs;
     }
   }
 
@@ -1043,7 +1123,7 @@
       allow_market_orders: $("risk-allow-market").checked,
       allow_extended_hours: $("risk-allow-ext").checked,
       require_bracket_on_entry: $("risk-require-bracket").checked,
-      wash_sale_policy: ($("risk-wash-sale-policy") && $("risk-wash-sale-policy").value) || "block",
+      wash_sale_policy: normWashSalePolicy($("risk-wash-sale-policy") && $("risk-wash-sale-policy").value),
     };
     const selectedAdapter = $("cfg-adapter").value;
     const payload = {
@@ -1241,6 +1321,7 @@
       renderPositions(state);
       renderRuns(state);
       renderFills(state);
+      renderWashSales(state);
       renderStrategyAndExecutionForms(state);
       renderGatewayGovernance(state);
       renderSecrets(state, Boolean(forceSecrets || forceForms));
@@ -1403,7 +1484,7 @@
           max_orders_per_day: Number($("gw-pref-max-orders-day").value) || cur.max_orders_per_day || 100,
           require_approval: $("gw-pref-require-approval").checked,
           require_bracket_on_entry: $("gw-pref-require-bracket").checked,
-          wash_sale_policy: ($("gw-pref-wash-sale-policy") && $("gw-pref-wash-sale-policy").value) || cur.wash_sale_policy || "block",
+          wash_sale_policy: normWashSalePolicy(($("gw-pref-wash-sale-policy") && $("gw-pref-wash-sale-policy").value) || cur.wash_sale_policy),
           approval_threshold_usd: cur.approval_threshold_usd != null ? String(cur.approval_threshold_usd) : null,
           target_invested_cap_usd: gwCapRaw !== "" ? gwCapRaw : null,
         };
@@ -1514,6 +1595,8 @@
 
   document.addEventListener("DOMContentLoaded", () => {
     bindEvents();
+    const wsRateEl = $("ws-tax-rate");
+    if (wsRateEl) wsRateEl.addEventListener("input", () => renderWashSales());
     refreshState(true);
     window.setInterval(() => {
       if (!document.hidden) {

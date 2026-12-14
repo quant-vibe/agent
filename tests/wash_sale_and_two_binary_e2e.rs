@@ -992,11 +992,21 @@ async fn agent_ui_wash_sale_policy_default_block_persistence_and_400_validation(
         .unwrap();
     assert_eq!(r_bad.status(), StatusCode::BAD_REQUEST);
 
-    // 4. Gateway `block` ALWAYS overrides looser agent `warn`!
+    // 4. Legacy gateway `block` normalizes to advisory `warn`; `info` (UI-only) round-trips cleanly.
     assert_eq!(
         WashSalePolicy::Warn.stricter(WashSalePolicy::Block),
-        WashSalePolicy::Block
+        WashSalePolicy::Warn
     );
+    let r_info = http
+        .post(format!("{base}/api/config"))
+        .header("X-Quant-Agent-UI", "1")
+        .json(&json!({ "risk_overrides": { "wash_sale_policy": "info" } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_info.status(), StatusCode::OK);
+    let st_info: Value = http.get(format!("{base}/api/state")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(st_info["config"]["effective_wash_sale_policy"], "info");
 
     let _ = tx.send(true);
     let _ = server.join_handle.await;

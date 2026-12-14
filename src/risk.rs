@@ -2870,7 +2870,7 @@ pub fn evaluate_order_batch_with_context(
         //     remains strictly enforced.
         if order.side == OrderSide::Buy
             && !is_risk_reducing
-            && policy.wash_sale_policy != crate::wash_sale::WashSalePolicy::Off
+            && policy.wash_sale_policy.surfaces_to_ai()
         {
             let ord_sym_canon = canonicalize_symbol(&order.symbol);
             if ctx.wash_sale_history_unavailable {
@@ -5845,8 +5845,10 @@ mod tests {
     fn short_term_alpha_post_mortem_guardrails_block_option_oversize_underlying_stack_spread_and_usd_daily_loss() {
         let tpl = crate::templates::get_bundled_template("system-short-term-alpha")
             .expect("bundled short-term-alpha template must exist");
-        assert_eq!(tpl.version, "1.3.0");
-        assert!(tpl.body_markdown.contains("100% realized win rate"));
+        assert_eq!(tpl.version, "1.4.0");
+        assert!(!tpl.body_markdown.contains("100% realized win rate"));
+        assert!(tpl.body_markdown.contains(">= 1.5:1"));
+        assert!(tpl.body_markdown.contains("RTH Anti-Panic-Sell Discipline"));
         assert!(tpl.body_markdown.contains("Breakeven+ Profit Ratcheting"));
         assert!(tpl.body_markdown.contains("Analysis-Driven Structural Stop-Losses"));
         assert!((tpl.risk_profile.max_single_position_pct - 0.20).abs() < 1e-9);

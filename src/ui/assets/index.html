@@ -208,6 +208,39 @@
             </table>
           </div>
         </section>
+
+        <section class="card" aria-labelledby="wash-sales-heading">
+          <div class="card-header">
+            <h2 id="wash-sales-heading">Wash-Sale Tax Impact (IRC &sect;1091, Info Only)</h2>
+            <span id="ws-policy-pill" class="pill pill-neutral tabular-nums">—</span>
+          </div>
+          <div class="form-grid">
+            <div class="field">
+              <label for="ws-tax-rate">Est. Marginal Tax Rate (%)</label>
+              <input id="ws-tax-rate" type="number" inputmode="decimal" min="0" max="60" step="0.5" value="24">
+            </div>
+          </div>
+          <p id="ws-impact-summary" class="help-text tabular-nums" aria-live="polite">Wash-sale telemetry unavailable (connect trade gateway).</p>
+          <p class="field-hint">Computed deterministically from recent broker fills (FIFO &plusmn;30-day window). IRC &sect;1091 defers disallowed losses into replacement cost basis; does not block trades or (in <code>info</code> mode) feed the AI. Not tax advice.</p>
+          <div id="ws-events-empty" class="empty-state">No triggered wash sales detected.</div>
+          <div class="table-wrap">
+            <table id="ws-events-table" class="data-table hidden">
+              <thead>
+                <tr>
+                  <th scope="col">Loss Date</th>
+                  <th scope="col">Loss Symbol</th>
+                  <th scope="col">Replacement</th>
+                  <th scope="col">Rebuy (Days)</th>
+                  <th scope="col" class="num">Qty (sh-eq)</th>
+                  <th scope="col" class="num">Disallowed Loss</th>
+                  <th scope="col" class="num">Est. Tax Deferred</th>
+                  <th scope="col">Status</th>
+                </tr>
+              </thead>
+              <tbody id="ws-events-tbody"></tbody>
+            </table>
+          </div>
+        </section>
       </section>
 
       <!-- STRATEGY & PROMPTS PANEL -->
@@ -416,12 +449,13 @@
                 <span id="gw-pref-target-invested-cap-hint" class="field-hint">Gateway-enforced permanent ceiling on deployed capital. Leave blank for uncapped. Applies immediately with no gateway restart.</span>
               </div>
               <div class="field">
-                <label for="gw-pref-wash-sale-policy">Wash-Sale Guard (30-Day IRS)</label>
+                <label for="gw-pref-wash-sale-policy">Wash-Sale Guideline (30-Day IRS, Advisory)</label>
                 <select id="gw-pref-wash-sale-policy" name="gw_wash_sale_policy">
-                  <option value="block">Block re-entry for 30 days (Default)</option>
-                  <option value="warn">Warn AI in prompt only</option>
+                  <option value="info">Info only — UI display, hidden from AI</option>
+                  <option value="warn">Advisory warning — shown in AI prompt</option>
+                  <option value="off">Off — hide 30-day wash-sale tracking</option>
                 </select>
-                <span class="field-hint">Broker-enforced IRS Section 1091 wash-sale guard (overrides looser agent settings).</span>
+                <span class="field-hint">Non-blocking IRS Section 1091 tax-deferral guideline (does not block re-entries; opposite-side self-trade guard stays always-on).</span>
               </div>
             </div>
             <div class="checkbox-row gw-prefs-checks">
@@ -509,12 +543,13 @@
                 <span class="field-hint">Controls overnight/extended equity session windows (options stay Regular 09:30–16:00 ET).</span>
               </div>
               <div class="field">
-                <label for="risk-wash-sale-policy">Wash-Sale Guard (30-Day IRS)</label>
+                <label for="risk-wash-sale-policy">Wash-Sale Guideline (30-Day IRS, Advisory)</label>
                 <select id="risk-wash-sale-policy" name="wash_sale_policy">
-                  <option value="block">Block re-entry for 30 days (Default)</option>
-                  <option value="warn">Warn AI in prompt only</option>
+                  <option value="info">Info only — UI display, hidden from AI</option>
+                  <option value="warn">Advisory warning — shown in AI prompt</option>
+                  <option value="off">Off — hide 30-day wash-sale tracking</option>
                 </select>
-                <span class="field-hint">Blocks or warns before re-buying a security (or call option) sold at a loss within 30 days. Stricter Trade Gateway policy always wins.</span>
+                <span class="field-hint">Non-blocking advisory note when re-buying a security (or call option) sold at a loss within 30 days. Never hard-blocks; opposite-side self-trade guard stays always-on.</span>
               </div>
             </div>
             <div class="checkbox-row">

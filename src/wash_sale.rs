@@ -1,5 +1,5 @@
 //! Deterministic opposite-side wash-trade cross guard (always-ON) and IRS 30-day wash-sale
-//! realized-loss protection (`block` default | `warn` | `off`).
+//! advisory realized-loss guideline (`warn` default | `off`; legacy `block` maps to `warn`).
 
 use crate::broker::alpaca::parse_occ_option_symbol_full;
 use crate::broker::{BrokerFill, OpenOrder};
@@ -8,7 +8,7 @@ use crate::risk::{AssetType, OrderIntent, OrderSide, OrderType};
 use crate::symbols::{canonicalize_symbol, symbols_equal};
 use chrono::{DateTime, Days, NaiveDate, Utc};
 use chrono_tz::America::New_York;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use std::collections::{BTreeMap, VecDeque};
 
 /// IRS Section 1091 wash-sale window in calendar days after the losing closing sale date.
@@ -21,23 +21,47 @@ pub const IRS_WASH_SALE_WINDOW_DAYS: i64 = 30;
 /// guideline (`Warn` default | `Off`; legacy `Block` configs remain parseable for wire
 /// compatibility and are downgraded to advisory warning behavior so profitable entries are never
 /// rejected). The separate opposite-side wash-trade (self-trade) cross guard stays always-ON.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum WashSalePolicy {
-    /// Legacy wire value; accepted for backwards config compatibility and enforced as advisory `Warn`.
+    /// Legacy wire value; accepted for backwards config compatibility and normalized to advisory `Warn`.
     Block,
     /// Allow orders while surfacing active cooldowns as a tax-deferral guideline in `CycleContext` / AI prompt.
     #[default]
     Warn,
+    /// UI-only informational tracking: never provided to AI prompts or evaluated during trade decisions.
+    Info,
     /// Disabled (do not surface advisory wash-sale cooldown guidelines).
     Off,
 }
 
+impl Serialize for WashSalePolicy {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
 impl WashSalePolicy {
-    pub fn as_str(self) -> &'static str {
+    /// Normalize legacy `Block` to advisory `Warn` so prompts and telemetry never advertise a hard block.
+    #[inline]
+    pub fn effective(self) -> Self {
         match self {
-            Self::Block => "block",
-            Self::Warn => "warn",
+            Self::Block | Self::Warn => Self::Warn,
+            Self::Info => Self::Info,
+            Self::Off => Self::Off,
+        }
+    }
+
+    /// `true` only when wash-sale hints should be exposed to the AI prompt / Stage A warnings.
+    #[inline]
+    pub fn surfaces_to_ai(self) -> bool {
+        matches!(self.effective(), Self::Warn)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self.effective() {
+            Self::Block | Self::Warn => "warn",
+            Self::Info => "info",
             Self::Off => "off",
         }
     }
@@ -46,30 +70,32 @@ impl WashSalePolicy {
         match raw.trim().to_ascii_lowercase().as_str() {
             "block" => Ok(Self::Block),
             "warn" => Ok(Self::Warn),
+            "info" => Ok(Self::Info),
             "off" => Ok(Self::Off),
             other => Err(format!(
-                "invalid wash_sale_policy {other:?}; expected \"block\", \"warn\", or \"off\""
+                "invalid wash_sale_policy {other:?}; expected \"block\", \"warn\", \"info\", or \"off\""
             )),
         }
     }
 
     #[inline]
     pub fn strictness_rank(self) -> u8 {
-        match self {
+        match self.effective() {
             Self::Off => 0,
-            Self::Warn => 1,
-            Self::Block => 2,
+            Self::Info => 1,
+            Self::Warn | Self::Block => 2,
         }
     }
 
-    /// Return the stricter of two wash-sale policies (`Block > Warn > Off`).
-    /// Used so gateway-enforced `block` always overrides a looser agent `warn` setting.
+    /// Return the stricter normalized advisory policy (`Warn > Off`; legacy `Block` maps to `Warn`).
     #[inline]
     pub fn stricter(self, other: Self) -> Self {
-        if self.strictness_rank() >= other.strictness_rank() {
-            self
+        let a = self.effective();
+        let b = other.effective();
+        if a.strictness_rank() >= b.strictness_rank() {
+            a
         } else {
-            other
+            b
         }
     }
 }
@@ -458,16 +484,47 @@ mod tests {
     }
 
     #[test]
-    fn wash_sale_policy_defaults_to_warn_and_clamps_to_stricter() {
+    fn wash_sale_policy_defaults_to_warn_and_normalizes_legacy_block() {
         assert_eq!(WashSalePolicy::default(), WashSalePolicy::Warn);
+        assert_eq!(WashSalePolicy::parse_str("block"), Ok(WashSalePolicy::Block));
+        assert_eq!(
+            serde_json::from_str::<WashSalePolicy>("\"block\"").unwrap(),
+            WashSalePolicy::Block
+        );
+        assert_eq!(WashSalePolicy::Block.as_str(), "warn");
+        assert_eq!(serde_json::to_string(&WashSalePolicy::Block).unwrap(), "\"warn\"");
         assert_eq!(
             WashSalePolicy::Warn.stricter(WashSalePolicy::Block),
-            WashSalePolicy::Block
+            WashSalePolicy::Warn
+        );
+        assert_eq!(
+            WashSalePolicy::Block.stricter(WashSalePolicy::Off),
+            WashSalePolicy::Warn
         );
         assert_eq!(
             WashSalePolicy::Off.stricter(WashSalePolicy::Warn),
             WashSalePolicy::Warn
         );
+        assert_eq!(
+            WashSalePolicy::Off.stricter(WashSalePolicy::Off),
+            WashSalePolicy::Off
+        );
+        assert_eq!(
+            WashSalePolicy::Off.stricter(WashSalePolicy::Info),
+            WashSalePolicy::Info
+        );
+        assert_eq!(
+            WashSalePolicy::Info.stricter(WashSalePolicy::Info),
+            WashSalePolicy::Info
+        );
+        assert_eq!(
+            WashSalePolicy::Info.stricter(WashSalePolicy::Warn),
+            WashSalePolicy::Warn
+        );
+        assert!(!WashSalePolicy::Info.surfaces_to_ai());
+        assert!(WashSalePolicy::Warn.surfaces_to_ai());
+        assert!(WashSalePolicy::parse_str("info") == Ok(WashSalePolicy::Info));
+        assert_eq!(WashSalePolicy::Info.as_str(), "info");
         assert!(WashSalePolicy::parse_str("invalid").is_err());
     }
 

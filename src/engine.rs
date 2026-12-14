@@ -812,9 +812,29 @@ pub fn build_adapter_from_config_with_secrets(
     }
 }
 
+/// Parse a strict `major.minor.patch` numeric version triple (optional leading `v`).
+fn parse_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
+    let mut parts = trimmed.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+fn bundled_semver_is_newer(bundled: &str, remote: &str) -> bool {
+    matches!(
+        (parse_semver_triple(bundled), parse_semver_triple(remote)),
+        (Some(b), Some(r)) if b > r
+    )
+}
+
 /// Resolves the active strategy template in priority order:
 /// 1. Local `strategy_file` override
-/// 2. Remote `GET /api/v1/platform/templates/{slug}` (verified SHA-256 + DLP prompt-injection scan + risk clamped to local/bundled bounds!)
+/// 2. Remote `GET /api/v1/platform/templates/{slug}` (verified SHA-256 + DLP prompt-injection scan + risk clamped to local/bundled bounds; skipped when an unpinned bundled template has a strictly newer `major.minor.patch` version)
 /// 3. Embedded bundled public system template fallback
 pub async fn resolve_template(
     config: &AgentConfig,
@@ -906,7 +926,18 @@ pub async fn resolve_template(
                     .filter(|v| !v.trim().is_empty())
                     .unwrap_or_else(|| remote.latest_version.clone());
 
-                if remote_sha.is_empty() || !remote_sha.eq_ignore_ascii_case(&computed_sha) {
+                if pinned_version.is_none()
+                    && bundled
+                        .as_ref()
+                        .is_some_and(|b| bundled_semver_is_newer(&b.version, &remote_version))
+                {
+                    tracing::info!(
+                        slug = %normalized_slug,
+                        bundled_version = %bundled.as_ref().map_or("", |b| b.version.as_str()),
+                        remote_version = %remote_version,
+                        "bundled system template is newer than remote template; using bundled template"
+                    );
+                } else if remote_sha.is_empty() || !remote_sha.eq_ignore_ascii_case(&computed_sha) {
                     tracing::warn!(
                         slug = %normalized_slug,
                         expected_sha = %remote_sha,
@@ -2174,29 +2205,34 @@ pub async fn run_once_cycle(
             Err(err) => {
                 tracing::warn!(
                     error = %err,
-                    "broker fill fetch for wash-sale guard failed; opening BUYs will fail closed when wash_sale_policy=block"
+                    "broker fill fetch for advisory wash-sale guideline failed; proceeding without wash-sale cooldown context"
                 );
                 (Vec::new(), true)
             }
         };
     let extracted_ws_losses = crate::wash_sale::extract_realized_loss_records_from_fills(&ws_fills);
     runtime_state.record_wash_sale_losses(&extracted_ws_losses, now_ws);
-    let mut wash_sale_cooldowns = crate::wash_sale::reconstruct_wash_sale_cooldowns(
-        &ws_fills,
-        &runtime_state.wash_sale_losses,
-        now_ws,
-    );
-    if let Some(gw_cooldowns) = broker.fetch_gateway_wash_sale_cooldowns().await {
-        for c in gw_cooldowns {
-            if !wash_sale_cooldowns
-                .iter()
-                .any(|ex| ex.symbol == c.symbol && ex.underlying == c.underlying)
-            {
-                wash_sale_cooldowns.push(c);
+    let wash_sale_cooldowns = if risk_policy.wash_sale_policy.surfaces_to_ai() {
+        let mut cds = crate::wash_sale::reconstruct_wash_sale_cooldowns(
+            &ws_fills,
+            &runtime_state.wash_sale_losses,
+            now_ws,
+        );
+        if let Some(gw_cooldowns) = broker.fetch_gateway_wash_sale_cooldowns().await {
+            for c in gw_cooldowns {
+                if !cds
+                    .iter()
+                    .any(|ex| ex.symbol == c.symbol && ex.underlying == c.underlying)
+                {
+                    cds.push(c);
+                }
             }
+            cds.sort_by(|a, b| a.symbol.cmp(&b.symbol));
         }
-        wash_sale_cooldowns.sort_by(|a, b| a.symbol.cmp(&b.symbol));
-    }
+        cds
+    } else {
+        Vec::new()
+    };
 
     let same_session_closed = risk_policy
         .same_session_reentry_cooldown_mins
@@ -8868,5 +8904,15 @@ mod tests {
             rejected_orders[0].reason
         );
         server.abort();
+    }
+
+    #[test]
+    fn bundled_semver_is_newer_detects_strictly_newer_bundled_versions() {
+        assert!(bundled_semver_is_newer("1.4.0", "1.3.0"));
+        assert!(bundled_semver_is_newer("v1.4.1", "1.4.0"));
+        assert!(bundled_semver_is_newer("2.0.0", "1.99.9"));
+        assert!(!bundled_semver_is_newer("1.4.0", "1.4.0"));
+        assert!(!bundled_semver_is_newer("1.3.0", "1.4.0"));
+        assert!(!bundled_semver_is_newer("1.4.0-rc1", "1.3.0"));
     }
 }
