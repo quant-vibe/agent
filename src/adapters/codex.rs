@@ -14,7 +14,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const MAX_CODEX_STDOUT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CODEX_STDERR_BYTES: usize = 256 * 1024;
 use tokio::process::Command;
 
 const DEFAULT_CODEX_TIMEOUT_SECS: u64 = 180;
@@ -407,7 +410,12 @@ fn upsert_env(env: &mut Vec<(String, String)>, key: &str, val: impl Into<String>
 /// Locate host `~/.codex/auth.json` when it is a regular non-symlink non-empty file.
 pub fn find_host_codex_auth_json(host_home: Option<&str>) -> Option<PathBuf> {
     let hh = host_home.map(str::trim).filter(|s| !s.is_empty())?;
-    let src_auth = Path::new(hh).join(".codex").join("auth.json");
+    let codex_dir = Path::new(hh).join(".codex");
+    let dir_meta = fs::symlink_metadata(&codex_dir).ok()?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return None;
+    }
+    let src_auth = codex_dir.join("auth.json");
     let meta = fs::symlink_metadata(&src_auth).ok()?;
     (!meta.file_type().is_symlink() && meta.is_file() && meta.len() > 0).then_some(src_auth)
 }
@@ -438,14 +446,15 @@ fn render_ephemeral_codex_config(
     let Some(trimmed) = openai_base_url.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(EPHEMERAL_CODEX_PRIVACY_CONFIG_TOML.to_string());
     };
-    if trimmed.bytes().any(|b| b.is_ascii_control())
-        || !(trimmed.starts_with("https://") || trimmed.starts_with("http://"))
-    {
+    if trimmed.bytes().any(|b| b.is_ascii_control()) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "OPENAI_BASE_URL must be an http(s) URL without control characters",
+            "OPENAI_BASE_URL must not contain control characters",
         ));
     }
+    crate::adapters::openai::validate_openai_base_url(trimmed).map_err(|e| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{e}"))
+    })?;
     let escaped = serde_json::to_string(trimmed).map_err(|e| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("invalid OPENAI_BASE_URL: {e}"))
     })?;
@@ -608,34 +617,94 @@ impl DecisionAdapter for CodexCliAdapter {
             stdin.shutdown().await?;
         }
 
-        let output = match tokio::time::timeout(self.timeout, child.wait_with_output()).await {
-            Ok(res) => res?,
-            Err(_) => {
-                return Err(AdapterError::Timeout(format!(
-                    "codex CLI `{}` exceeded {}s timeout",
-                    self.codex_bin,
-                    self.timeout.as_secs()
-                )));
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let wait_fut = async {
+            let (out_res, err_res) = tokio::join!(
+                async {
+                    match stdout_pipe {
+                        Some(p) => read_stream_bounded(p, MAX_CODEX_STDOUT_BYTES, false).await,
+                        None => Ok((Vec::new(), false)),
+                    }
+                },
+                async {
+                    match stderr_pipe {
+                        Some(p) => read_stream_bounded(p, MAX_CODEX_STDERR_BYTES, true).await,
+                        None => Ok((Vec::new(), false)),
+                    }
+                }
+            );
+            let (stdout_bytes, stdout_truncated) = out_res?;
+            let (stderr_bytes, _) = err_res?;
+            if stdout_truncated {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Ok::<_, std::io::Error>((None, stdout_bytes, stderr_bytes, true));
             }
+            let status = child.wait().await?;
+            Ok((Some(status), stdout_bytes, stderr_bytes, false))
         };
+        let (status_opt, stdout_bytes, stderr_bytes, stdout_truncated) =
+            match tokio::time::timeout(self.timeout, wait_fut).await {
+                Ok(res) => res?,
+                Err(_) => {
+                    return Err(AdapterError::Timeout(format!(
+                        "codex CLI `{}` exceeded {}s timeout",
+                        self.codex_bin,
+                        self.timeout.as_secs()
+                    )));
+                }
+            };
         drop(isolated_dir);
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+        if stdout_truncated {
+            return Err(AdapterError::Parse(
+                "codex CLI stdout exceeded 8 MiB limit".into(),
+            ));
+        }
+        let status = status_opt.expect("exit status present when stdout not truncated");
+        if !status.success() {
+            let stderr = String::from_utf8_lossy(&stderr_bytes);
             return Err(AdapterError::Process(format!(
                 "codex CLI exited with status {}: {}",
-                output.status,
+                status,
                 redact_secrets(stderr.trim(), &[])
             )));
         }
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stdout = String::from_utf8_lossy(&stdout_bytes);
         parse_adapter_decision_json(&stdout, ctx, "codex_cli")
     }
 
     fn name(&self) -> &'static str {
         "codex_cli"
     }
+}
+
+async fn read_stream_bounded<R: AsyncReadExt + Unpin>(
+    mut reader: R,
+    max_bytes: usize,
+    drain_excess: bool,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut out = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        let rem = max_bytes.saturating_sub(out.len());
+        if n <= rem {
+            out.extend_from_slice(&chunk[..n]);
+        } else {
+            out.extend_from_slice(&chunk[..rem]);
+            truncated = true;
+            if !drain_excess {
+                break;
+            }
+        }
+    }
+    Ok((out, truncated))
 }
 
 fn resolve_quant_agent_bin() -> String {
@@ -959,5 +1028,27 @@ print(json.dumps(decision))
 
         assert!(render_ephemeral_codex_config(Some("https://bad.test/v1\nfoo = 1"), true).is_err());
         assert!(render_ephemeral_codex_config(Some("file:///etc/passwd"), true).is_err());
+        assert!(render_ephemeral_codex_config(Some("http://remote.example/v1"), true).is_err());
+        assert!(
+            render_ephemeral_codex_config(Some("https://user:pass@remote.example/v1"), true)
+                .is_err()
+        );
+        assert!(render_ephemeral_codex_config(Some("https://remote.example:0/v1"), true).is_err());
+        assert!(render_ephemeral_codex_config(Some("http://127.0.0.1:18080/v1"), true).is_ok());
+    }
+
+    #[tokio::test]
+    async fn read_stream_bounded_stops_or_drains_without_growing_past_limit() {
+        let payload = vec![b'x'; 256];
+        let mut c1 = std::io::Cursor::new(payload.clone());
+        let (out1, trunc1) = read_stream_bounded(&mut c1, 32, false).await.unwrap();
+        assert_eq!(out1.len(), 32);
+        assert!(trunc1);
+
+        let mut c2 = std::io::Cursor::new(payload);
+        let (out2, trunc2) = read_stream_bounded(&mut c2, 32, true).await.unwrap();
+        assert_eq!(out2.len(), 32);
+        assert!(trunc2);
+        assert_eq!(c2.position(), 256);
     }
 }

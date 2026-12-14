@@ -23,6 +23,8 @@ pub const RUNTIME_SECRET_ENV_KEYS: &[&str] = &[
     "QUANTVIBE_SWARM_TOKEN",
     "AGENT_SWARM_TOKEN",
     "TRADE_GATEWAY_TOKEN",
+    "TRADE_GATEWAY_AUTH_TOKEN",
+    "QUANT_GATEWAY_AUTH_TOKEN",
     "QUANTVIBE_TRADE_GATEWAY_TOKEN",
 ];
 
@@ -144,7 +146,7 @@ fn compiled_rules() -> &'static [CompiledRule] {
                 "network",
                 "high",
                 "Private or loopback IP address detected; matched value redacted.",
-                r"\b(?:10(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}|172\.(?:1[6-9]|2\d|3[01])(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){2}|192\.168(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){2}|127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3})\b",
+                r"\b(?:10(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}|172\.(?:1[6-9]|2\d|3[01])(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){2}|192\.168(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){2}|169\.254(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){2}|127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3})\b",
                 false,
                 false,
             ),
@@ -277,10 +279,26 @@ fn token_pattern_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"\b(?:(?:PK|AK)[A-Z0-9]{18,}|sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{16,}|qv_(?:live|test|agent|pat)_[A-Za-z0-9_-]{12,})\b",
+            r"\b(?:(?:PK|AK)[A-Z0-9]{18,}|AKIA[0-9A-Z]{16}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{16,}|qv_(?:live|test|agent|pat)_[A-Za-z0-9_-]{12,})\b",
         )
         .expect("valid token pattern regex")
     })
+}
+
+fn pem_private_key_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----)?",
+        )
+        .expect("valid pem private key regex")
+    })
+}
+
+fn is_redacted_placeholder(haystack: &str, matched: regex::Match<'_>) -> bool {
+    let s = matched.as_str();
+    s == "[REDACTED]"
+        || (s == "[REDACTED" && haystack.as_bytes().get(matched.end()) == Some(&b']'))
 }
 
 /// Redacts explicit credentials, runtime secret environment variable values, auth headers,
@@ -310,9 +328,22 @@ pub fn redact_secrets(text: &str, extra_secrets: &[&str]) -> String {
             cleaned = cleaned.replace(sec.as_str(), "[REDACTED]");
         }
     }
-    let after_uri = uri_cred_re().replace_all(&cleaned, "${1}[REDACTED]@");
-    let after_hdr = header_secret_re().replace_all(&after_uri, "${1}[REDACTED]");
-    let after_qry = query_secret_re().replace_all(&after_hdr, "${1}[REDACTED]");
+    let after_pem = pem_private_key_re().replace_all(&cleaned, "[REDACTED]");
+    let after_uri = uri_cred_re().replace_all(&after_pem, "${1}[REDACTED]@");
+    let after_hdr = header_secret_re().replace_all(&after_uri, |caps: &regex::Captures<'_>| {
+        if caps.get(2).is_some_and(|m| is_redacted_placeholder(&after_uri, m)) {
+            caps[0].to_string()
+        } else {
+            format!("{}[REDACTED]", &caps[1])
+        }
+    });
+    let after_qry = query_secret_re().replace_all(&after_hdr, |caps: &regex::Captures<'_>| {
+        if caps.get(2).is_some_and(|m| is_redacted_placeholder(&after_hdr, m)) {
+            caps[0].to_string()
+        } else {
+            format!("{}[REDACTED]", &caps[1])
+        }
+    });
     let after_tok = token_pattern_re().replace_all(&after_qry, "[REDACTED]");
     after_tok.into_owned()
 }
@@ -333,7 +364,13 @@ pub fn mask_secret_tail(secret: &str) -> String {
 pub fn redact_url_userinfo(raw: &str) -> String {
     let after_uri = uri_cred_re().replace_all(raw, "${1}[REDACTED]@");
     query_secret_re()
-        .replace_all(&after_uri, "${1}[REDACTED]")
+        .replace_all(&after_uri, |caps: &regex::Captures<'_>| {
+            if caps.get(2).is_some_and(|m| is_redacted_placeholder(&after_uri, m)) {
+                caps[0].to_string()
+            } else {
+                format!("{}[REDACTED]", &caps[1])
+            }
+        })
         .into_owned()
 }
 
@@ -364,12 +401,27 @@ pub fn mask_sensitive_for_persistence(text: &str, extra_secrets: &[&str]) -> Str
             cleaned = cleaned.replace(sec.as_str(), &mask_secret_tail(sec));
         }
     }
-    let after_uri = uri_cred_re().replace_all(&cleaned, "${1}***@");
+    let after_pem = pem_private_key_re().replace_all(&cleaned, "[REDACTED]");
+    let after_uri = uri_cred_re().replace_all(&after_pem, "${1}***@");
     let after_hdr = header_secret_re().replace_all(&after_uri, |caps: &regex::Captures<'_>| {
-        format!("{}{}", &caps[1], mask_secret_tail(&caps[2]))
+        let val = &caps[2];
+        if val.starts_with("***")
+            || caps.get(2).is_some_and(|m| is_redacted_placeholder(&after_uri, m))
+        {
+            caps[0].to_string()
+        } else {
+            format!("{}{}", &caps[1], mask_secret_tail(val))
+        }
     });
     let after_qry = query_secret_re().replace_all(&after_hdr, |caps: &regex::Captures<'_>| {
-        format!("{}{}", &caps[1], mask_secret_tail(&caps[2]))
+        let val = &caps[2];
+        if val.starts_with("***")
+            || caps.get(2).is_some_and(|m| is_redacted_placeholder(&after_hdr, m))
+        {
+            caps[0].to_string()
+        } else {
+            format!("{}{}", &caps[1], mask_secret_tail(val))
+        }
     });
     let after_tok = token_pattern_re().replace_all(&after_qry, |caps: &regex::Captures<'_>| {
         mask_secret_tail(&caps[0])

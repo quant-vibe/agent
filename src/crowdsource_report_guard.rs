@@ -360,11 +360,21 @@ pub async fn request_tlsn_proof_if_configured(
     let Some(raw) = prover_url.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    let parsed = Url::parse(raw).context("invalid QUANTVIBE_TLSN_PROVER_URL")?;
+    if raw.bytes().any(|b| b.is_ascii_control()) {
+        bail!("QUANTVIBE_TLSN_PROVER_URL must not contain control characters");
+    }
+    let parsed = Url::parse(raw)
+        .map_err(|e| anyhow!("invalid QUANTVIBE_TLSN_PROVER_URL: {}", redact_secrets(&e.to_string(), &[])))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         bail!("QUANTVIBE_TLSN_PROVER_URL must not contain embedded credentials");
     }
-    if parsed.scheme() != "https" && !is_loopback_host(&parsed) {
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        bail!("QUANTVIBE_TLSN_PROVER_URL must not contain query or fragment");
+    }
+    if parsed.port() == Some(0) {
+        bail!("QUANTVIBE_TLSN_PROVER_URL port must be non-zero");
+    }
+    if !(parsed.scheme() == "https" || (parsed.scheme() == "http" && is_loopback_host(&parsed))) {
         bail!("QUANTVIBE_TLSN_PROVER_URL must use https:// (or loopback http://)");
     }
     let endpoint = format!("{}/v1/prove", raw.trim_end_matches('/'));
@@ -462,13 +472,24 @@ pub(crate) fn validate_report_date(raw: &str) -> Result<NaiveDate> {
 
 pub(super) fn validate_symbol(raw: &str) -> Result<String> {
     let canon = canonicalize_symbol(raw);
-    if canon.is_empty() || canon.len() > 24 {
+    if canon.is_empty()
+        || canon.len() > 24
+        || canon
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\' | '?' | '#'))
+    {
         bail!("invalid ticker symbol `{raw}`");
     }
     Ok(canon)
 }
 
 pub(super) fn encode_path_segment(seg: &str) -> String {
+    if seg == "." {
+        return "%2E".to_string();
+    }
+    if seg == ".." {
+        return "%2E%2E".to_string();
+    }
     let mut out = String::with_capacity(seg.len());
     for b in seg.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
@@ -606,5 +627,21 @@ pub(super) async fn poll_round_until(
         tokio::time::sleep(wait).await;
     }
     bail!("timed out waiting for {label}")
+}
+
+#[cfg(test)]
+mod guard_cuj_tests {
+    use super::{encode_path_segment, validate_symbol};
+
+    #[test]
+    fn guard_rejects_unsafe_symbols_and_encodes_dot_segments() {
+        for bad in ["", "NV/DA", "NV\\DA", "NV?DA", "NV#DA", "NV\nDA"] {
+            assert!(validate_symbol(bad).is_err(), "expected reject for {bad:?}");
+        }
+        assert_eq!(validate_symbol("brk-b").unwrap(), "BRK.B");
+        assert_eq!(encode_path_segment("."), "%2E");
+        assert_eq!(encode_path_segment(".."), "%2E%2E");
+        assert_eq!(encode_path_segment("NVDA"), "NVDA");
+    }
 }
 

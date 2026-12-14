@@ -438,6 +438,11 @@ pub fn validate_upload_target(
             "endpoint URL cannot be empty".into(),
         ));
     }
+    if trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return Err(QuantVibeClientError::UploadTargetBlocked(
+            "endpoint URL must not contain control characters".into(),
+        ));
+    }
     let parsed = Url::parse(trimmed).map_err(|e| {
         QuantVibeClientError::UploadTargetBlocked(format!(
             "malformed endpoint URL: {}",
@@ -459,6 +464,11 @@ pub fn validate_upload_target(
         return Err(QuantVibeClientError::UploadTargetBlocked(format!(
             "unsupported URL scheme `{scheme}` (expected http or https)"
         )));
+    }
+    if parsed.port() == Some(0) {
+        return Err(QuantVibeClientError::UploadTargetBlocked(
+            "endpoint port must be non-zero".into(),
+        ));
     }
     let Some(host_str) = parsed.host_str() else {
         return Err(QuantVibeClientError::UploadTargetBlocked(
@@ -497,7 +507,9 @@ pub fn validate_upload_target(
                 let matched = allowed_hosts.iter().any(|entry| {
                     let pat = entry.trim().to_ascii_lowercase();
                     if let Some(suffix) = pat.strip_prefix("*.") {
-                        host_lower == suffix || host_lower.ends_with(&format!(".{suffix}"))
+                        !suffix.is_empty()
+                            && (host_lower == suffix
+                                || host_lower.ends_with(&format!(".{suffix}")))
                     } else {
                         host_lower == pat
                     }
@@ -1281,7 +1293,11 @@ impl QuantVibeClient {
             None => None,
         };
         let headers = self.build_headers(idempotency_key)?;
-        let attempts = if retryable { self.max_retries + 1 } else { 1 };
+        let attempts = if retryable {
+            self.max_retries.saturating_add(1)
+        } else {
+            1
+        };
 
         for attempt in 0..attempts {
             let mut req_builder = self.http.request(method.clone(), &url).headers(headers.clone());
