@@ -494,14 +494,40 @@ impl RiskPolicy {
             regime_policy.apply_overrides(ov_rp);
         }
         let min_reward_risk_ratio = match ov.min_reward_risk_ratio.or(tpl.min_reward_risk_ratio) {
-            Some(v) => FixedDecimal::from_f64_checked(v)?,
+            Some(v) => {
+                if !v.is_finite() || v <= 0.0 || v > 20.0 {
+                    return Err(DecimalError::InvalidFormat(format!(
+                        "min_reward_risk_ratio must be within (0.0, 20.0], got {v}"
+                    )));
+                }
+                let dec = FixedDecimal::from_f64_checked(v)?;
+                if !dec.is_positive() {
+                    return Err(DecimalError::InvalidFormat(format!(
+                        "min_reward_risk_ratio must be positive, got {v}"
+                    )));
+                }
+                dec
+            }
             None => default_min_reward_risk_ratio(),
         };
-        let max_trade_risk_pct_nav = ov
-            .max_trade_risk_pct_nav
-            .or(tpl.max_trade_risk_pct_nav)
-            .map(FixedDecimal::from_f64_checked)
-            .transpose()?;
+        let max_trade_risk_pct_nav = match ov.max_trade_risk_pct_nav.or(tpl.max_trade_risk_pct_nav)
+        {
+            Some(v) => {
+                if !v.is_finite() || v <= 0.0 || v > 1.0 {
+                    return Err(DecimalError::InvalidFormat(format!(
+                        "max_trade_risk_pct_nav must be within (0.0, 1.0], got {v}"
+                    )));
+                }
+                let dec = FixedDecimal::from_f64_checked(v)?;
+                if !dec.is_positive() {
+                    return Err(DecimalError::InvalidFormat(format!(
+                        "max_trade_risk_pct_nav must be positive, got {v}"
+                    )));
+                }
+                Some(dec)
+            }
+            None => None,
+        };
 
         Ok(Self {
             max_single_position_pct: FixedDecimal::from_f64_checked(max_single)?,
@@ -3576,6 +3602,16 @@ pub fn evaluate_order_batch_with_context(
                         }
                     }
                 }
+                if !min_rr.is_positive() {
+                    rejected.push(reject(
+                        order,
+                        "BRACKET_RISK_REWARD_TOO_LOW",
+                        &format!(
+                            "invalid configured min_reward_risk_ratio ({min_rr}); failing closed"
+                        ),
+                    ));
+                    continue;
+                }
                 if let Ok(rr) = FixedDecimal::pct_ratio(reward, risk) {
                     if rr < min_rr {
                         rejected.push(reject(
@@ -3592,10 +3628,18 @@ pub fn evaluate_order_batch_with_context(
         }
 
         if !is_risk_reducing {
-            if let (Some(max_risk_pct), Some(sl_px)) = (
-                policy.max_trade_risk_pct_nav.filter(|p| p.is_positive()),
-                order.stop_loss_price,
-            ) {
+            if let Some(max_risk_pct) = policy.max_trade_risk_pct_nav {
+                if !max_risk_pct.is_positive() {
+                    rejected.push(reject(
+                        order,
+                        "MAX_TRADE_RISK_EXCEEDED",
+                        &format!(
+                            "invalid configured max_trade_risk_pct_nav ({max_risk_pct}); failing closed"
+                        ),
+                    ));
+                    continue;
+                }
+                if let Some(sl_px) = order.stop_loss_price {
                 let stop_dist = match order.side {
                     OrderSide::Buy if effective_price > sl_px => effective_price.checked_sub(sl_px),
                     OrderSide::Sell if sl_px > effective_price => sl_px.checked_sub(effective_price),
@@ -3637,6 +3681,7 @@ pub fn evaluate_order_batch_with_context(
                         ));
                         continue;
                     }
+                }
                 }
             }
         }

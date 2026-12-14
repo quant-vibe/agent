@@ -580,23 +580,27 @@ pub fn clamp_remote_risk_profile_with_env(
         auto_place_exit_orders: remote.auto_place_exit_orders
             || baseline.auto_place_exit_orders,
         wash_sale_policy: remote.wash_sale_policy.stricter(baseline.wash_sale_policy),
-        min_reward_risk_ratio: match (
-            remote.min_reward_risk_ratio,
-            baseline.min_reward_risk_ratio,
-        ) {
-            (Some(r), Some(b)) => Some(r.max(b)),
-            (Some(r), None) => Some(r),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
+        min_reward_risk_ratio: {
+            let valid_rr = remote
+                .min_reward_risk_ratio
+                .filter(|v| v.is_finite() && *v > 0.0 && *v <= 20.0);
+            match (valid_rr, baseline.min_reward_risk_ratio) {
+                (Some(r), Some(b)) => Some(r.max(b)),
+                (Some(r), None) => Some(r.max(0.50)),
+                (None, Some(b)) => Some(b),
+                (None, None) => remote.min_reward_risk_ratio.map(|_| 0.50),
+            }
         },
-        max_trade_risk_pct_nav: match (
-            remote.max_trade_risk_pct_nav,
-            baseline.max_trade_risk_pct_nav,
-        ) {
-            (Some(r), Some(b)) => Some(r.min(b)),
-            (Some(r), None) => Some(r),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
+        max_trade_risk_pct_nav: {
+            let valid_risk = remote
+                .max_trade_risk_pct_nav
+                .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0);
+            match (valid_risk, baseline.max_trade_risk_pct_nav) {
+                (Some(r), Some(b)) => Some(r.min(b)),
+                (Some(r), None) => Some(r),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            }
         },
     }
 }
@@ -4886,6 +4890,14 @@ pub async fn execute_order_adjustments_with_policy(
                     adj.new_stop_price,
                     adj.new_stop_limit_price,
                 );
+                if crate::cycle_guards::replace_request_is_empty(&replace_req) {
+                    tracing::info!(
+                        symbol = %sym,
+                        order_id = %oid,
+                        "skipping no-op order_adjustment: all replace fields are empty after unchanged advanced-order qty omission"
+                    );
+                    continue;
+                }
                 match broker.replace_order(oid, &replace_req).await {
                     Ok(replaced) => {
                         adjusted_count += 1;
@@ -4971,14 +4983,14 @@ pub async fn execute_order_adjustments_with_policy(
                                 open_orders,
                                 runtime_state,
                             );
-                        let regular_compound_drops_sl =
-                            is_compound_exit_order_class(existing.order_class.as_deref())
-                                && preview_sl.is_none()
-                                && preview_tp.is_some();
+                        let regular_compound_drops_sl = (is_compound_exit_order_class(
+                            existing.order_class.as_deref(),
+                        ) || crate::risk::oco_group_id(existing).is_some())
+                            && (preview_sl.is_none() || preview_tp.is_none());
                         let preview_qty = adj
                             .new_quantity
                             .unwrap_or(existing.remaining_quantity)
-                            .min(pos.quantity);
+                            .min(abs_pos_qty);
                         if market_closed
                             || is_overnight
                             || ext_compound_exit
@@ -7906,6 +7918,25 @@ mod tests {
         assert!(clamped.max_single_position_pct <= bundled.risk_profile.max_single_position_pct);
         assert!(clamped.max_orders_per_cycle <= bundled.risk_profile.max_orders_per_cycle);
         assert!(clamped.max_limit_collar_pct <= bundled.risk_profile.max_limit_collar_pct);
+        assert_eq!(clamped.min_reward_risk_ratio, Some(0.50));
+        assert_eq!(clamped.max_trade_risk_pct_nav, Some(0.5));
+
+        for bad in [0.0_f64, -0.1, f64::NAN] {
+            let mut bad_remote = loosened.clone();
+            bad_remote.min_reward_risk_ratio = Some(bad);
+            bad_remote.max_trade_risk_pct_nav = Some(bad);
+
+            let mut baseline_with_bounds = bundled.risk_profile.clone();
+            baseline_with_bounds.min_reward_risk_ratio = Some(1.50);
+            baseline_with_bounds.max_trade_risk_pct_nav = Some(0.015);
+            let clamped_b = clamp_remote_risk_profile(&bad_remote, &baseline_with_bounds);
+            assert_eq!(clamped_b.min_reward_risk_ratio, Some(1.50));
+            assert_eq!(clamped_b.max_trade_risk_pct_nav, Some(0.015));
+
+            let clamped_none = clamp_remote_risk_profile(&bad_remote, &bundled.risk_profile);
+            assert_eq!(clamped_none.min_reward_risk_ratio, Some(0.50));
+            assert_eq!(clamped_none.max_trade_risk_pct_nav, None);
+        }
     }
 
     #[test]
@@ -9193,5 +9224,194 @@ mod tests {
             assert_eq!(rec.orders_cancelled, 0);
             assert_eq!(rec.orders_to_submit.len(), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn execute_order_adjustments_skips_noop_replace_and_preserves_oco_child_sl_on_error() {
+        use bytes::Bytes;
+        use http_body_util::Full;
+        use hyper::body::Incoming;
+        use hyper::service::service_fn;
+        use hyper::{Request, Response, StatusCode};
+        use hyper_util::rt::TokioIo;
+        use std::convert::Infallible;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+
+        let patch_hits = Arc::new(AtomicUsize::new(0));
+        let delete_hits = Arc::new(AtomicUsize::new(0));
+        let ph = Arc::clone(&patch_hits);
+        let dh = Arc::clone(&delete_hits);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let ph = Arc::clone(&ph);
+                let dh = Arc::clone(&dh);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let ph = Arc::clone(&ph);
+                        let dh = Arc::clone(&dh);
+                        async move {
+                            let (code, body) = match req.method().as_str() {
+                                "PATCH" => {
+                                    ph.fetch_add(1, Ordering::SeqCst);
+                                    (400u16, r#"{"error":"bad request"}"#)
+                                }
+                                "DELETE" => {
+                                    dh.fetch_add(1, Ordering::SeqCst);
+                                    (204u16, "")
+                                }
+                                _ => (200u16, "{}"),
+                            };
+                            let resp = Response::builder()
+                                .status(StatusCode::from_u16(code).unwrap())
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(body)))
+                                .unwrap();
+                            Ok::<_, Infallible>(resp)
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, svc)
+                        .await;
+                });
+            }
+        });
+
+        let broker = crate::broker::gateway::TradeGatewayBroker::new(
+            format!("http://127.0.0.1:{}", addr.port()),
+            Some("loopback-adj-tok".to_string()),
+            crate::config::ExecutionEnv::Paper,
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        let fd = |s: &str| FixedDecimal::from_str_exact(s).unwrap();
+        let snap = AccountSnapshot {
+            equity_nav: fd("50000"),
+            cash: fd("49000"),
+            buying_power: fd("49000"),
+            last_equity: fd("50000"),
+            as_of_utc: Utc::now().to_rfc3339(),
+            positions: vec![crate::risk::PositionSnapshot {
+                symbol: "BB".to_string(),
+                asset_type: AssetType::Equity,
+                quantity: fd("10"),
+                avg_cost: fd("100"),
+                mark_price: fd("102"),
+                market_value: fd("1020"),
+                unrealized_pnl: fd("20"),
+                option_type: None,
+                strike: None,
+                expiration: None,
+            }],
+            ..Default::default()
+        };
+        let parent_tp = OpenOrder {
+            broker_order_ref: "bb-tp".to_string(),
+            client_order_id: "exit_bb_tp".to_string(),
+            symbol: "BB".to_string(),
+            asset_type: AssetType::Equity,
+            side: OrderSide::Sell,
+            order_type: crate::risk::OrderType::Limit,
+            quantity: fd("10"),
+            filled_quantity: FixedDecimal::ZERO,
+            remaining_quantity: fd("10"),
+            notional: None,
+            limit_price: Some(fd("130")),
+            stop_price: None,
+            status: "new".to_string(),
+            order_class: Some("oco".to_string()),
+            time_in_force: Some("gtc".to_string()),
+            submitted_at_utc: None,
+            parent_order_id: None,
+        };
+        // Child SL has `order_class: None`, linked via `parent_order_id: Some("bb-tp")`.
+        let child_sl = OpenOrder {
+            broker_order_ref: "bb-sl".to_string(),
+            client_order_id: "exit_bb_sl".to_string(),
+            order_type: crate::risk::OrderType::StopLimit,
+            limit_price: Some(fd("94")),
+            stop_price: Some(fd("95")),
+            status: "new".to_string(),
+            order_class: None,
+            parent_order_id: Some("bb-tp".to_string()),
+            ..parent_tp.clone()
+        };
+        let open_orders = vec![parent_tp, child_sl];
+        let cfg = AgentConfig::default();
+        let mut rt = crate::state::AgentRuntimeState::default();
+        let caps = crate::broker::BrokerCapabilities::default();
+        let closing_set = BTreeSet::new();
+
+        // 1. No-op OCO adjust (unchanged qty=10, all price fields None) -> skips PATCH & DELETE.
+        let noop_adj = crate::adapters::OrderAdjustment {
+            symbol: "BB".to_string(),
+            order_id: Some("bb-tp".to_string()),
+            new_quantity: Some(fd("10")),
+            new_limit_price: None,
+            new_stop_price: None,
+            new_stop_limit_price: None,
+            rationale: "noop qty echo".to_string(),
+        };
+        let adjusted_noop = execute_order_adjustments_with_policy(
+            &cfg,
+            &broker,
+            &caps,
+            false,
+            fd("1.5"),
+            &snap,
+            &open_orders,
+            None,
+            &closing_set,
+            None,
+            "run-adj-noop",
+            &[noop_adj],
+            &mut rt,
+        )
+        .await;
+        assert_eq!(adjusted_noop, 0);
+        assert_eq!(patch_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(delete_hits.load(Ordering::SeqCst), 0);
+
+        // 2. Price adjustment on child SL (`order_class: None`, `oco_group_id: Some("bb-tp")`)
+        // hitting 400 must preserve child SL via `regular_compound_drops_sl` (0 DELETE cancel).
+        let tighten_sl_adj = crate::adapters::OrderAdjustment {
+            symbol: "BB".to_string(),
+            order_id: Some("bb-sl".to_string()),
+            new_quantity: None,
+            new_limit_price: Some(fd("95")),
+            new_stop_price: Some(fd("96")),
+            new_stop_limit_price: None,
+            rationale: "tighten child SL".to_string(),
+        };
+        let adjusted_sl = execute_order_adjustments_with_policy(
+            &cfg,
+            &broker,
+            &caps,
+            false,
+            fd("1.5"),
+            &snap,
+            &open_orders,
+            None,
+            &closing_set,
+            None,
+            "run-adj-sl",
+            &[tighten_sl_adj],
+            &mut rt,
+        )
+        .await;
+        assert_eq!(adjusted_sl, 0);
+        assert_eq!(patch_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(delete_hits.load(Ordering::SeqCst), 0);
+        server.abort();
     }
 }

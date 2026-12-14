@@ -986,39 +986,41 @@ impl ExitOrderManager {
                 None,
                 None,
             );
-            if let Ok(replaced) = broker
-                .replace_order(&existing_exit.broker_order_ref, &replace_req)
-                .await
-            {
-                let fid = fill_id.to_string();
-                let new_id = replaced.broker_order_ref.clone();
-                let next_status = if is_partial_entry {
-                    PendingExitPlanStatus::PartiallyProtected
-                } else {
-                    PendingExitPlanStatus::ExitOrderPlaced
-                };
-                let _ = state_store.update(|st| {
-                    st.mark_callback_fill_processed(&fid);
-                    if let Some(ref k) = plan_key {
-                        if let Some(p) = st.pending_exit_plans.get_mut(k) {
-                            p.qty = filled_qty;
-                            p.exit_order_ids = vec![new_id.clone()];
-                            p.status = next_status;
-                            p.updated_at_utc = Utc::now().to_rfc3339();
+            if replace_req.quantity.is_some() {
+                if let Ok(replaced) = broker
+                    .replace_order(&existing_exit.broker_order_ref, &replace_req)
+                    .await
+                {
+                    let fid = fill_id.to_string();
+                    let new_id = replaced.broker_order_ref.clone();
+                    let next_status = if is_partial_entry {
+                        PendingExitPlanStatus::PartiallyProtected
+                    } else {
+                        PendingExitPlanStatus::ExitOrderPlaced
+                    };
+                    let _ = state_store.update(|st| {
+                        st.mark_callback_fill_processed(&fid);
+                        if let Some(ref k) = plan_key {
+                            if let Some(p) = st.pending_exit_plans.get_mut(k) {
+                                p.qty = filled_qty;
+                                p.exit_order_ids = vec![new_id.clone()];
+                                p.status = next_status;
+                                p.updated_at_utc = Utc::now().to_rfc3339();
+                            }
                         }
-                    }
-                });
-                return Ok(ExitFillOutcome::ExitOrderPlaced {
-                    exit_order_id: replaced.broker_order_ref,
-                    client_order_id: existing_exit.client_order_id.clone(),
-                    order_class: existing_exit
-                        .order_class
-                        .clone()
-                        .unwrap_or_else(|| "simple".to_string()),
-                    order_type: existing_exit.order_type.as_wire_str().to_string(),
-                    take_profit_price: existing_exit.limit_price.map(|d| d.to_string()),
-                    stop_loss_price: existing_exit.stop_price.map(|d| d.to_string()),
-                });
+                    });
+                    return Ok(ExitFillOutcome::ExitOrderPlaced {
+                        exit_order_id: replaced.broker_order_ref,
+                        client_order_id: existing_exit.client_order_id.clone(),
+                        order_class: existing_exit
+                            .order_class
+                            .clone()
+                            .unwrap_or_else(|| "simple".to_string()),
+                        order_type: existing_exit.order_type.as_wire_str().to_string(),
+                        take_profit_price: existing_exit.limit_price.map(|d| d.to_string()),
+                        stop_loss_price: existing_exit.stop_price.map(|d| d.to_string()),
+                    });
+                }
             }
             // Replace unsupported/failed -> NEVER oversell by submitting full `filled_qty` on top
             // of `covered_sell_qty`; only cover the uncovered delta!
@@ -1493,7 +1495,26 @@ impl ExitOrderManager {
                     let live_cov = covered_exit_qty_deduped(&latest_open, &sym, close_side);
                     abs_qty.checked_sub(live_cov).unwrap_or(FixedDecimal::ZERO)
                 }
-                Err(_) => uncovered_qty,
+                Err(err) => {
+                    tracing::warn!(
+                        symbol = %sym,
+                        error = %err,
+                        "reconcile_unprotected_positions failed re-checking open orders under fill lock; deferring fail-closed"
+                    );
+                    outcome.unprotected_holdings.push(UnprotectedHolding {
+                        symbol: sym,
+                        asset_type: pos.asset_type,
+                        quantity: pos.quantity,
+                        uncovered_quantity: uncovered_qty,
+                        avg_cost: pos.avg_cost,
+                        mark_price: pos.mark_price,
+                        unrealized_pnl_pct: pnl_pct,
+                        reason: format!(
+                            "Failed re-verifying open orders under fill lock ({err}); deferred safely without duplicate exit submission."
+                        ),
+                    });
+                    continue;
+                }
             };
             if !latest_uncovered_qty.is_positive() {
                 continue;
@@ -1505,9 +1526,7 @@ impl ExitOrderManager {
                     state
                         .pending_exit_plans
                         .get(&plan.entry_order_id)
-                        .is_some_and(|prev| {
-                            prev.exit_order_ids.is_empty() && !p.exit_order_ids.is_empty()
-                        })
+                        .is_some_and(|prev| p.exit_order_ids != prev.exit_order_ids)
                 })
             {
                 continue;
@@ -1594,7 +1613,7 @@ impl ExitOrderManager {
                         symbol: sym,
                         asset_type: pos.asset_type,
                         quantity: pos.quantity,
-                        uncovered_quantity: uncovered_qty,
+                        uncovered_quantity: latest_uncovered_qty,
                         avg_cost: pos.avg_cost,
                         mark_price: pos.mark_price,
                         unrealized_pnl_pct: pnl_pct,
@@ -2383,5 +2402,109 @@ mod tests {
             covered_exit_qty_deduped(&[oco_child, oco_parent], "NVDA", OrderSide::Sell),
             FixedDecimal::from_i64(10).unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn reconcile_unprotected_positions_fails_closed_on_list_open_orders_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let post_order_hits = Arc::new(AtomicUsize::new(0));
+        let post_hits_srv = Arc::clone(&post_order_hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let ph = Arc::clone(&post_hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.starts_with("POST /v1/orders") {
+                        ph.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let resp = if first_line.contains("/v1/plugins") {
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"plugins\":[]}"
+                    } else {
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    };
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = RuntimeStateStore::new(dir.path().join("state.json"));
+        let now = Utc::now().to_rfc3339();
+        store
+            .update(|st| {
+                st.record_pending_exit_plan(PendingExitPlan {
+                    entry_order_id: "ent-503".into(),
+                    client_order_id: "cid-503".into(),
+                    symbol: "NVDA".into(),
+                    asset_type: AssetType::Equity,
+                    side: OrderSide::Buy,
+                    qty: FixedDecimal::from_i64(10).unwrap(),
+                    entry_price: Some(FixedDecimal::from_i64(100).unwrap()),
+                    take_profit_price: Some(FixedDecimal::from_i64(120).unwrap()),
+                    stop_loss_price: Some(FixedDecimal::from_i64(90).unwrap()),
+                    stop_loss_limit_price: None,
+                    bracket_attached_natively: false,
+                    exit_order_ids: Vec::new(),
+                    status: PendingExitPlanStatus::AwaitingEntryFill,
+                    created_at_utc: now.clone(),
+                    updated_at_utc: now.clone(),
+                });
+            })
+            .unwrap();
+
+        let broker = crate::broker::gateway::TradeGatewayBroker::new(
+            format!("http://127.0.0.1:{}", addr.port()),
+            Some("loopback-503-tok".to_string()),
+            crate::config::ExecutionEnv::Paper,
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        let snap = crate::risk::AccountSnapshot {
+            equity_nav: FixedDecimal::from_i64(50000).unwrap(),
+            cash: FixedDecimal::from_i64(49000).unwrap(),
+            buying_power: FixedDecimal::from_i64(49000).unwrap(),
+            positions: vec![crate::risk::PositionSnapshot {
+                symbol: "NVDA".into(),
+                asset_type: AssetType::Equity,
+                quantity: FixedDecimal::from_i64(10).unwrap(),
+                avg_cost: FixedDecimal::from_i64(100).unwrap(),
+                mark_price: FixedDecimal::from_i64(102).unwrap(),
+                market_value: FixedDecimal::from_i64(1020).unwrap(),
+                unrealized_pnl: FixedDecimal::from_i64(20).unwrap(),
+                option_type: None,
+                strike: None,
+                expiration: None,
+            }],
+            ..Default::default()
+        };
+
+        let policy = RiskPolicy::default();
+        let outcome = ExitOrderManager::reconcile_unprotected_positions(
+            &broker,
+            &store,
+            &policy,
+            &snap,
+            &[],
+            None,
+            false,
+        )
+        .await;
+        assert!(outcome.auto_armed_refs.is_empty());
+        assert_eq!(outcome.unprotected_holdings.len(), 1);
+        assert_eq!(post_order_hits.load(Ordering::SeqCst), 0);
+        server.abort();
     }
 }

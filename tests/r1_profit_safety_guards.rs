@@ -3,7 +3,7 @@
 
 use chrono::{TimeZone, Utc};
 use quant_agent::broker::{AssetSpec, LiveQuote, MarketClock, OpenOrder};
-use quant_agent::config::RiskOverrides;
+use quant_agent::config::{AgentConfig, RiskOverrides};
 use quant_agent::decimal::FixedDecimal;
 use quant_agent::permission::{MarketSession, ScheduleMode};
 use quant_agent::risk::{
@@ -657,4 +657,103 @@ fn alpaca_oco_parent_none_and_oco_seen_max_prevent_phantom_invested_inflation() 
         );
         assert_eq!(eval.approved.len(), 1, "rejected: {:?}", eval.rejected);
     }
+}
+
+#[test]
+fn risk_overrides_and_policy_fail_closed_on_zero_negative_and_nan() {
+    let tpl = TemplateRiskProfile::default();
+    for bad in [0.0_f64, -0.1, f64::NAN, f64::INFINITY] {
+        let cfg_rr = AgentConfig {
+            risk_overrides: RiskOverrides {
+                min_reward_risk_ratio: Some(bad),
+                ..Default::default()
+            },
+            ..AgentConfig::default()
+        };
+        assert!(
+            cfg_rr.validate().is_err(),
+            "AgentConfig::validate must reject min_reward_risk_ratio={bad}"
+        );
+        let cfg_risk = AgentConfig {
+            risk_overrides: RiskOverrides {
+                max_trade_risk_pct_nav: Some(bad),
+                ..Default::default()
+            },
+            ..AgentConfig::default()
+        };
+        assert!(
+            cfg_risk.validate().is_err(),
+            "AgentConfig::validate must reject max_trade_risk_pct_nav={bad}"
+        );
+        assert!(RiskPolicy::from_template_and_overrides_with_env(
+            &tpl,
+            &RiskOverrides {
+                min_reward_risk_ratio: Some(bad),
+                ..Default::default()
+            },
+            false,
+        )
+        .is_err());
+        assert!(RiskPolicy::from_template_and_overrides_with_env(
+            &tpl,
+            &RiskOverrides {
+                max_trade_risk_pct_nav: Some(bad),
+                ..Default::default()
+            },
+            false,
+        )
+        .is_err());
+    }
+
+    let (now, clock) = rth_clock();
+    let snap = active_account("100000", "100000", "100000", vec![]);
+    let specs = BTreeMap::from([("NVDA".into(), active_spec("NVDA"))]);
+    let spots = BTreeMap::from([("NVDA".into(), fd("100"))]);
+    let quotes = BTreeMap::from([("NVDA".into(), fresh_quote("NVDA", "99.95", "100.05", now))]);
+    let ctx = RiskEvalContext {
+        now_utc: now,
+        market_clock: Some(&clock),
+        asset_specs: &specs,
+        live_quotes: &quotes,
+        ..Default::default()
+    };
+    let buy = OrderIntent {
+        client_order_id: "b-1".into(),
+        symbol: "NVDA".into(),
+        asset_type: AssetType::Equity,
+        side: OrderSide::Buy,
+        order_type: OrderType::Limit,
+        quantity: fd("10"),
+        limit_price: Some(fd("100")),
+        stop_price: None,
+        option_type: None,
+        strike: None,
+        expiration: None,
+        position_intent: Some(PositionIntentKind::BuyToOpen),
+        extended_hours: false,
+        time_in_force: Some("gtc".into()),
+        order_class: Some(OrderClass::Bracket),
+        take_profit_price: Some(fd("120")),
+        stop_loss_price: Some(fd("95")),
+        stop_loss_limit_price: None,
+        rationale: "test".into(),
+    };
+
+    let bad_risk_policy = RiskPolicy {
+        max_trade_risk_pct_nav: Some(FixedDecimal::ZERO),
+        ..Default::default()
+    };
+    let eval_bad_risk =
+        evaluate_order_batch_with_context(&bad_risk_policy, &snap, &spots, vec![buy.clone()], &ctx);
+    assert_eq!(eval_bad_risk.rejected.len(), 1);
+    assert_eq!(eval_bad_risk.rejected[0].code, "MAX_TRADE_RISK_EXCEEDED");
+
+    let bad_rr_policy = RiskPolicy {
+        min_reward_risk_ratio: FixedDecimal::ZERO,
+        ..Default::default()
+    };
+    let eval_bad_rr =
+        evaluate_order_batch_with_context(&bad_rr_policy, &snap, &spots, vec![buy], &ctx);
+    assert_eq!(eval_bad_rr.rejected.len(), 1);
+    assert_eq!(eval_bad_rr.rejected[0].code, "BRACKET_RISK_REWARD_TOO_LOW");
 }

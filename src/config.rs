@@ -1576,6 +1576,20 @@ impl AgentConfig {
                 )));
             }
         }
+        if let Some(rr) = self.risk_overrides.min_reward_risk_ratio {
+            if !rr.is_finite() || rr <= 0.0 || rr > 20.0 {
+                return Err(ConfigError::Validation(format!(
+                    "min_reward_risk_ratio must be within (0.0, 20.0], got {rr}"
+                )));
+            }
+        }
+        if let Some(risk_pct) = self.risk_overrides.max_trade_risk_pct_nav {
+            if !risk_pct.is_finite() || risk_pct <= 0.0 || risk_pct > 1.0 {
+                return Err(ConfigError::Validation(format!(
+                    "max_trade_risk_pct_nav must be within (0.0, 1.0], got {risk_pct}"
+                )));
+            }
+        }
         for (name, val) in [
             (
                 "max_order_notional_usd",

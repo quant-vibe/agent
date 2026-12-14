@@ -156,6 +156,30 @@ pub fn validate_order_adjustment_risk_bounds(
     }
 
     let eff_sl = adj.new_stop_price.or(old_sl);
+    let is_stop_limit_order = existing.is_some_and(|o| o.order_type == OrderType::StopLimit);
+    let existing_stop_limit = if is_stop_limit_order {
+        existing.and_then(|o| o.limit_price)
+    } else {
+        active_plan.and_then(|p| p.stop_loss_limit_price)
+    };
+    let eff_sl_lim = adj
+        .new_stop_limit_price
+        .or(if is_stop_limit_order {
+            adj.new_limit_price
+        } else {
+            None
+        })
+        .or(existing_stop_limit);
+    if adj.new_stop_price.is_some()
+        || adj.new_stop_limit_price.is_some()
+        || (is_stop_limit_order && adj.new_limit_price.is_some())
+    {
+        if let (Some(sp), Some(slp)) = (eff_sl, eff_sl_lim) {
+            if (!is_short && slp > sp) || (is_short && slp < sp) {
+                return Err("stop_limit_price conflicts with stop_price trigger direction");
+            }
+        }
+    }
     let eff_tp = if existing.is_some() && is_stop_order {
         old_tp
     } else {
@@ -301,7 +325,9 @@ pub fn build_replace_order_request(
     let effective_quantity = match new_quantity {
         Some(qty)
             if is_advanced_order
-                && (qty == existing.quantity || qty == existing.remaining_quantity) =>
+                && (qty == existing.quantity
+                    || (existing.filled_quantity.is_zero()
+                        && qty == existing.remaining_quantity)) =>
         {
             None
         }
@@ -314,6 +340,18 @@ pub fn build_replace_order_request(
         stop_limit_price,
         ..Default::default()
     }
+}
+
+/// Returns `true` when every optional field of `req` is `None` (no-op replace).
+pub fn replace_request_is_empty(req: &crate::broker::ReplaceOrderRequest) -> bool {
+    req.plugin_id.is_none()
+        && req.quantity.is_none()
+        && req.limit_price.is_none()
+        && req.stop_price.is_none()
+        && req.stop_limit_price.is_none()
+        && req.trail.is_none()
+        && req.time_in_force.is_none()
+        && req.client_order_id.is_none()
 }
 
 #[cfg(test)]
@@ -385,12 +423,83 @@ mod tests {
         let simple = OpenOrder {
             order_class: Some("simple".into()),
             parent_order_id: None,
-            ..base
+            ..base.clone()
         };
         assert_eq!(
             build_replace_order_request(&simple, Some(fd("10")), Some(fd("140")), None, None)
                 .quantity,
             Some(fd("10"))
         );
+
+        let partial_oco = OpenOrder {
+            quantity: fd("10"),
+            filled_quantity: fd("4"),
+            remaining_quantity: fd("6"),
+            ..base.clone()
+        };
+        assert_eq!(
+            build_replace_order_request(&partial_oco, Some(fd("6")), None, None, None).quantity,
+            Some(fd("6"))
+        );
+
+        let empty_req = build_replace_order_request(&base, Some(fd("10")), None, None, None);
+        assert!(replace_request_is_empty(&empty_req));
+        assert!(!replace_request_is_empty(&oco_parent));
+    }
+
+    #[test]
+    fn validate_order_adjustment_checks_single_field_stop_limit_direction() {
+        let pos = PositionSnapshot {
+            symbol: "AAPL".into(),
+            asset_type: crate::risk::AssetType::Equity,
+            quantity: fd("10"),
+            avg_cost: fd("100"),
+            mark_price: fd("102"),
+            market_value: fd("1020"),
+            unrealized_pnl: fd("20"),
+            option_type: None,
+            strike: None,
+            expiration: None,
+        };
+        let stop_lim_sl = OpenOrder {
+            broker_order_ref: "sl-1".into(),
+            client_order_id: "exit_sl".into(),
+            symbol: "AAPL".into(),
+            asset_type: crate::risk::AssetType::Equity,
+            side: OrderSide::Sell,
+            order_type: OrderType::StopLimit,
+            quantity: fd("10"),
+            filled_quantity: FixedDecimal::ZERO,
+            remaining_quantity: fd("10"),
+            notional: None,
+            limit_price: Some(fd("94")),
+            stop_price: Some(fd("95")),
+            status: "new".into(),
+            order_class: Some("oco".into()),
+            time_in_force: Some("gtc".into()),
+            submitted_at_utc: None,
+            parent_order_id: None,
+        };
+        let rt = AgentRuntimeState::default();
+        let bad_single_slp = OrderAdjustment {
+            symbol: "AAPL".into(),
+            order_id: Some("sl-1".into()),
+            new_quantity: None,
+            new_limit_price: None,
+            new_stop_price: None,
+            new_stop_limit_price: Some(fd("96")),
+            rationale: "Raise stop_limit above resting stop".into(),
+        };
+        let orders = vec![stop_lim_sl.clone()];
+        assert!(validate_order_adjustment_risk_bounds(
+            "AAPL",
+            &pos,
+            &bad_single_slp,
+            Some(&stop_lim_sl),
+            &orders,
+            &rt,
+            fd("1.5"),
+        )
+        .is_err());
     }
 }
