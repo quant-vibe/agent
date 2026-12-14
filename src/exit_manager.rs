@@ -3,7 +3,7 @@
 //! reconciliation for BOTH equities and options.
 
 use crate::adapters::MarketSessionContext;
-use crate::broker::{Broker, BrokerCapabilities, OpenOrder, OrderSubmission, ReplaceOrderRequest};
+use crate::broker::{Broker, BrokerCapabilities, OpenOrder, OrderSubmission};
 use crate::decimal::FixedDecimal;
 use crate::permission::MarketSession;
 use crate::risk::{
@@ -35,8 +35,8 @@ use tokio::sync::{watch, Mutex as TokioMutex, Notify};
 use tokio::task::JoinHandle;
 
 /// Sums active open exit order `remaining_quantity` for `(symbol, side)`, deduplicating sibling
-/// legs (e.g. OCO/bracket take-profit + stop-loss) that share a non-empty `parent_order_id` by
-/// taking the maximum remaining quantity per parent rather than double-counting both legs.
+/// legs (e.g. OCO/bracket take-profit + stop-loss) sharing a canonical `oco_group_id` by taking
+/// the maximum remaining quantity per group rather than double-counting both legs.
 pub(crate) fn covered_exit_qty_deduped(
     open_orders: &[OpenOrder],
     symbol: &str,
@@ -53,14 +53,9 @@ pub(crate) fn covered_exit_qty_deduped(
         {
             continue;
         }
-        if let Some(pid) = o
-            .parent_order_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(gid) = crate::risk::oco_group_id(o) {
             by_parent
-                .entry(pid)
+                .entry(gid)
                 .and_modify(|max_q| {
                     if o.remaining_quantity > *max_q {
                         *max_q = o.remaining_quantity;
@@ -984,10 +979,13 @@ impl ExitOrderManager {
             && covered_sell_qty < filled_qty
         {
             let existing_exit = matching_closing_sells[0];
-            let replace_req = ReplaceOrderRequest {
-                quantity: Some(filled_qty),
-                ..Default::default()
-            };
+            let replace_req = crate::cycle_guards::build_replace_order_request(
+                existing_exit,
+                Some(filled_qty),
+                None,
+                None,
+                None,
+            );
             if let Ok(replaced) = broker
                 .replace_order(&existing_exit.broker_order_ref, &replace_req)
                 .await
@@ -2344,6 +2342,46 @@ mod tests {
         assert_eq!(
             covered_exit_qty_deduped(&orders, "NVDA", OrderSide::Sell),
             FixedDecimal::from_i64(7).unwrap()
+        );
+
+        // Alpaca OCO pair: parent TP (`order_class="oco"`, `parent_order_id=None`, id="oco-P") +
+        // held child SL (`parent_order_id=Some("oco-P")`) dedup cleanly in BOTH orderings.
+        let oco_parent = OpenOrder {
+            broker_order_ref: "oco-P".into(),
+            client_order_id: "cid-oco-tp".into(),
+            symbol: "NVDA".into(),
+            asset_type: AssetType::Equity,
+            side: OrderSide::Sell,
+            order_type: OrderType::Limit,
+            quantity: FixedDecimal::from_i64(10).unwrap(),
+            filled_quantity: FixedDecimal::ZERO,
+            remaining_quantity: FixedDecimal::from_i64(10).unwrap(),
+            notional: None,
+            limit_price: Some(FixedDecimal::from_i64(150).unwrap()),
+            stop_price: None,
+            status: "new".into(),
+            order_class: Some("oco".into()),
+            time_in_force: Some("gtc".into()),
+            submitted_at_utc: None,
+            parent_order_id: None,
+        };
+        let oco_child = OpenOrder {
+            broker_order_ref: "oco-C".into(),
+            client_order_id: "cid-oco-sl".into(),
+            status: "held".into(),
+            order_type: OrderType::Stop,
+            limit_price: None,
+            stop_price: Some(FixedDecimal::from_i64(120).unwrap()),
+            parent_order_id: Some("oco-P".into()),
+            ..oco_parent.clone()
+        };
+        assert_eq!(
+            covered_exit_qty_deduped(&[oco_parent.clone(), oco_child.clone()], "NVDA", OrderSide::Sell),
+            FixedDecimal::from_i64(10).unwrap()
+        );
+        assert_eq!(
+            covered_exit_qty_deduped(&[oco_child, oco_parent], "NVDA", OrderSide::Sell),
+            FixedDecimal::from_i64(10).unwrap()
         );
     }
 }

@@ -15,7 +15,7 @@ use crate::broker::alpaca::{parse_occ_option_symbol_full, AlpacaBroker};
 use crate::broker::gateway::TradeGatewayBroker;
 use crate::broker::{
     AssetSpec, Broker, BrokerError, BrokerFill, DailyOrderStats, LiveQuote, MarketClock,
-    OpenOrder, OrderSubmission, ReplaceOrderRequest,
+    OpenOrder, OrderSubmission,
 };
 use crate::config::{AdapterKind, AgentConfig, BrokerKind, ConfigError, ExecutionEnv};
 use crate::decimal::{DecimalError, DecimalValue, FixedDecimal};
@@ -4620,11 +4620,7 @@ pub fn find_inflight_chain_blocker<'a>(
         return None;
     }
     let existing_compound = is_compound_exit_order_class(existing.order_class.as_deref());
-    let existing_parent = existing
-        .parent_order_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let existing_group = crate::risk::oco_group_id(existing);
     open_orders.iter().find(|other| {
         let other_ref = other.broker_order_ref.trim();
         if other_ref.is_empty()
@@ -4641,17 +4637,13 @@ pub fn find_inflight_chain_blocker<'a>(
         if !is_inflight {
             return false;
         }
-        let other_parent = other
-            .parent_order_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let other_group = crate::risk::oco_group_id(other);
         let same_leg_type = other.order_type == existing.order_type;
         let chain_linked = existing_compound
             || is_compound_exit_order_class(other.order_class.as_deref())
-            || existing_parent.is_some_and(|p| p == other_ref)
-            || other_parent
-                .is_some_and(|p| p == existing_ref || existing_parent.is_some_and(|ep| ep == p));
+            || existing_group.is_some_and(|g| g == other_ref)
+            || other_group
+                .is_some_and(|g| g == existing_ref || existing_group.is_some_and(|eg| eg == g));
         same_leg_type || chain_linked
     })
 }
@@ -4887,13 +4879,13 @@ pub async fn execute_order_adjustments_with_policy(
                     );
                     continue;
                 }
-                let replace_req = ReplaceOrderRequest {
-                    quantity: adj.new_quantity,
-                    limit_price: adj.new_limit_price,
-                    stop_price: adj.new_stop_price,
-                    stop_limit_price: adj.new_stop_limit_price,
-                    ..Default::default()
-                };
+                let replace_req = crate::cycle_guards::build_replace_order_request(
+                    existing,
+                    adj.new_quantity,
+                    adj.new_limit_price,
+                    adj.new_stop_price,
+                    adj.new_stop_limit_price,
+                );
                 match broker.replace_order(oid, &replace_req).await {
                     Ok(replaced) => {
                         adjusted_count += 1;
@@ -5433,6 +5425,23 @@ async fn reconcile_open_orders(
     // Include agent-managed exit orders (`exit_*` client_order_id, tracked PendingExitPlan exit IDs,
     // and bracket child legs parented to tracked agent entries) so cancel-before-close works cleanly
     // while strictly preserving human/manual foreign orders.
+    let mut agent_oco_groups: HashSet<&str> = HashSet::new();
+    let is_direct_agent_owned = |open: &OpenOrder| -> bool {
+        (!agent_order_prefix.is_empty() && open.client_order_id.starts_with(agent_order_prefix))
+            || open.client_order_id.starts_with("exit_")
+            || tracked_exit_order_ids.contains(&open.broker_order_ref)
+            || crate::risk::oco_group_id(open).is_some_and(|gid| {
+                tracked_exit_order_ids.contains(gid) || tracked_entry_order_ids.contains(gid)
+            })
+    };
+    for open in open_orders {
+        if is_direct_agent_owned(open) {
+            if let Some(gid) = crate::risk::oco_group_id(open) {
+                agent_oco_groups.insert(gid);
+            }
+        }
+    }
+
     let mut agent_open_by_sym: BTreeMap<String, Vec<&OpenOrder>> = BTreeMap::new();
     let mut foreign_open_by_sym: BTreeMap<String, Vec<&OpenOrder>> = BTreeMap::new();
     for open in open_orders {
@@ -5440,14 +5449,8 @@ async fn reconcile_open_orders(
         if sym.is_empty() {
             continue;
         }
-        let is_agent_owned = (!agent_order_prefix.is_empty()
-            && open.client_order_id.starts_with(agent_order_prefix))
-            || open.client_order_id.starts_with("exit_")
-            || tracked_exit_order_ids.contains(&open.broker_order_ref)
-            || open
-                .parent_order_id
-                .as_deref()
-                .is_some_and(|pid| tracked_entry_order_ids.contains(pid));
+        let is_agent_owned = is_direct_agent_owned(open)
+            || crate::risk::oco_group_id(open).is_some_and(|gid| agent_oco_groups.contains(gid));
         if is_agent_owned {
             agent_open_by_sym.entry(sym).or_default().push(open);
         } else {
@@ -9064,5 +9067,131 @@ mod tests {
         assert!(!bundled_semver_is_newer("1.4.0", "1.4.0"));
         assert!(!bundled_semver_is_newer("1.3.0", "1.4.0"));
         assert!(!bundled_semver_is_newer("1.4.0-rc1", "1.3.0"));
+    }
+
+    #[tokio::test]
+    async fn reconcile_open_orders_preserves_alpaca_oco_parent_and_held_child_order_independent() {
+        let fd = |s: &str| FixedDecimal::from_str_exact(s).unwrap();
+        let broker = crate::broker::gateway::TradeGatewayBroker::new(
+            "http://127.0.0.1:1".to_string(),
+            Some("loopback-oco-tok".to_string()),
+            crate::config::ExecutionEnv::Paper,
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        let mut pre_snapshot = AccountSnapshot {
+            equity_nav: fd("50000"),
+            cash: fd("49000"),
+            buying_power: fd("49000"),
+            last_equity: fd("50000"),
+            as_of_utc: Utc::now().to_rfc3339(),
+            positions: vec![crate::risk::PositionSnapshot {
+                symbol: "BB".to_string(),
+                asset_type: AssetType::Equity,
+                quantity: fd("10"),
+                avg_cost: fd("100"),
+                mark_price: fd("102"),
+                market_value: fd("1020"),
+                unrealized_pnl: fd("20"),
+                option_type: None,
+                strike: None,
+                expiration: None,
+            }],
+            ..Default::default()
+        };
+        let parent_tp = OpenOrder {
+            broker_order_ref: "bb-oco-P".to_string(),
+            client_order_id: "exit_bb_tp".to_string(),
+            symbol: "BB".to_string(),
+            asset_type: AssetType::Equity,
+            side: OrderSide::Sell,
+            order_type: crate::risk::OrderType::Limit,
+            quantity: fd("10"),
+            filled_quantity: FixedDecimal::ZERO,
+            remaining_quantity: fd("10"),
+            notional: None,
+            limit_price: Some(fd("130")),
+            stop_price: None,
+            status: "new".to_string(),
+            order_class: Some("oco".to_string()),
+            time_in_force: Some("gtc".to_string()),
+            submitted_at_utc: None,
+            parent_order_id: None,
+        };
+        let held_child_sl = OpenOrder {
+            broker_order_ref: "bb-oco-C".to_string(),
+            client_order_id: "alpaca-auto-child".to_string(),
+            symbol: "BB".to_string(),
+            asset_type: AssetType::Equity,
+            side: OrderSide::Sell,
+            order_type: crate::risk::OrderType::StopLimit,
+            quantity: fd("10"),
+            filled_quantity: FixedDecimal::ZERO,
+            remaining_quantity: fd("10"),
+            notional: None,
+            limit_price: Some(fd("94")),
+            stop_price: Some(fd("95")),
+            status: "held".to_string(),
+            order_class: None,
+            time_in_force: Some("gtc".to_string()),
+            submitted_at_utc: None,
+            parent_order_id: Some("bb-oco-P".to_string()),
+        };
+        let addon_buy = OrderIntent {
+            client_order_id: "qv-ag-bb-add".to_string(),
+            symbol: "BB".to_string(),
+            asset_type: AssetType::Equity,
+            side: OrderSide::Buy,
+            order_type: crate::risk::OrderType::Limit,
+            quantity: fd("5"),
+            limit_price: Some(fd("102")),
+            stop_price: None,
+            option_type: None,
+            strike: None,
+            expiration: None,
+            position_intent: None,
+            extended_hours: false,
+            time_in_force: Some("day".to_string()),
+            order_class: Some(crate::risk::OrderClass::Simple),
+            take_profit_price: Some(fd("132")),
+            stop_loss_price: Some(fd("82")),
+            stop_loss_limit_price: None,
+            rationale: "add on above stop".to_string(),
+        };
+        let spot_prices = BTreeMap::from([("BB".to_string(), fd("102"))]);
+        let risk_policy = RiskPolicy::default();
+        let ledger = crate::state::FundingPerformanceLedger::default();
+        let risk_ctx = RiskEvalContext::default();
+        let tracked_exit_ids = HashSet::from(["bb-oco-P".to_string()]);
+
+        for open_orders in [
+            vec![parent_tp.clone(), held_child_sl.clone()],
+            vec![held_child_sl.clone(), parent_tp.clone()],
+        ] {
+            let mut rejected = Vec::new();
+            let rec = reconcile_open_orders(
+                &broker,
+                &risk_policy,
+                &mut pre_snapshot,
+                &ledger,
+                FixedDecimal::ZERO,
+                &spot_prices,
+                &open_orders,
+                "qv-ag-",
+                &tracked_exit_ids,
+                &HashSet::new(),
+                vec![addon_buy.clone()],
+                &mut rejected,
+                &risk_ctx,
+                false,
+            )
+            .await
+            .unwrap();
+            assert!(rejected.is_empty(), "unexpected rejections: {:?}", rejected);
+            assert_eq!(rec.orders_cancelled, 0);
+            assert_eq!(rec.orders_to_submit.len(), 1);
+        }
     }
 }

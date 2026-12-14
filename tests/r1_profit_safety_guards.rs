@@ -7,8 +7,9 @@ use quant_agent::config::RiskOverrides;
 use quant_agent::decimal::FixedDecimal;
 use quant_agent::permission::{MarketSession, ScheduleMode};
 use quant_agent::risk::{
-    evaluate_order_batch_with_context, AccountSnapshot, AssetType, OrderClass, OrderIntent,
-    OrderSide, OrderType, PositionIntentKind, PositionSnapshot, RiskEvalContext, RiskPolicy,
+    compute_current_invested_usd, evaluate_order_batch_with_context, oco_group_id, AccountSnapshot,
+    AssetType, OrderClass, OrderIntent, OrderSide, OrderType, PositionIntentKind, PositionSnapshot,
+    RiskEvalContext, RiskPolicy,
 };
 use quant_agent::templates::{get_bundled_template, TemplateRiskProfile};
 use std::collections::BTreeMap;
@@ -472,4 +473,188 @@ fn buy_gross_leverage_stale_quote_future_skew_and_option_level_enforced() {
             .len(),
         1
     );
+}
+
+#[test]
+fn alpaca_oco_parent_none_and_oco_seen_max_prevent_phantom_invested_inflation() {
+    let (now, clock) = rth_clock();
+    let mut snap = AccountSnapshot {
+        equity_nav: fd("10000"),
+        cash: fd("9000"),
+        buying_power: fd("9000"),
+        non_marginable_buying_power: Some(fd("9000")),
+        positions: vec![sample_pos("AAPL", "10", "100", "100")],
+        ..Default::default()
+    };
+    snap.positions[0].market_value = fd("1000");
+
+    let parent_tp = OpenOrder {
+        broker_order_ref: "oco-P".into(),
+        client_order_id: "exit_tp_P".into(),
+        symbol: "AAPL".into(),
+        asset_type: AssetType::Equity,
+        side: OrderSide::Sell,
+        order_type: OrderType::Limit,
+        quantity: fd("10"),
+        filled_quantity: FixedDecimal::ZERO,
+        remaining_quantity: fd("10"),
+        notional: None,
+        limit_price: Some(fd("120")),
+        stop_price: None,
+        status: "new".into(),
+        order_class: Some("oco".into()),
+        time_in_force: Some("gtc".into()),
+        submitted_at_utc: None,
+        parent_order_id: None,
+    };
+    let held_child_sl = OpenOrder {
+        broker_order_ref: "oco-C".into(),
+        client_order_id: "exit_sl_C".into(),
+        symbol: "AAPL".into(),
+        asset_type: AssetType::Equity,
+        side: OrderSide::Sell,
+        order_type: OrderType::Stop,
+        quantity: fd("10"),
+        filled_quantity: FixedDecimal::ZERO,
+        remaining_quantity: fd("10"),
+        notional: None,
+        limit_price: None,
+        stop_price: Some(fd("90")),
+        status: "held".into(),
+        order_class: Some("oco".into()),
+        time_in_force: Some("gtc".into()),
+        submitted_at_utc: None,
+        parent_order_id: Some("oco-P".into()),
+    };
+    let bracket_entry = OpenOrder {
+        broker_order_ref: "brk-E".into(),
+        client_order_id: "ent-brk".into(),
+        symbol: "AAPL".into(),
+        asset_type: AssetType::Equity,
+        side: OrderSide::Buy,
+        order_type: OrderType::Limit,
+        quantity: fd("5"),
+        filled_quantity: FixedDecimal::ZERO,
+        remaining_quantity: fd("5"),
+        notional: None,
+        limit_price: Some(fd("100")),
+        stop_price: None,
+        status: "new".into(),
+        order_class: Some("bracket".into()),
+        time_in_force: Some("gtc".into()),
+        submitted_at_utc: None,
+        parent_order_id: None,
+    };
+    assert_eq!(oco_group_id(&parent_tp), Some("oco-P"));
+    assert_eq!(oco_group_id(&held_child_sl), Some("oco-P"));
+    assert_eq!(oco_group_id(&bracket_entry), None);
+
+    let spots = BTreeMap::from([("AAPL".into(), fd("100")), ("NVDA".into(), fd("50"))]);
+    let quotes = BTreeMap::from([
+        ("AAPL".into(), fresh_quote("AAPL", "99.95", "100.05", now)),
+        ("NVDA".into(), fresh_quote("NVDA", "49.95", "50.05", now)),
+    ]);
+    let specs = BTreeMap::from([
+        ("AAPL".into(), active_spec("AAPL")),
+        ("NVDA".into(), active_spec("NVDA")),
+    ]);
+
+    for pair in [
+        vec![parent_tp.clone(), held_child_sl.clone()],
+        vec![held_child_sl.clone(), parent_tp.clone()],
+    ] {
+        assert_eq!(
+            compute_current_invested_usd(&snap, &pair, &spots).unwrap(),
+            fd("1000"),
+            "Alpaca OCO parent+held child must not inflate invested USD"
+        );
+    }
+
+    // [Simple SELL 5, Oco TP SELL 10, Oco SL SELL 10] on Long 10:
+    // total closing = 10, net opening short = 5 ($500), total invested = $1500 (never $2000!).
+    let simple_sell_5 = OpenOrder {
+        broker_order_ref: "simple-5".into(),
+        client_order_id: "sell-5".into(),
+        symbol: "AAPL".into(),
+        asset_type: AssetType::Equity,
+        side: OrderSide::Sell,
+        order_type: OrderType::Limit,
+        quantity: fd("5"),
+        filled_quantity: FixedDecimal::ZERO,
+        remaining_quantity: fd("5"),
+        notional: None,
+        limit_price: Some(fd("100")),
+        stop_price: None,
+        status: "new".into(),
+        order_class: Some("simple".into()),
+        time_in_force: Some("day".into()),
+        submitted_at_utc: None,
+        parent_order_id: None,
+    };
+    let tp_100 = OpenOrder {
+        limit_price: Some(fd("100")),
+        ..parent_tp.clone()
+    };
+    let sl_100 = OpenOrder {
+        stop_price: Some(fd("100")),
+        ..held_child_sl.clone()
+    };
+
+    let policy = RiskPolicy {
+        require_bracket_on_entry: false,
+        target_invested_cap_usd: Some(fd("1600")),
+        max_single_position_pct: fd("0.25"),
+        allow_short: true,
+        ..Default::default()
+    };
+
+    let buy_nvda_50 = OrderIntent {
+        client_order_id: "buy-nvda-1".into(),
+        symbol: "NVDA".into(),
+        asset_type: AssetType::Equity,
+        side: OrderSide::Buy,
+        order_type: OrderType::Limit,
+        quantity: fd("1"),
+        limit_price: Some(fd("50")),
+        stop_price: None,
+        option_type: None,
+        strike: None,
+        expiration: None,
+        position_intent: Some(PositionIntentKind::BuyToOpen),
+        extended_hours: false,
+        time_in_force: Some("day".into()),
+        order_class: Some(OrderClass::Simple),
+        take_profit_price: Some(fd("60")),
+        stop_loss_price: Some(fd("45")),
+        stop_loss_limit_price: None,
+        rationale: "Buy NVDA inside cap".into(),
+    };
+
+    for orders in [
+        vec![simple_sell_5.clone(), tp_100.clone(), sl_100.clone()],
+        vec![tp_100.clone(), sl_100.clone(), simple_sell_5.clone()],
+        vec![sl_100.clone(), simple_sell_5.clone(), tp_100.clone()],
+    ] {
+        assert_eq!(
+            compute_current_invested_usd(&snap, &orders, &spots).unwrap(),
+            fd("1500"),
+            "Simple 5 + OCO 10 pair on Long 10 must yield $1500 regardless of order"
+        );
+        let ctx = RiskEvalContext {
+            now_utc: now,
+            open_orders: &orders,
+            market_clock: Some(&clock),
+            asset_specs: &specs,
+            live_quotes: &quotes,
+            ..Default::default()
+        };
+        let eval = evaluate_order_batch_with_context(
+            &policy,
+            &snap,
+            &spots,
+            vec![buy_nvda_50.clone()],
+            &ctx,
+        );
+        assert_eq!(eval.approved.len(), 1, "rejected: {:?}", eval.rejected);
+    }
 }

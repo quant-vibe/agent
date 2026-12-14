@@ -599,6 +599,28 @@ fn consume_free_long_shares(
         .map_err(|_| "covered-call share accounting overflow".to_string())
 }
 
+/// Returns the canonical OCO/bracket group identifier for `order` (order-independent across
+/// Alpaca parent/child orderings): trimmed non-empty `parent_order_id`, else `broker_order_ref`
+/// when `order_class` is `oco`. Never groups a `bracket`/`oto` parent entry with its children.
+pub fn oco_group_id(order: &OpenOrder) -> Option<&str> {
+    if let Some(pid) = order
+        .parent_order_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(pid);
+    }
+    if order
+        .order_class
+        .as_deref()
+        .is_some_and(|c| c.trim().eq_ignore_ascii_case("oco"))
+    {
+        return Some(order.broker_order_ref.trim()).filter(|s| !s.is_empty());
+    }
+    None
+}
+
 /// Computes total deployed capital in fixed-point USD across open positions (long market value,
 /// short non-option gross notional, and uncovered short-option collateral without double-counting
 /// covered-call equity shares) plus pending opening-order exposure.
@@ -715,7 +737,7 @@ pub fn compute_current_invested_usd(
         }
     }
 
-    let mut oco_closed_max: BTreeMap<(String, String, u8), FixedDecimal> = BTreeMap::new();
+    let mut oco_seen_max: BTreeMap<(String, String, u8), FixedDecimal> = BTreeMap::new();
     for open in open_orders {
         if !open.remaining_quantity.is_positive() || is_terminal_open_order_status(&open.status) {
             continue;
@@ -725,22 +747,17 @@ pub fn compute_current_invested_usd(
             OrderSide::Buy => 0u8,
             OrderSide::Sell => 1u8,
         };
-        let parent_key = open
-            .parent_order_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|pid| (pid.to_string(), open_sym.clone(), side_disc));
-        let prev_oco_covered = parent_key
+        let group_key = oco_group_id(open).map(|gid| (gid.to_string(), open_sym.clone(), side_disc));
+        let prev_oco_seen = group_key
             .as_ref()
-            .and_then(|k| oco_closed_max.get(k).copied())
+            .and_then(|k| oco_seen_max.get(k).copied())
             .unwrap_or(FixedDecimal::ZERO);
-        let opening_qty = if open.remaining_quantity <= prev_oco_covered {
+        let opening_qty = if open.remaining_quantity <= prev_oco_seen {
             FixedDecimal::ZERO
         } else {
             let incremental = open
                 .remaining_quantity
-                .checked_sub(prev_oco_covered)
+                .checked_sub(prev_oco_seen)
                 .unwrap_or(open.remaining_quantity);
             let held = held_qty_by_sym
                 .entry(open_sym.clone())
@@ -759,13 +776,8 @@ pub fn compute_current_invested_usd(
                 }
                 _ => FixedDecimal::ZERO,
             };
-            if let Some(k) = parent_key {
-                oco_closed_max.insert(
-                    k,
-                    prev_oco_covered
-                        .checked_add(newly_closed)
-                        .unwrap_or(prev_oco_covered),
-                );
+            if let Some(k) = group_key {
+                oco_seen_max.insert(k, open.remaining_quantity);
             }
             incremental
                 .checked_sub(newly_closed)
@@ -1975,7 +1987,7 @@ pub fn evaluate_order_batch_with_context(
             *e = e.checked_add(abs_q).unwrap_or(*e);
             acc
         });
-    let mut oco_closed_max: BTreeMap<(String, String, u8), FixedDecimal> = BTreeMap::new();
+    let mut oco_seen_max: BTreeMap<(String, String, u8), FixedDecimal> = BTreeMap::new();
     let mut foreign_open_buy_notional = FixedDecimal::ZERO;
     let mut agent_open_buy_by_sym: BTreeMap<String, FixedDecimal> = BTreeMap::new();
     let mut agent_open_opening_mv_by_sym: BTreeMap<String, FixedDecimal> = BTreeMap::new();
@@ -2039,15 +2051,10 @@ pub fn evaluate_order_batch_with_context(
             OrderSide::Buy => 0u8,
             OrderSide::Sell => 1u8,
         };
-        let parent_key = open
-            .parent_order_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|pid| (pid.to_string(), open_sym.clone(), side_disc));
-        let prev_oco_covered = parent_key
+        let group_key = oco_group_id(open).map(|gid| (gid.to_string(), open_sym.clone(), side_disc));
+        let prev_oco_seen = group_key
             .as_ref()
-            .and_then(|k| oco_closed_max.get(k).copied())
+            .and_then(|k| oco_seen_max.get(k).copied())
             .unwrap_or(FixedDecimal::ZERO);
 
         if open.side == OrderSide::Buy {
@@ -2072,29 +2079,26 @@ pub fn evaluate_order_batch_with_context(
                         .unwrap_or(foreign_open_buy_notional);
                 }
                 if open.remaining_quantity.is_positive() {
-                    let (closed_sh, open_part) = if open.remaining_quantity <= prev_oco_covered {
+                    let (closed_sh, open_part) = if open.remaining_quantity <= prev_oco_seen {
                         (FixedDecimal::ZERO, FixedDecimal::ZERO)
                     } else {
                         let incremental = open
                             .remaining_quantity
-                            .checked_sub(prev_oco_covered)
+                            .checked_sub(prev_oco_seen)
                             .unwrap_or(open.remaining_quantity);
                         let rem_sh = remaining_short_by_sym
                             .entry(open_sym.clone())
                             .or_insert(FixedDecimal::ZERO);
                         let closed = (*rem_sh).min(incremental);
                         *rem_sh = rem_sh.checked_sub(closed).unwrap_or(FixedDecimal::ZERO);
-                        if let Some(k) = parent_key {
-                            oco_closed_max.insert(
-                                k,
-                                prev_oco_covered.checked_add(closed).unwrap_or(prev_oco_covered),
-                            );
+                        if let Some(k) = group_key {
+                            oco_seen_max.insert(k, open.remaining_quantity);
                         }
                         let part = incremental.checked_sub(closed).unwrap_or(FixedDecimal::ZERO);
                         (closed, part)
                     };
                     if open_part.is_positive() {
-                        let open_part_notional = if closed_sh.is_zero() && prev_oco_covered.is_zero() {
+                        let open_part_notional = if closed_sh.is_zero() && prev_oco_seen.is_zero() {
                             Some(n)
                         } else {
                             let px = open
@@ -2145,23 +2149,20 @@ pub fn evaluate_order_batch_with_context(
                 }
             }
         } else if open.side == OrderSide::Sell && open.remaining_quantity.is_positive() {
-            let (closed, opening_qty) = if open.remaining_quantity <= prev_oco_covered {
+            let (closed, opening_qty) = if open.remaining_quantity <= prev_oco_seen {
                 (FixedDecimal::ZERO, FixedDecimal::ZERO)
             } else {
                 let incremental = open
                     .remaining_quantity
-                    .checked_sub(prev_oco_covered)
+                    .checked_sub(prev_oco_seen)
                     .unwrap_or(open.remaining_quantity);
                 let rem_long = remaining_long_by_sym
                     .entry(open_sym.clone())
                     .or_insert(FixedDecimal::ZERO);
                 let closed = (*rem_long).min(incremental);
                 *rem_long = rem_long.checked_sub(closed).unwrap_or(FixedDecimal::ZERO);
-                if let Some(k) = parent_key {
-                    oco_closed_max.insert(
-                        k,
-                        prev_oco_covered.checked_add(closed).unwrap_or(prev_oco_covered),
-                    );
+                if let Some(k) = group_key {
+                    oco_seen_max.insert(k, open.remaining_quantity);
                 }
                 let part = incremental
                     .checked_sub(closed)

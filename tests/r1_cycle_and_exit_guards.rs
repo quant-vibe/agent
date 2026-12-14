@@ -675,3 +675,116 @@ async fn closed_session_llm_gate_skips_adapter_decide_and_completes_cycle() {
     assert_eq!(summary.orders_approved, 0);
     server.abort();
 }
+
+#[test]
+fn oco_parent_child_sibling_bounds_preserve_and_replace_omits_unchanged_qty() {
+    let pos = PositionSnapshot {
+        symbol: "BB".into(),
+        asset_type: AssetType::Equity,
+        quantity: fd("10"),
+        avg_cost: fd("100"),
+        mark_price: fd("102"),
+        market_value: fd("1020"),
+        unrealized_pnl: fd("20"),
+        option_type: None,
+        strike: None,
+        expiration: None,
+    };
+    let parent_tp = OpenOrder {
+        broker_order_ref: "bb-oco-P".into(),
+        client_order_id: "exit_bb_tp".into(),
+        symbol: "BB".into(),
+        asset_type: AssetType::Equity,
+        side: OrderSide::Sell,
+        order_type: OrderType::Limit,
+        quantity: fd("10"),
+        filled_quantity: FixedDecimal::ZERO,
+        remaining_quantity: fd("10"),
+        notional: None,
+        limit_price: Some(fd("130")),
+        stop_price: None,
+        status: "new".into(),
+        order_class: Some("oco".into()),
+        time_in_force: Some("gtc".into()),
+        submitted_at_utc: None,
+        parent_order_id: None,
+    };
+    let held_child_sl = OpenOrder {
+        broker_order_ref: "bb-oco-C".into(),
+        client_order_id: "alpaca-child-sl".into(),
+        symbol: "BB".into(),
+        asset_type: AssetType::Equity,
+        side: OrderSide::Sell,
+        order_type: OrderType::Stop,
+        quantity: fd("10"),
+        filled_quantity: FixedDecimal::ZERO,
+        remaining_quantity: fd("10"),
+        notional: None,
+        limit_price: None,
+        stop_price: Some(fd("80")),
+        status: "held".into(),
+        order_class: None,
+        time_in_force: Some("gtc".into()),
+        submitted_at_utc: None,
+        parent_order_id: Some("bb-oco-P".into()),
+    };
+
+    let rt = AgentRuntimeState::default();
+    let lower_tp_adj = OrderAdjustment {
+        symbol: "BB".into(),
+        order_id: Some("bb-oco-P".into()),
+        new_quantity: Some(fd("10")),
+        new_limit_price: Some(fd("110")),
+        new_stop_price: None,
+        new_stop_limit_price: None,
+        rationale: "Lower TP below min R:R".into(),
+    };
+    for orders in [
+        vec![parent_tp.clone(), held_child_sl.clone()],
+        vec![held_child_sl.clone(), parent_tp.clone()],
+    ] {
+        // Without a PendingExitPlan, matching parent TP -> held child SL via oco_group_id must
+        // find SL=80 (R:R=(110-100)/(100-80)=0.5 < 1.5, degraded from 1.5) and reject!
+        assert!(validate_order_adjustment_risk_bounds(
+            "BB",
+            &pos,
+            &lower_tp_adj,
+            Some(&parent_tp),
+            &orders,
+            &rt,
+            fd("1.5"),
+        )
+        .is_err());
+    }
+
+    let tracked_exits = std::collections::HashSet::from(["bb-oco-P".to_string()]);
+    let opening_addon = OrderIntent {
+        client_order_id: "addon".into(),
+        symbol: "BB".into(),
+        asset_type: AssetType::Equity,
+        side: OrderSide::Buy,
+        order_type: OrderType::Limit,
+        quantity: fd("5"),
+        limit_price: Some(fd("102")),
+        stop_price: None,
+        option_type: None,
+        strike: None,
+        expiration: None,
+        position_intent: None,
+        extended_hours: false,
+        time_in_force: Some("day".into()),
+        order_class: Some(OrderClass::Simple),
+        take_profit_price: Some(fd("132")),
+        stop_loss_price: Some(fd("82")),
+        stop_loss_limit_price: None,
+        rationale: "Add on".into(),
+    };
+    assert!(should_preserve_agent_open_order(
+        &held_child_sl,
+        &[&opening_addon],
+        fd("10"),
+        &tracked_exits,
+        &std::collections::HashSet::new(),
+        true,
+    ));
+}

@@ -204,7 +204,7 @@ fn create_canary_skill_dir() -> (TempDir, PathBuf) {
 
 fn build_canary_cycle_context(adapter: AdapterKind, mode_label: &str) -> CycleContext {
     let body = format!(
-        "Read the installed `quant-e2e-probe` skill, call `ping_canary_quote` for NVDA, include BOTH `{CANARY_SKILL_TOKEN}` and the tool's returned `{CANARY_MCP_TOKEN}` token in `run_analysis.executive_summary` and `run_analysis.thinking_process`, and propose `\"orders\": []` (stand pat)."
+        "Read the installed `quant-e2e-probe` skill (`SKILL.md`) via read-only file tools (never shell commands like `find`, `ls`, or `cat`), call `ping_canary_quote` for NVDA, include BOTH `{CANARY_SKILL_TOKEN}` and the tool's returned `{CANARY_MCP_TOKEN}` token in `run_analysis.executive_summary` and `run_analysis.thinking_process`, and propose `\"orders\": []` (stand pat)."
     );
     CycleContext {
         run_id: format!("run-live-e2e-{mode_label}"),
@@ -403,11 +403,15 @@ async fn live_acp_swarm_adapter_calls_mcp_and_reads_skill() {
     };
     let _keep_dir = daemon_dir;
 
+    let swarm_model = std::env::var("SWARM_MODEL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let adapter = AgentSwarmAdapter::new(
         SwarmAdapterMode::Acp,
         swarm_endpoint,
         SwarmHarness::Acp,
-        None,
+        swarm_model,
         std::env::var("AGENT_SWARM_TOKEN").ok(),
     )
     .unwrap()

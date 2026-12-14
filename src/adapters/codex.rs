@@ -233,6 +233,13 @@ impl CodexCliAdapter {
 }
 
 pub fn build_codex_prompt(ctx: &CycleContext) -> Result<String, AdapterError> {
+    build_codex_prompt_with_tools(ctx, false)
+}
+
+pub(crate) fn build_codex_prompt_with_tools(
+    ctx: &CycleContext,
+    allow_tools: bool,
+) -> Result<String, AdapterError> {
     let compact_cards = compact_desk_cards_for_prompt(&ctx.desk_cards);
     let effective_buy_funds = ctx.effective_buy_funds_summary();
     let invested_cap = ctx.invested_cap_state();
@@ -324,9 +331,14 @@ pub fn build_codex_prompt(ctx: &CycleContext) -> Result<String, AdapterError> {
     )
     .map(|b| format!("{b}\n\n"))
     .unwrap_or_default();
+    let tool_appendix = if allow_tools {
+        crate::adapters::allow_tools_prompt_appendix(ctx)
+    } else {
+        String::new()
+    };
     Ok(format!(
         "You are running inside the local `quant-agent` zero-custody runtime.\n\
-         Read-only research tools: `quant-agent mcp-serve` (MCP server `quantvibe`), remote `quantvibe_platform` MCP (when configured), installed read-only agent skills, and web search for independent verification.\n\
+         Read-only research tools: `quant-agent mcp-serve` (MCP server `quantvibe`), remote `quantvibe_platform` MCP (when configured), installed read-only agent skills, and web search for independent verification.{tool_appendix}\n\
          Validate every cited metric within 1.0% of GroundTruthPacks for Dexter grounding and reply with ONLY the single strict JSON decision object.\n\
          Strategy template (`{}`):\n{}\n\n\
          {}\
@@ -692,7 +704,7 @@ impl DecisionAdapter for CodexCliAdapter {
             upsert_env(&mut sanitized, "OPENAI_BASE_URL", base_url.clone());
         }
 
-        let prompt = build_codex_prompt(ctx)?;
+        let prompt = build_codex_prompt_with_tools(ctx, !self.no_mcp)?;
 
         let quant_agent_cmd = resolve_quant_agent_bin();
         let mcp_cmd_cfg = format!(

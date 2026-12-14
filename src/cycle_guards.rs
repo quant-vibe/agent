@@ -99,7 +99,7 @@ pub fn validate_order_adjustment_risk_bounds(
 
     let is_stop_order =
         existing.is_some_and(|o| matches!(o.order_type, OrderType::Stop | OrderType::StopLimit));
-    let existing_parent = existing.and_then(|o| o.parent_order_id.as_deref());
+    let existing_group = existing.and_then(crate::risk::oco_group_id);
 
     let sibling_matching = |want_stop: bool| -> Option<&OpenOrder> {
         open_orders
@@ -113,9 +113,9 @@ pub fn validate_order_adjustment_risk_bounds(
                         == want_stop
             })
             .max_by_key(|o| {
-                let same_parent =
-                    existing_parent.is_some() && o.parent_order_id.as_deref() == existing_parent;
-                u8::from(same_parent)
+                let same_group =
+                    existing_group.is_some() && crate::risk::oco_group_id(o) == existing_group;
+                u8::from(same_group)
             })
     };
 
@@ -252,16 +252,15 @@ pub fn should_preserve_agent_open_order(
 
     let is_protective = open.client_order_id.starts_with("exit_")
         || tracked_exit_order_ids.contains(&open.broker_order_ref)
-        || open
-            .parent_order_id
-            .as_deref()
-            .is_some_and(|pid| tracked_entry_order_ids.contains(pid))
+        || crate::risk::oco_group_id(open).is_some_and(|gid| {
+            tracked_exit_order_ids.contains(gid) || tracked_entry_order_ids.contains(gid)
+        })
         || matches!(open.order_type, OrderType::Stop | OrderType::StopLimit)
         || open
             .order_class
             .as_deref()
             .is_some_and(|c| c.trim().eq_ignore_ascii_case("oco"));
-    let is_rth_bracket = open.parent_order_id.is_some()
+    let is_rth_bracket = crate::risk::oco_group_id(open).is_some()
         || open.order_class.as_deref().is_some_and(|c| {
             matches!(
                 c.trim().to_ascii_lowercase().as_str(),
@@ -283,4 +282,115 @@ pub fn should_preserve_agent_open_order(
         && sym_intents
             .iter()
             .all(|intent| open.side != intent.side && !open_crosses_opposite_intent(open, intent))
+}
+
+/// Builds a `ReplaceOrderRequest` that omits `quantity` (`None`) on `oco` / `bracket` orders
+/// (or parent-linked OCO/bracket child legs) when `new_quantity` matches the existing order's
+/// quantity, avoiding Alpaca `42210000 "qty cannot be changed for advanced orders"`.
+pub fn build_replace_order_request(
+    existing: &OpenOrder,
+    new_quantity: Option<FixedDecimal>,
+    limit_price: Option<FixedDecimal>,
+    stop_price: Option<FixedDecimal>,
+    stop_limit_price: Option<FixedDecimal>,
+) -> crate::broker::ReplaceOrderRequest {
+    let is_advanced_order = existing.order_class.as_deref().is_some_and(|c| {
+        let trimmed = c.trim();
+        trimmed.eq_ignore_ascii_case("oco") || trimmed.eq_ignore_ascii_case("bracket")
+    }) || crate::risk::oco_group_id(existing).is_some();
+    let effective_quantity = match new_quantity {
+        Some(qty)
+            if is_advanced_order
+                && (qty == existing.quantity || qty == existing.remaining_quantity) =>
+        {
+            None
+        }
+        other => other,
+    };
+    crate::broker::ReplaceOrderRequest {
+        quantity: effective_quantity,
+        limit_price,
+        stop_price,
+        stop_limit_price,
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fd(s: &str) -> FixedDecimal {
+        FixedDecimal::from_str_exact(s).unwrap()
+    }
+
+    #[test]
+    fn build_replace_order_request_omits_unchanged_qty_on_oco_and_bracket() {
+        let base = OpenOrder {
+            broker_order_ref: "bb-oco-P".into(),
+            client_order_id: "exit_bb_tp".into(),
+            symbol: "BB".into(),
+            asset_type: crate::risk::AssetType::Equity,
+            side: OrderSide::Sell,
+            order_type: OrderType::Limit,
+            quantity: fd("10"),
+            filled_quantity: FixedDecimal::ZERO,
+            remaining_quantity: fd("10"),
+            notional: None,
+            limit_price: Some(fd("130")),
+            stop_price: None,
+            status: "new".into(),
+            order_class: Some("oco".into()),
+            time_in_force: Some("gtc".into()),
+            submitted_at_utc: None,
+            parent_order_id: None,
+        };
+        let oco_parent =
+            build_replace_order_request(&base, Some(fd("10")), Some(fd("135")), None, None);
+        assert_eq!(oco_parent.quantity, None);
+        assert_eq!(oco_parent.limit_price, Some(fd("135")));
+
+        let oco_child = OpenOrder {
+            broker_order_ref: "bb-oco-C".into(),
+            order_type: OrderType::Stop,
+            limit_price: None,
+            stop_price: Some(fd("80")),
+            status: "held".into(),
+            order_class: None,
+            parent_order_id: Some("bb-oco-P".into()),
+            ..base.clone()
+        };
+        assert_eq!(
+            build_replace_order_request(&oco_child, Some(fd("10")), None, Some(fd("95")), None)
+                .quantity,
+            None
+        );
+
+        let bracket = OpenOrder {
+            order_class: Some("bracket".into()),
+            parent_order_id: Some("ent-1".into()),
+            ..base.clone()
+        };
+        assert_eq!(
+            build_replace_order_request(&bracket, Some(fd("10")), Some(fd("140")), None, None)
+                .quantity,
+            None
+        );
+        assert_eq!(
+            build_replace_order_request(&bracket, Some(fd("8")), Some(fd("140")), None, None)
+                .quantity,
+            Some(fd("8"))
+        );
+
+        let simple = OpenOrder {
+            order_class: Some("simple".into()),
+            parent_order_id: None,
+            ..base
+        };
+        assert_eq!(
+            build_replace_order_request(&simple, Some(fd("10")), Some(fd("140")), None, None)
+                .quantity,
+            Some(fd("10"))
+        );
+    }
 }
