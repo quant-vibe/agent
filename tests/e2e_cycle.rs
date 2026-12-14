@@ -947,6 +947,9 @@ impl DecisionAdapter for LeakySecretAdapter {
             run_analysis: analysis,
             cited_metrics: BTreeMap::new(),
             ground_truth_snapshot_id: "gt-nvda-001".into(),
+            tool_calls_count: 0,
+            tool_names: Vec::new(),
+            web_searches_count: 0,
         })
     }
 
@@ -1023,6 +1026,9 @@ impl DecisionAdapter for UngroundedAdapter {
             },
             cited_metrics: cited,
             ground_truth_snapshot_id: "gt-nvda-001".into(),
+            tool_calls_count: 0,
+            tool_names: Vec::new(),
+            web_searches_count: 0,
         })
     }
 
@@ -2002,6 +2008,9 @@ async fn alpaca_broker_mock_http_handles_filled_pending_rejected_occ_options_and
                 },
                 cited_metrics: cited,
                 ground_truth_snapshot_id: "gt-nvda-001".into(),
+                tool_calls_count: 0,
+                tool_names: Vec::new(),
+                web_searches_count: 0,
             })
         }
 
@@ -2092,6 +2101,9 @@ async fn dlp_blocks_secret_hidden_in_cited_metrics_before_any_post_or_broker_fil
                 },
                 cited_metrics: cited,
                 ground_truth_snapshot_id: "gt-nvda-001".into(),
+                tool_calls_count: 0,
+                tool_names: Vec::new(),
+                web_searches_count: 0,
             })
         }
 
@@ -2612,6 +2624,9 @@ async fn telemetry_cited_metrics_strips_accounting_fields_and_fetches_traded_sym
                 },
                 cited_metrics: cited,
                 ground_truth_snapshot_id: "gt-spy-001".to_string(),
+                tool_calls_count: 0,
+                tool_names: Vec::new(),
+                web_searches_count: 0,
             })
         }
 
@@ -2983,6 +2998,9 @@ async fn bug2_regression_reconcile_open_orders_cancels_conflicting_40310000_and_
                 },
                 cited_metrics: cited,
                 ground_truth_snapshot_id: "gt-shy-001".into(),
+                tool_calls_count: 0,
+                tool_names: Vec::new(),
+                web_searches_count: 0,
             })
         }
 
@@ -3108,6 +3126,9 @@ async fn bug2_regression_reconcile_open_orders_cancels_conflicting_40310000_and_
                 },
                 cited_metrics: cited,
                 ground_truth_snapshot_id: "gt-shy-001".into(),
+                tool_calls_count: 0,
+                tool_names: Vec::new(),
+                web_searches_count: 0,
             })
         }
 
@@ -3211,6 +3232,9 @@ async fn bug3_regression_delayed_alpaca_fills_sync_idempotently_with_zero_secret
                 },
                 cited_metrics: BTreeMap::new(),
                 ground_truth_snapshot_id: "gt-shy-001".into(),
+                tool_calls_count: 0,
+                tool_names: Vec::new(),
+                web_searches_count: 0,
             })
         }
 
@@ -3412,6 +3436,9 @@ async fn p0_1_foreign_manual_stop_loss_is_never_cancelled_and_conflicts_fail_clo
                 },
                 cited_metrics: cited,
                 ground_truth_snapshot_id: "gt-aapl-001".into(),
+                tool_calls_count: 0,
+                tool_names: Vec::new(),
+                web_searches_count: 0,
             })
         }
         fn name(&self) -> &'static str {
@@ -3511,6 +3538,9 @@ async fn p0_2_cancel_vs_fill_race_204_422_and_503_poll_all_fail_closed() {
                 },
                 cited_metrics: cited,
                 ground_truth_snapshot_id: "gt-nvda-001".into(),
+                tool_calls_count: 0,
+                tool_names: Vec::new(),
+                web_searches_count: 0,
             })
         }
         fn name(&self) -> &'static str {
@@ -3705,6 +3735,9 @@ async fn p0_6_dexter_blocks_empty_unknown_expired_and_nan_cited_metrics_e2e() {
                 },
                 cited_metrics: self.cited.clone(),
                 ground_truth_snapshot_id: "gt-nvda-001".into(),
+                tool_calls_count: 0,
+                tool_names: Vec::new(),
+                web_searches_count: 0,
             })
         }
         fn name(&self) -> &'static str {
@@ -3874,6 +3907,9 @@ async fn p0_9_p0_10_p0_11_live_account_health_clock_asset_preflight_and_kill_swi
                 },
                 cited_metrics: cited,
                 ground_truth_snapshot_id: ctx.primary_ground_truth_snapshot_id(),
+                tool_calls_count: 0,
+                tool_names: Vec::new(),
+                web_searches_count: 0,
             })
         }
         fn name(&self) -> &'static str {
@@ -4410,6 +4446,9 @@ async fn p1_1_p1_4_p1_5_p1_7_partial_fill_canceled_fill_dlp_40char_template_clam
                 },
                 cited_metrics: BTreeMap::new(),
                 ground_truth_snapshot_id: "gt-nvda-001".into(),
+                tool_calls_count: 0,
+                tool_names: Vec::new(),
+                web_searches_count: 0,
             })
         }
         fn name(&self) -> &'static str {
@@ -4527,6 +4566,9 @@ async fn turbo_mode_off_limited_full_auto_demote_expiry_and_deny_e2e() {
                 },
                 cited_metrics: cited,
                 ground_truth_snapshot_id: ctx.primary_ground_truth_snapshot_id(),
+                tool_calls_count: 0,
+                tool_names: Vec::new(),
+                web_searches_count: 0,
             })
         }
         fn name(&self) -> &'static str {
@@ -4931,6 +4973,9 @@ async fn permission_feedback_bounded_adaptation_anti_smurfing_and_anti_convictio
                 },
                 cited_metrics: cited,
                 ground_truth_snapshot_id: ctx.primary_ground_truth_snapshot_id(),
+                tool_calls_count: 0,
+                tool_names: Vec::new(),
+                web_searches_count: 0,
             })
         }
         fn name(&self) -> &'static str {
@@ -5007,6 +5052,9 @@ async fn permission_feedback_bounded_adaptation_anti_smurfing_and_anti_convictio
                 },
                 cited_metrics: cited,
                 ground_truth_snapshot_id: ctx.primary_ground_truth_snapshot_id(),
+                tool_calls_count: 0,
+                tool_names: Vec::new(),
+                web_searches_count: 0,
             })
         }
         fn name(&self) -> &'static str {
@@ -5079,6 +5127,9 @@ async fn permission_feedback_bounded_adaptation_anti_smurfing_and_anti_convictio
                 },
                 cited_metrics: cited,
                 ground_truth_snapshot_id: ctx.primary_ground_truth_snapshot_id(),
+                tool_calls_count: 0,
+                tool_names: Vec::new(),
+                web_searches_count: 0,
             })
         }
         fn name(&self) -> &'static str {
@@ -5164,6 +5215,9 @@ async fn permission_feedback_bounded_adaptation_anti_smurfing_and_anti_convictio
                 },
                 cited_metrics: cited,
                 ground_truth_snapshot_id: ctx.primary_ground_truth_snapshot_id(),
+                tool_calls_count: 0,
+                tool_names: Vec::new(),
+                web_searches_count: 0,
             })
         }
         fn name(&self) -> &'static str {
@@ -5722,6 +5776,9 @@ async fn start_mock_agent_swarm_server(
                                     auth_slot: None,
                                     loss_report: None,
                                     last_event_seq: 3,
+                                    tool_calls_count: 0,
+                                    tool_names: Vec::new(),
+                                    web_searches_count: 0,
                                 }),
                                 error: None,
                             }

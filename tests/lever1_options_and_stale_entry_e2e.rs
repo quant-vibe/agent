@@ -446,6 +446,9 @@ async fn e2e_discover_50_focus_watchlist_query_params_and_prompt_context() {
             run_analysis: AutoTradeRunAnalysisProto::default(),
             cited_metrics: BTreeMap::new(),
             ground_truth_snapshot_id: ctx.primary_ground_truth_snapshot_id(),
+            tool_calls_count: 0,
+            tool_names: Vec::new(),
+            web_searches_count: 0,
         }),
     };
 
@@ -709,6 +712,9 @@ async fn e2e_options_prehydration_prompt_adapters_dexter_grounding_and_graceful_
                 },
                 cited_metrics: cited,
                 ground_truth_snapshot_id: ctx.primary_ground_truth_snapshot_id(),
+                tool_calls_count: 0,
+                tool_names: Vec::new(),
+                web_searches_count: 0,
             }
         }),
     };
@@ -827,6 +833,9 @@ async fn e2e_options_prehydration_prompt_adapters_dexter_grounding_and_graceful_
                 run_analysis: AutoTradeRunAnalysisProto::default(),
                 cited_metrics: cited,
                 ground_truth_snapshot_id: ctx.primary_ground_truth_snapshot_id(),
+                tool_calls_count: 0,
+                tool_names: Vec::new(),
+                web_searches_count: 0,
             }
         }),
     };
@@ -882,6 +891,9 @@ async fn e2e_options_prehydration_prompt_adapters_dexter_grounding_and_graceful_
                 run_analysis: AutoTradeRunAnalysisProto::default(),
                 cited_metrics: cited,
                 ground_truth_snapshot_id: ctx.primary_ground_truth_snapshot_id(),
+                tool_calls_count: 0,
+                tool_names: Vec::new(),
+                web_searches_count: 0,
             }
         }),
     };
@@ -1012,6 +1024,9 @@ async fn e2e_stage_a_buy_funds_cap_surfaces_binding_nmbp_and_enforces_insufficie
                 run_analysis: AutoTradeRunAnalysisProto::default(),
                 cited_metrics: cited,
                 ground_truth_snapshot_id: ctx.primary_ground_truth_snapshot_id(),
+                tool_calls_count: 0,
+                tool_names: Vec::new(),
+                web_searches_count: 0,
             }
         }),
     };
@@ -1084,6 +1099,9 @@ async fn e2e_stage_a_buy_funds_cap_surfaces_binding_nmbp_and_enforces_insufficie
                 run_analysis: AutoTradeRunAnalysisProto::default(),
                 cited_metrics: cited,
                 ground_truth_snapshot_id: ctx.primary_ground_truth_snapshot_id(),
+                tool_calls_count: 0,
+                tool_names: Vec::new(),
+                web_searches_count: 0,
             }
         }),
     };
@@ -1171,6 +1189,9 @@ async fn e2e_options_prehydration_402_records_subscription_warning_and_short_cir
             run_analysis: AutoTradeRunAnalysisProto::default(),
             cited_metrics: BTreeMap::new(),
             ground_truth_snapshot_id: ctx.primary_ground_truth_snapshot_id(),
+            tool_calls_count: 0,
+            tool_names: Vec::new(),
+            web_searches_count: 0,
         }),
     };
 
@@ -1445,6 +1466,9 @@ async fn e2e_stale_opening_entry_limit_cleanup_cancels_stale_and_preserves_exits
             run_analysis: AutoTradeRunAnalysisProto::default(),
             cited_metrics: BTreeMap::new(),
             ground_truth_snapshot_id: ctx.primary_ground_truth_snapshot_id(),
+            tool_calls_count: 0,
+            tool_names: Vec::new(),
+            web_searches_count: 0,
         }),
     };
 
@@ -1510,6 +1534,9 @@ async fn e2e_stale_opening_entry_limit_cleanup_cancels_stale_and_preserves_exits
                 run_analysis: AutoTradeRunAnalysisProto::default(),
                 cited_metrics: cited,
                 ground_truth_snapshot_id: ctx.primary_ground_truth_snapshot_id(),
+                tool_calls_count: 0,
+                tool_names: Vec::new(),
+                web_searches_count: 0,
             }
         }),
     };

@@ -1214,6 +1214,9 @@ async fn run_daemon_loop(
                             delayed_fills = summary.delayed_fills_synced,
                             dexter_passed = summary.dexter_report.passed,
                             grounding_score = summary.dexter_report.grounding_score,
+                            tool_calls_count = summary.tool_calls_count,
+                            tool_names = ?summary.tool_names,
+                            web_searches_count = summary.web_searches_count,
                             equity_nav = %summary.post_trade_snapshot.equity_nav,
                             realized_pnl = %summary.post_trade_snapshot.realized_pnl,
                             "completed daemon cycle"

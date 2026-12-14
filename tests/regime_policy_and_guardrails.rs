@@ -1350,6 +1350,9 @@ async fn market_cycle_fetch_ground_truth_503_blocking_and_template_version_pinni
             run_analysis: AutoTradeRunAnalysisProto::default(),
             cited_metrics: BTreeMap::new(),
             ground_truth_snapshot_id: String::new(),
+            tool_calls_count: 0,
+            tool_names: Vec::new(),
+            web_searches_count: 0,
         },
         captured: Arc::clone(&captured_ok),
     };
@@ -1402,6 +1405,9 @@ async fn market_cycle_fetch_ground_truth_503_blocking_and_template_version_pinni
                 ("AAPL.spot_price".into(), 200.0),
             ]),
             ground_truth_snapshot_id: String::new(),
+            tool_calls_count: 0,
+            tool_names: Vec::new(),
+            web_searches_count: 0,
         },
         captured: Arc::clone(&captured_503),
     };
@@ -1440,6 +1446,9 @@ async fn market_cycle_fetch_ground_truth_503_blocking_and_template_version_pinni
             run_analysis: AutoTradeRunAnalysisProto::default(),
             cited_metrics: BTreeMap::from([("NVDA.spot_price".into(), 100.0)]),
             ground_truth_snapshot_id: String::new(),
+            tool_calls_count: 0,
+            tool_names: Vec::new(),
+            web_searches_count: 0,
         },
         captured: Arc::new(Mutex::new(None)),
     };

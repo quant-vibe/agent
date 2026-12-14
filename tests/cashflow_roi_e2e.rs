@@ -207,6 +207,9 @@ impl DecisionAdapter for StandPatAdapter {
             orders: Vec::new(),
             order_adjustments: Vec::new(),
             run_analysis: AutoTradeRunAnalysisProto::default(),
+            tool_calls_count: 0,
+            tool_names: Vec::new(),
+            web_searches_count: 0,
         })
     }
 }

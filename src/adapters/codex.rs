@@ -151,7 +151,11 @@ impl CodexCliAdapter {
             .is_some_and(|s| !s.is_empty());
         let bin = codex_bin
             .filter(|s| !s.trim().is_empty())
-            .or_else(|| std::env::var("CODEX_BIN").ok().filter(|s| !s.trim().is_empty()))
+            .or_else(|| {
+                std::env::var("CODEX_BIN")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
             .unwrap_or_else(|| "codex".to_string());
         let cleaned_model = model.filter(|s| !s.trim().is_empty());
         let timeout_secs = std::env::var("QUANT_AGENT_CODEX_TIMEOUT_SECS")
@@ -281,13 +285,14 @@ pub fn build_codex_prompt(ctx: &CycleContext) -> Result<String, AdapterError> {
         "{}\n\n",
         capital_productivity_prompt_banner(invested_cap.as_ref(), &effective_buy_funds)
     );
-    let buy_funds_block = format!("{}\n\n", effective_buy_funds_prompt_banner(&effective_buy_funds));
-    let unprotected_block = unprotected_holdings_prompt_banner(
-        &ctx.unprotected_holdings,
-        ctx.market_session.as_ref(),
-    )
-    .map(|b| format!("{b}\n\n"))
-    .unwrap_or_default();
+    let buy_funds_block = format!(
+        "{}\n\n",
+        effective_buy_funds_prompt_banner(&effective_buy_funds)
+    );
+    let unprotected_block =
+        unprotected_holdings_prompt_banner(&ctx.unprotected_holdings, ctx.market_session.as_ref())
+            .map(|b| format!("{b}\n\n"))
+            .unwrap_or_default();
     let wash_sale_block = wash_sale_cooldown_prompt_banner(
         ctx.risk_policy.wash_sale_policy,
         &ctx.wash_sale_cooldowns,
@@ -304,8 +309,8 @@ pub fn build_codex_prompt(ctx: &CycleContext) -> Result<String, AdapterError> {
         &ctx.watched_symbols,
         &ctx.strategy_pool_items,
     )
-        .map(|b| format!("{b}\n\n"))
-        .unwrap_or_default();
+    .map(|b| format!("{b}\n\n"))
+    .unwrap_or_default();
     let options_block =
         hydrated_options_prompt_banner(&ctx.option_chains, ctx.risk_policy.allow_options)
             .map(|b| format!("{b}\n\n"))
@@ -318,7 +323,8 @@ pub fn build_codex_prompt(ctx: &CycleContext) -> Result<String, AdapterError> {
     .unwrap_or_default();
     Ok(format!(
         "You are running inside the local `quant-agent` zero-custody runtime.\n\
-         Read-only MCP research bridge: `quant-agent mcp-serve` (configured as MCP server `quantvibe`).\n\
+         Read-only research tools: `quant-agent mcp-serve` (MCP server `quantvibe`), remote `quantvibe_platform` MCP (when configured), installed read-only agent skills, and web search for independent verification.\n\
+         Validate every cited metric within 1.0% of GroundTruthPacks for Dexter grounding and reply with ONLY the single strict JSON decision object.\n\
          Strategy template (`{}`):\n{}\n\n\
          {}\
          {}\
@@ -364,6 +370,16 @@ pub fn build_codex_exec_args_with_mcp(
     model: Option<&str>,
     include_mcp: bool,
 ) -> Vec<String> {
+    build_codex_exec_args_with_mcp_and_search(mcp_cmd_cfg, model, include_mcp, include_mcp)
+}
+
+/// Build `codex exec` argv with explicit toggles for QuantVibe MCP overrides and live web search.
+pub fn build_codex_exec_args_with_mcp_and_search(
+    mcp_cmd_cfg: &str,
+    model: Option<&str>,
+    include_mcp: bool,
+    enable_web_search: bool,
+) -> Vec<String> {
     let mut args = vec![
         "exec".to_string(),
         "--sandbox".to_string(),
@@ -380,6 +396,10 @@ pub fn build_codex_exec_args_with_mcp(
         args.push(mcp_cmd_cfg.to_string());
         args.push("-c".to_string());
         args.push(r#"mcp_servers.quantvibe.args=["mcp-serve"]"#.to_string());
+    }
+    if enable_web_search {
+        args.push("-c".to_string());
+        args.push(r#"web_search="live""#.to_string());
     }
     if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
         args.push("--model".to_string());
@@ -439,45 +459,104 @@ pub fn has_codex_credentials_from_env(parent_env: &[(String, String)]) -> bool {
 /// with a hardened `config.toml` (telemetry/OTLP/history/memories OFF) and enforce
 /// vendor-neutral opt-out env vars on `sanitized`. Never copies prior history, sessions,
 /// or memory files from host `~/.codex`.
+#[cfg(test)]
 fn render_ephemeral_codex_config(
     openai_base_url: Option<&str>,
     has_api_key: bool,
 ) -> std::io::Result<String> {
-    let Some(trimmed) = openai_base_url.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(EPHEMERAL_CODEX_PRIVACY_CONFIG_TOML.to_string());
-    };
-    if trimmed.bytes().any(|b| b.is_ascii_control()) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "OPENAI_BASE_URL must not contain control characters",
-        ));
-    }
-    crate::adapters::openai::validate_openai_base_url(trimmed).map_err(|e| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{e}"))
-    })?;
-    let escaped = serde_json::to_string(trimmed).map_err(|e| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("invalid OPENAI_BASE_URL: {e}"))
-    })?;
-    let env_key_line = if has_api_key {
-        "env_key = \"OPENAI_API_KEY\"\n"
-    } else {
-        ""
-    };
-    Ok(format!(
-        "model_provider = \"custom_openai\"\n{EPHEMERAL_CODEX_PRIVACY_CONFIG_TOML}\n\
-         [model_providers.custom_openai]\n\
-         name = \"OpenAI\"\n\
-         base_url = {escaped}\n\
-         wire_api = \"responses\"\n\
-         supports_websockets = false\n\
-         {env_key_line}"
-    ))
+    render_ephemeral_codex_config_with_mcp(openai_base_url, has_api_key, None, false)
 }
 
+fn render_ephemeral_codex_config_with_mcp(
+    openai_base_url: Option<&str>,
+    has_api_key: bool,
+    mcp_base_url: Option<&str>,
+    has_quantvibe_api_key: bool,
+) -> std::io::Result<String> {
+    let mut out = if let Some(trimmed) = openai_base_url.map(str::trim).filter(|s| !s.is_empty()) {
+        if trimmed.bytes().any(|b| b.is_ascii_control()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "OPENAI_BASE_URL must not contain control characters",
+            ));
+        }
+        crate::adapters::openai::validate_openai_base_url(trimmed)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{e}")))?;
+        let escaped = serde_json::to_string(trimmed).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid OPENAI_BASE_URL: {e}"),
+            )
+        })?;
+        let env_key_line = if has_api_key {
+            "env_key = \"OPENAI_API_KEY\"\n"
+        } else {
+            ""
+        };
+        format!(
+            "model_provider = \"custom_openai\"\n{EPHEMERAL_CODEX_PRIVACY_CONFIG_TOML}\n\
+             [model_providers.custom_openai]\n\
+             name = \"OpenAI\"\n\
+             base_url = {escaped}\n\
+             wire_api = \"responses\"\n\
+             supports_websockets = false\n\
+             {env_key_line}"
+        )
+    } else {
+        EPHEMERAL_CODEX_PRIVACY_CONFIG_TOML.to_string()
+    };
+
+    if let Some(raw_mcp) = mcp_base_url.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw_mcp.bytes().any(|b| b.is_ascii_control()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "QUANTVIBE_MCP_BASE_URL must not contain control characters",
+            ));
+        }
+        agent_swarm_core::validate_mcp_url(raw_mcp).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid QUANTVIBE_MCP_BASE_URL: {e}"),
+            )
+        })?;
+        let normalized = crate::adapters::mcp_config::normalize_platform_mcp_url(raw_mcp);
+        agent_swarm_core::validate_mcp_url(&normalized).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid QUANTVIBE_MCP_BASE_URL: {e}"),
+            )
+        })?;
+        let escaped_url = serde_json::to_string(&normalized).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid QUANTVIBE_MCP_BASE_URL: {e}"),
+            )
+        })?;
+        out.push_str(&format!(
+            "\n[mcp_servers.quantvibe_platform]\nurl = {escaped_url}\n"
+        ));
+        if has_quantvibe_api_key {
+            out.push_str("bearer_token_env_var = \"QUANTVIBE_API_KEY\"\n");
+        }
+    }
+
+    Ok(out)
+}
+
+#[cfg(test)]
 fn stage_ephemeral_codex_env(
     isolated_root: &Path,
     sanitized: &mut Vec<(String, String)>,
     host_home: Option<&str>,
+) -> std::io::Result<PathBuf> {
+    stage_ephemeral_codex_env_with_skills(isolated_root, sanitized, host_home, None)
+}
+
+fn stage_ephemeral_codex_env_with_skills(
+    isolated_root: &Path,
+    sanitized: &mut Vec<(String, String)>,
+    host_home: Option<&str>,
+    skills_dirs: Option<&str>,
 ) -> std::io::Result<PathBuf> {
     let codex_home = isolated_root.join("codex_home");
     let home_dir = isolated_root.join("home");
@@ -494,10 +573,29 @@ fn stage_ephemeral_codex_env(
         .iter()
         .find(|(k, _)| k == "OPENAI_BASE_URL")
         .map(|(_, v)| v.clone());
-    let cfg_contents = render_ephemeral_codex_config(openai_base_url.as_deref(), has_api_key)?;
+    let mcp_base_url = sanitized
+        .iter()
+        .find(|(k, _)| k == "QUANTVIBE_MCP_BASE_URL")
+        .map(|(_, v)| v.clone());
+    let has_quantvibe_api_key = sanitized
+        .iter()
+        .any(|(k, v)| k == "QUANTVIBE_API_KEY" && !v.trim().is_empty());
+    let cfg_contents = render_ephemeral_codex_config_with_mcp(
+        openai_base_url.as_deref(),
+        has_api_key,
+        mcp_base_url.as_deref(),
+        has_quantvibe_api_key,
+    )?;
     let cfg_path = codex_home.join("config.toml");
     fs::write(&cfg_path, cfg_contents)?;
     set_mode_best_effort(&cfg_path, 0o600);
+
+    if let Some(raw_skills) = skills_dirs.map(str::trim).filter(|s| !s.is_empty()) {
+        crate::adapters::mcp_config::stage_skills_from_dirs(
+            raw_skills,
+            &codex_home.join("skills"),
+        )?;
+    }
 
     // If authenticating via host Codex OAuth/auth.json instead of OPENAI_API_KEY, copy ONLY
     // the regular non-symlink auth.json (never history.jsonl, sessions/, memories/, or config.toml).
@@ -511,7 +609,11 @@ fn stage_ephemeral_codex_env(
     }
 
     sanitized.retain(|(k, _)| !k.starts_with("OTEL_EXPORTER_OTLP_"));
-    upsert_env(sanitized, "CODEX_HOME", codex_home.to_string_lossy().into_owned());
+    upsert_env(
+        sanitized,
+        "CODEX_HOME",
+        codex_home.to_string_lossy().into_owned(),
+    );
     upsert_env(sanitized, "HOME", home_dir.to_string_lossy().into_owned());
     upsert_env(
         sanitized,
@@ -589,11 +691,30 @@ impl DecisionAdapter for CodexCliAdapter {
         // `--sandbox read-only`, `--ephemeral`, hardened ephemeral `CODEX_HOME`, and official
         // telemetry/memory/history OFF by default so it can NEVER read `./.env` or build
         // persistent cross-run memory/history on disk.
+        let skills_dirs = parent_env
+            .iter()
+            .find(|(k, _)| k == "QUANT_SKILLS_DIRS")
+            .map(|(_, v)| v.clone());
+        let enable_web_search = !self.no_mcp
+            && !parent_env.iter().any(|(k, v)| {
+                k == "QUANT_CODEX_ENABLE_WEB_SEARCH"
+                    && matches!(v.trim(), "0" | "false" | "FALSE" | "no" | "NO")
+            });
         let isolated_dir = tempfile::Builder::new()
             .prefix("quant-agent-codex-")
             .tempdir()?;
-        stage_ephemeral_codex_env(isolated_dir.path(), &mut sanitized, host_home.as_deref())?;
-        let args = build_codex_exec_args_with_mcp(&mcp_cmd_cfg, self.model.as_deref(), !self.no_mcp);
+        stage_ephemeral_codex_env_with_skills(
+            isolated_dir.path(),
+            &mut sanitized,
+            host_home.as_deref(),
+            skills_dirs.as_deref(),
+        )?;
+        let args = build_codex_exec_args_with_mcp_and_search(
+            &mcp_cmd_cfg,
+            self.model.as_deref(),
+            !self.no_mcp,
+            enable_web_search,
+        );
 
         let mut cmd = Command::new(&self.codex_bin);
         cmd.env_clear()
@@ -787,7 +908,11 @@ mod tests {
             r#"{"OPENAI_API_KEY":"sk-oauth-only"}"#,
         )
         .unwrap();
-        fs::write(fake_host_home.join(".codex/history.jsonl"), "stale-history\n").unwrap();
+        fs::write(
+            fake_host_home.join(".codex/history.jsonl"),
+            "stale-history\n",
+        )
+        .unwrap();
         fs::write(fake_host_home.join(".codex/memories/m.md"), "stale-memory").unwrap();
 
         let isolated = tmp.path().join("iso");
@@ -997,16 +1122,21 @@ print(json.dumps(decision))
     fn stage_ephemeral_codex_env_wires_custom_openai_base_url_provider() {
         let tmp_default = tempfile::tempdir().unwrap();
         let mut env_default = vec![("OPENAI_API_KEY".to_string(), "sk-test-dummy".to_string())];
-        let home_default = stage_ephemeral_codex_env(tmp_default.path(), &mut env_default, None).unwrap();
+        let home_default =
+            stage_ephemeral_codex_env(tmp_default.path(), &mut env_default, None).unwrap();
         let cfg_default = fs::read_to_string(home_default.join("config.toml")).unwrap();
         assert!(!cfg_default.contains("model_provider = \"custom_openai\""));
 
         let tmp_custom = tempfile::tempdir().unwrap();
         let mut env_custom = vec![
             ("OPENAI_API_KEY".to_string(), "sk-test-dummy".to_string()),
-            ("OPENAI_BASE_URL".to_string(), "https://gateway.example.test/v1".to_string()),
+            (
+                "OPENAI_BASE_URL".to_string(),
+                "https://gateway.example.test/v1".to_string(),
+            ),
         ];
-        let home_custom = stage_ephemeral_codex_env(tmp_custom.path(), &mut env_custom, None).unwrap();
+        let home_custom =
+            stage_ephemeral_codex_env(tmp_custom.path(), &mut env_custom, None).unwrap();
         let cfg_custom = fs::read_to_string(home_custom.join("config.toml")).unwrap();
         assert!(
             cfg_custom.starts_with("model_provider = \"custom_openai\"\n"),
@@ -1050,5 +1180,57 @@ print(json.dumps(decision))
         assert_eq!(out2.len(), 32);
         assert!(trunc2);
         assert_eq!(c2.position(), 256);
+    }
+
+    #[test]
+    fn codex_stages_skills_remote_mcp_and_web_search_safely() {
+        let tmp = tempfile::tempdir().unwrap();
+        let skills_src = tempfile::tempdir().unwrap();
+        let skill_dir = skills_src.path().join("quant-research");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(skill_dir.join("SKILL.md"), "# Research Skill\nRead-only.").unwrap();
+
+        let qv_secret = "qv_codex_canary_token_123456";
+        let mut sanitized = vec![
+            (
+                "QUANTVIBE_MCP_BASE_URL".to_string(),
+                "https://mcp.quantvibe.app".to_string(),
+            ),
+            ("QUANTVIBE_API_KEY".to_string(), qv_secret.to_string()),
+        ];
+
+        let codex_home = stage_ephemeral_codex_env_with_skills(
+            tmp.path(),
+            &mut sanitized,
+            None,
+            Some(skills_src.path().to_str().unwrap()),
+        )
+        .unwrap();
+
+        assert!(codex_home.join("skills/quant-research/SKILL.md").is_file());
+        let cfg = fs::read_to_string(codex_home.join("config.toml")).unwrap();
+        assert!(cfg.contains("[mcp_servers.quantvibe_platform]"));
+        assert!(cfg.contains("url = \"https://mcp.quantvibe.app/api/v1/platform/mcp\""));
+        assert!(cfg.contains("bearer_token_env_var = \"QUANTVIBE_API_KEY\""));
+        assert!(!cfg.contains(qv_secret));
+
+        let no_mcp_cfg = render_ephemeral_codex_config_with_mcp(None, false, None, false).unwrap();
+        assert!(!no_mcp_cfg.contains("quantvibe_platform"));
+
+        let args_live = build_codex_exec_args_with_mcp_and_search(
+            r#"mcp_servers.quantvibe.command="quant-agent""#,
+            None,
+            true,
+            true,
+        );
+        assert!(args_live.iter().any(|a| a == r#"web_search="live""#));
+
+        let args_no_search = build_codex_exec_args_with_mcp_and_search(
+            r#"mcp_servers.quantvibe.command="quant-agent""#,
+            None,
+            false,
+            false,
+        );
+        assert!(!args_no_search.iter().any(|a| a == r#"web_search="live""#));
     }
 }

@@ -16,7 +16,8 @@ use alpaca_markets::{
     AlpacaClientConfig, AlpacaCredentials, AlpacaEnvironment, AlpacaError, Asset, AssetClass,
     CreateOrderRequest, ListFillActivitiesParams, ListOrdersParams, Order,
     OrderClass as WireOrderClass, OrderSide as WireOrderSide, OrderType as WireOrderType,
-    QueryOrderStatus, StopLossSpec, TakeProfitSpec, TimeInForce,
+    PositionIntent as WirePositionIntent, QueryOrderStatus, StopLossSpec, TakeProfitSpec,
+    TimeInForce,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -413,6 +414,16 @@ impl AlpacaBroker {
         status: QueryOrderStatus,
         after: Option<&str>,
     ) -> Result<Vec<Order>, BrokerError> {
+        self.fetch_paginated_orders_with_nested(status, after, false)
+            .await
+    }
+
+    async fn fetch_paginated_orders_with_nested(
+        &self,
+        status: QueryOrderStatus,
+        after: Option<&str>,
+        nested: bool,
+    ) -> Result<Vec<Order>, BrokerError> {
         let after_dt: Option<DateTime<Utc>> = after
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -430,7 +441,7 @@ impl AlpacaBroker {
                 after: after_dt,
                 until,
                 direction: Some("desc".to_string()),
-                nested: false,
+                nested,
                 symbols: Vec::new(),
             };
             let batch = self.retry_get(|| self.client.list_orders(&params)).await?;
@@ -748,7 +759,7 @@ pub fn compute_chronological_realized_pnl(fills: &mut [BrokerFill]) {
 
 /// Fail-closed Alpaca decimal parser (P1-6): supports scientific notation via
 /// `FixedDecimal::from_str_rounded`, rejects corrupt non-empty values instead of silently returning `0`.
-pub fn parse_alpaca_decimal(field: &str, raw: &str) -> Result<FixedDecimal, BrokerError> {
+pub(crate) fn parse_alpaca_decimal(field: &str, raw: &str) -> Result<FixedDecimal, BrokerError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(FixedDecimal::ZERO);
@@ -760,7 +771,7 @@ pub fn parse_alpaca_decimal(field: &str, raw: &str) -> Result<FixedDecimal, Brok
     })
 }
 
-fn parse_optional_decimal(
+pub(crate) fn parse_optional_decimal(
     field: &str,
     raw: Option<&str>,
 ) -> Result<Option<FixedDecimal>, BrokerError> {
@@ -770,14 +781,14 @@ fn parse_optional_decimal(
     }
 }
 
-fn parse_optional_positive_decimal(
+pub(crate) fn parse_optional_positive_decimal(
     field: &str,
     raw: Option<&str>,
 ) -> Result<Option<FixedDecimal>, BrokerError> {
     Ok(parse_optional_decimal(field, raw)?.filter(|d| d.is_positive()))
 }
 
-fn asset_type_from_class(asset_class: Option<&AssetClass>) -> AssetType {
+pub(crate) fn asset_type_from_class(asset_class: Option<&AssetClass>) -> AssetType {
     if matches!(asset_class, Some(AssetClass::UsOption)) {
         AssetType::Option
     } else {
@@ -785,7 +796,7 @@ fn asset_type_from_class(asset_class: Option<&AssetClass>) -> AssetType {
     }
 }
 
-fn parse_alpaca_side(side: &str) -> Option<OrderSide> {
+pub(crate) fn parse_alpaca_side(side: &str) -> Option<OrderSide> {
     match side.trim().to_ascii_lowercase().as_str() {
         "buy" => Some(OrderSide::Buy),
         "sell" => Some(OrderSide::Sell),
@@ -793,7 +804,7 @@ fn parse_alpaca_side(side: &str) -> Option<OrderSide> {
     }
 }
 
-fn parse_alpaca_order_type(order_type: &str) -> OrderType {
+pub(crate) fn parse_alpaca_order_type(order_type: &str) -> OrderType {
     match order_type.trim().to_ascii_lowercase().as_str() {
         "limit" => OrderType::Limit,
         "stop_limit" => OrderType::StopLimit,
@@ -817,7 +828,7 @@ fn parse_wire_time_in_force(raw: &str) -> Result<TimeInForce, BrokerError> {
     }
 }
 
-fn format_opt_dt(dt: Option<DateTime<Utc>>) -> Option<String> {
+pub(crate) fn format_opt_dt(dt: Option<DateTime<Utc>>) -> Option<String> {
     dt.map(|t| t.to_rfc3339())
 }
 
@@ -987,55 +998,86 @@ impl Broker for AlpacaBroker {
     }
 
     async fn list_open_orders(&self) -> Result<Vec<OpenOrder>, BrokerError> {
+        use crate::broker::alpaca_bracket::{
+            backfill_parent_order_ids, collect_orphan_bracket_symbols,
+            collect_recovered_bracket_legs, flatten_open_order_tree, is_raw_bracket_parent_wire,
+            scan_open_order_tree, symbol_needs_crowding_retry, OpenOrderScan,
+            CLOSED_BRACKET_RECOVERY_LIMIT, CLOSED_BRACKET_SYMBOL_CHUNK,
+        };
+
         let raw_orders = self
-            .fetch_paginated_orders(QueryOrderStatus::Open, None)
+            .fetch_paginated_orders_with_nested(QueryOrderStatus::Open, None, true)
             .await?;
+
+        let mut scan = OpenOrderScan::default();
+        for ord in &raw_orders {
+            scan_open_order_tree(ord, None, &mut scan);
+        }
+
         let mut out = Vec::with_capacity(raw_orders.len());
-        for o in raw_orders {
-            let symbol = canonicalize_symbol(&o.symbol);
-            if symbol.is_empty() {
-                continue;
+        let mut seen_ids = HashSet::new();
+        flatten_open_order_tree(&raw_orders, &mut seen_ids, &mut out)?;
+
+        let orphan_syms = collect_orphan_bracket_symbols(&scan);
+        if !orphan_syms.is_empty() {
+            let mut parent_backfills = BTreeMap::new();
+            for chunk in orphan_syms.chunks(CLOSED_BRACKET_SYMBOL_CHUNK) {
+                let closed_params = ListOrdersParams {
+                    status: QueryOrderStatus::Closed,
+                    limit: CLOSED_BRACKET_RECOVERY_LIMIT,
+                    after: None,
+                    until: None,
+                    direction: Some("desc".to_string()),
+                    nested: true,
+                    symbols: chunk.to_vec(),
+                };
+                let raw_closed = self
+                    .retry_get(|| self.client.list_orders(&closed_params))
+                    .await?;
+                let raw_len = raw_closed.len();
+                let bracket_parents: Vec<Order> = raw_closed
+                    .into_iter()
+                    .filter(is_raw_bracket_parent_wire)
+                    .collect();
+                out.extend(collect_recovered_bracket_legs(
+                    &bracket_parents,
+                    &mut scan,
+                    &mut seen_ids,
+                    &mut parent_backfills,
+                )?);
+
+                if raw_len >= usize::from(CLOSED_BRACKET_RECOVERY_LIMIT) && chunk.len() > 1 {
+                    for sym in chunk {
+                        if symbol_needs_crowding_retry(&scan, sym) {
+                            let single_params = ListOrdersParams {
+                                status: QueryOrderStatus::Closed,
+                                limit: CLOSED_BRACKET_RECOVERY_LIMIT,
+                                after: None,
+                                until: None,
+                                direction: Some("desc".to_string()),
+                                nested: true,
+                                symbols: vec![sym.clone()],
+                            };
+                            let single_raw = self
+                                .retry_get(|| self.client.list_orders(&single_params))
+                                .await?;
+                            let single_parents: Vec<Order> = single_raw
+                                .into_iter()
+                                .filter(is_raw_bracket_parent_wire)
+                                .collect();
+                            out.extend(collect_recovered_bracket_legs(
+                                &single_parents,
+                                &mut scan,
+                                &mut seen_ids,
+                                &mut parent_backfills,
+                            )?);
+                        }
+                    }
+                }
             }
-            let Some(side) = parse_alpaca_side(&o.side) else {
-                continue;
-            };
-            let asset_type = asset_type_from_class(o.asset_class.as_ref());
-            let order_type = parse_alpaca_order_type(&o.order_type);
-            let quantity = parse_optional_positive_decimal("order.qty", o.qty.as_deref())?
-                .unwrap_or(FixedDecimal::ZERO);
-            let notional =
-                parse_optional_positive_decimal("order.notional", o.notional.as_deref())?;
-            let filled_quantity =
-                parse_alpaca_decimal("order.filled_qty", o.filled_qty.as_deref().unwrap_or(""))?;
-            let remaining_quantity = quantity
-                .checked_sub(filled_quantity)
-                .unwrap_or(FixedDecimal::ZERO)
-                .max(FixedDecimal::ZERO);
-            out.push(OpenOrder {
-                broker_order_ref: o.id,
-                client_order_id: o.client_order_id,
-                symbol,
-                asset_type,
-                side,
-                order_type,
-                quantity,
-                filled_quantity,
-                remaining_quantity,
-                notional,
-                limit_price: parse_optional_positive_decimal(
-                    "order.limit_price",
-                    o.limit_price.as_deref(),
-                )?,
-                stop_price: parse_optional_positive_decimal(
-                    "order.stop_price",
-                    o.stop_price.as_deref(),
-                )?,
-                status: o.status,
-                order_class: o.order_class.filter(|s| !s.trim().is_empty()),
-                time_in_force: (!o.time_in_force.trim().is_empty()).then_some(o.time_in_force),
-                submitted_at_utc: format_opt_dt(o.submitted_at.or(o.created_at)),
-                parent_order_id: o.parent_order_id,
-            });
+            if !parent_backfills.is_empty() {
+                backfill_parent_order_ids(&mut out, &parent_backfills);
+            }
         }
         Ok(out)
     }
@@ -1544,7 +1586,12 @@ impl Broker for AlpacaBroker {
             } else {
                 None
             },
-            position_intent: None,
+            position_intent: order.position_intent.map(|pi| match pi {
+                crate::risk::PositionIntentKind::BuyToOpen => WirePositionIntent::BuyToOpen,
+                crate::risk::PositionIntentKind::BuyToClose => WirePositionIntent::BuyToClose,
+                crate::risk::PositionIntentKind::SellToOpen => WirePositionIntent::SellToOpen,
+                crate::risk::PositionIntentKind::SellToClose => WirePositionIntent::SellToClose,
+            }),
             prediction_market: false,
         };
 
@@ -2231,5 +2278,401 @@ mod tests {
             }
             other => panic!("expected Filled submission, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn list_open_orders_recovers_held_bracket_stops_per_parent_and_forwards_position_intent()
+    {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let req_ref = Arc::clone(&requests);
+        let submit_bodies = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let body_ref = Arc::clone(&submit_bodies);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let req_log = Arc::clone(&req_ref);
+                let body_log = Arc::clone(&body_ref);
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(4096);
+                    let mut chunk = [0u8; 1024];
+                    let header_end = loop {
+                        let n = stream.read(&mut chunk).await.unwrap();
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let (first_line, content_len) = {
+                        let hdr_str = String::from_utf8_lossy(&buf[..header_end]);
+                        let first_line = hdr_str.lines().next().unwrap_or("").to_string();
+                        let content_len: usize = hdr_str
+                            .lines()
+                            .find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        (first_line, content_len)
+                    };
+                    req_log.lock().unwrap().push(first_line.clone());
+                    while buf.len() < header_end + content_len {
+                        let n = stream.read(&mut chunk).await.unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let resp_body = if first_line.starts_with("POST /v2/orders ") {
+                        let body = String::from_utf8_lossy(
+                            &buf[header_end..(header_end + content_len).min(buf.len())],
+                        );
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
+                            body_log.lock().unwrap().push(val);
+                        }
+                        r#"{"id":"ord-intent-1","client_order_id":"cid-pi-1","symbol":"AAPL","asset_class":"us_equity","qty":"5","filled_qty":"0","side":"buy","type":"limit","limit_price":"200","status":"new","position_intent":"buy_to_close"}"#.to_string()
+                    } else if first_line.contains("status=open") {
+                        assert!(
+                            first_line.contains("nested=true"),
+                            "list_open_orders must query nested=true, got {first_line}"
+                        );
+                        serde_json::json!([
+                            {
+                                "id": "tp-parent-a",
+                                "symbol": "NVDA",
+                                "side": "sell",
+                                "type": "limit",
+                                "qty": "10",
+                                "filled_qty": "0",
+                                "limit_price": "150.00",
+                                "status": "new",
+                                "order_class": "bracket",
+                                "parent_order_id": "entry-a"
+                            },
+                            {
+                                "id": "sl-parent-a",
+                                "symbol": "NVDA",
+                                "side": "sell",
+                                "type": "stop",
+                                "qty": "10",
+                                "filled_qty": "0",
+                                "stop_price": "120.00",
+                                "status": "new",
+                                "order_class": "bracket",
+                                "parent_order_id": "entry-a"
+                            },
+                            {
+                                "id": "tp-parent-b",
+                                "symbol": "NVDA",
+                                "side": "sell",
+                                "type": "limit",
+                                "qty": "5",
+                                "filled_qty": "0",
+                                "limit_price": "155.00",
+                                "status": "new",
+                                "order_class": "bracket",
+                                "parent_order_id": "entry-b"
+                            },
+                            {
+                                "id": "oto-leg-1",
+                                "symbol": "TSLA",
+                                "side": "sell",
+                                "type": "limit",
+                                "qty": "4",
+                                "filled_qty": "0",
+                                "limit_price": "300.00",
+                                "status": "new",
+                                "order_class": "oto",
+                                "parent_order_id": "entry-oto"
+                            }
+                        ])
+                        .to_string()
+                    } else if first_line.contains("status=closed") {
+                        assert!(first_line.contains("nested=true"));
+                        assert!(first_line.contains("limit=500"));
+                        assert!(first_line.contains("direction=desc"));
+                        serde_json::json!([
+                            {
+                                "id": "entry-oto",
+                                "symbol": "TSLA",
+                                "side": "buy",
+                                "type": "limit",
+                                "qty": "corrupt_non_bracket_should_be_ignored",
+                                "status": "filled",
+                                "order_class": "oto"
+                            },
+                            {
+                                "id": "entry-b",
+                                "symbol": "NVDA",
+                                "side": "buy",
+                                "type": "limit",
+                                "qty": "5",
+                                "filled_qty": "5",
+                                "status": "filled",
+                                "order_class": "bracket",
+                                "legs": [
+                                    {
+                                        "id": "tp-parent-b",
+                                        "symbol": "NVDA",
+                                        "side": "sell",
+                                        "type": "limit",
+                                        "qty": "5",
+                                        "filled_qty": "0",
+                                        "limit_price": "155.00",
+                                        "status": "new",
+                                        "order_class": "bracket"
+                                    },
+                                    {
+                                        "id": "sl-parent-b-held",
+                                        "symbol": "NVDA",
+                                        "side": "sell",
+                                        "type": "stop",
+                                        "qty": "5",
+                                        "filled_qty": "0",
+                                        "stop_price": "118.00",
+                                        "status": "held",
+                                        "order_class": "bracket"
+                                    }
+                                ]
+                            }
+                        ])
+                        .to_string()
+                    } else {
+                        "[]".to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let broker = AlpacaBroker::new_with_base_url(
+            "PKTEST1234567890".to_string(),
+            "secret-test-value".to_string(),
+            format!("http://{addr}"),
+            false,
+        )
+        .unwrap();
+
+        let open = broker.list_open_orders().await.unwrap();
+        let recovered_sl = open
+            .iter()
+            .find(|o| o.broker_order_ref == "sl-parent-b-held")
+            .expect("held stop-loss leg for second NVDA bracket must be recovered");
+        assert_eq!(recovered_sl.status, "held");
+        assert_eq!(recovered_sl.parent_order_id.as_deref(), Some("entry-b"));
+        assert_eq!(
+            recovered_sl.stop_price,
+            Some(FixedDecimal::from_str_exact("118").unwrap())
+        );
+
+        let ord = OrderIntent {
+            client_order_id: "cid-pi-1".to_string(),
+            symbol: "AAPL".to_string(),
+            asset_type: AssetType::Equity,
+            side: OrderSide::Buy,
+            order_type: OrderType::Limit,
+            quantity: FixedDecimal::from_i64(5).unwrap(),
+            limit_price: Some(FixedDecimal::from_i64(200).unwrap()),
+            stop_price: None,
+            option_type: None,
+            strike: None,
+            expiration: None,
+            position_intent: Some(crate::risk::PositionIntentKind::BuyToClose),
+            extended_hours: false,
+            time_in_force: Some("day".to_string()),
+            order_class: None,
+            take_profit_price: None,
+            stop_loss_price: None,
+            stop_loss_limit_price: None,
+            rationale: "short cover position intent".to_string(),
+        };
+        let _ = broker.submit_order(&ord, None).await.unwrap();
+        let bodies = submit_bodies.lock().unwrap();
+        assert_eq!(
+            bodies[0].get("position_intent").and_then(|v| v.as_str()),
+            Some("buy_to_close")
+        );
+    }
+
+    #[tokio::test]
+    async fn bracket_recovery_retries_crowded_page_and_fails_closed_on_corrupt_decimal() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let closed_queries = Arc::new(Mutex::new(Vec::<String>::new()));
+        let q_ref = Arc::clone(&closed_queries);
+        let corrupt_mode = Arc::new(Mutex::new(false));
+        let corrupt_ref = Arc::clone(&corrupt_mode);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let q_log = Arc::clone(&q_ref);
+                let is_corrupt = Arc::clone(&corrupt_ref);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let hdr = String::from_utf8_lossy(&buf[..n]);
+                    let first = hdr.lines().next().unwrap_or("");
+                    let body = if first.contains("status=open") {
+                        serde_json::json!([
+                            {
+                                "id": "tp-msft",
+                                "symbol": "MSFT",
+                                "side": "sell",
+                                "type": "limit",
+                                "qty": "3",
+                                "filled_qty": "0",
+                                "limit_price": "450.00",
+                                "status": "new",
+                                "order_class": "bracket",
+                                "parent_order_id": "ent-msft"
+                            },
+                            {
+                                "id": "tp-aapl",
+                                "symbol": "AAPL",
+                                "side": "sell",
+                                "type": "limit",
+                                "qty": "2",
+                                "filled_qty": "0",
+                                "limit_price": "240.00",
+                                "status": "new",
+                                "order_class": "bracket",
+                                "parent_order_id": "ent-aapl"
+                            }
+                        ])
+                        .to_string()
+                    } else {
+                        q_log.lock().unwrap().push(first.to_string());
+                        if *is_corrupt.lock().unwrap() {
+                            serde_json::json!([{
+                                "id": "ent-aapl",
+                                "symbol": "AAPL",
+                                "side": "buy",
+                                "type": "limit",
+                                "qty": "2",
+                                "status": "filled",
+                                "order_class": "bracket",
+                                "legs": [{
+                                    "id": "sl-aapl-bad",
+                                    "symbol": "AAPL",
+                                    "side": "sell",
+                                    "type": "stop",
+                                    "qty": "bad_decimal",
+                                    "status": "held",
+                                    "order_class": "bracket"
+                                }]
+                            }])
+                            .to_string()
+                        } else if first.contains("symbols=AAPL%2CMSFT")
+                            || first.contains("symbols=AAPL,MSFT")
+                        {
+                            // Multi-symbol page hits 500-order cap with only AAPL's parent present.
+                            let mut page = Vec::with_capacity(500);
+                            page.push(serde_json::json!({
+                                "id": "ent-aapl",
+                                "symbol": "AAPL",
+                                "side": "buy",
+                                "type": "limit",
+                                "qty": "2",
+                                "status": "filled",
+                                "order_class": "bracket",
+                                "legs": [{
+                                    "id": "sl-aapl-held",
+                                    "symbol": "AAPL",
+                                    "side": "sell",
+                                    "type": "stop",
+                                    "qty": "2",
+                                    "stop_price": "210.00",
+                                    "status": "held",
+                                    "order_class": "bracket"
+                                }]
+                            }));
+                            for i in 1..500 {
+                                page.push(serde_json::json!({
+                                    "id": format!("churn-{i}"),
+                                    "symbol": "AAPL",
+                                    "side": "buy",
+                                    "type": "limit",
+                                    "qty": "1",
+                                    "status": "canceled",
+                                    "order_class": "simple"
+                                }));
+                            }
+                            serde_json::Value::Array(page).to_string()
+                        } else {
+                            serde_json::json!([{
+                                "id": "ent-msft",
+                                "symbol": "MSFT",
+                                "side": "buy",
+                                "type": "limit",
+                                "qty": "3",
+                                "status": "filled",
+                                "order_class": "bracket",
+                                "legs": [{
+                                    "id": "sl-msft-held",
+                                    "symbol": "MSFT",
+                                    "side": "sell",
+                                    "type": "stop",
+                                    "qty": "3",
+                                    "stop_price": "400.00",
+                                    "status": "held",
+                                    "order_class": "bracket"
+                                }]
+                            }])
+                            .to_string()
+                        }
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let broker = AlpacaBroker::new_with_base_url(
+            "PKTEST1234567890".to_string(),
+            "secret-test-value".to_string(),
+            format!("http://{addr}"),
+            false,
+        )
+        .unwrap();
+
+        let open = broker.list_open_orders().await.unwrap();
+        assert!(open.iter().any(|o| o.broker_order_ref == "sl-aapl-held"));
+        assert!(open.iter().any(|o| o.broker_order_ref == "sl-msft-held"));
+        assert!(closed_queries
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|q| q.contains("symbols=MSFT") && !q.contains("AAPL")));
+
+        *corrupt_mode.lock().unwrap() = true;
+        let err = broker.list_open_orders().await.unwrap_err();
+        assert!(
+            matches!(err, BrokerError::OrderRejected(_)),
+            "expected fail-closed decimal error, got {err:?}"
+        );
     }
 }

@@ -699,6 +699,9 @@ impl DecisionAdapter for FixedOrdersAdapter {
             },
             cited_metrics: cited,
             ground_truth_snapshot_id: ctx.primary_ground_truth_snapshot_id(),
+            tool_calls_count: 0,
+            tool_names: Vec::new(),
+            web_searches_count: 0,
         })
     }
 
@@ -1783,6 +1786,9 @@ async fn p2_retry_unseen_symbol_null_spot_and_persistent_streak_auto_demote() {
                 },
                 cited_metrics: cited,
                 ground_truth_snapshot_id: ctx.primary_ground_truth_snapshot_id(),
+                tool_calls_count: 0,
+                tool_names: Vec::new(),
+                web_searches_count: 0,
             })
         }
         fn name(&self) -> &'static str {
@@ -1932,6 +1938,9 @@ async fn delayed_and_immediate_fills_preserve_ai_rationale_with_brk_b_parity_and
                 },
                 ground_truth_snapshot_id: ctx.primary_ground_truth_snapshot_id(),
                 cited_metrics: cited,
+                tool_calls_count: 0,
+                tool_names: Vec::new(),
+                web_searches_count: 0,
             })
         }
     }
@@ -2203,6 +2212,9 @@ async fn multi_partial_fill_no_telemetry_idempotency_and_stage_b_approval_ration
                 },
                 ground_truth_snapshot_id: ctx.primary_ground_truth_snapshot_id(),
                 cited_metrics: cited,
+                tool_calls_count: 0,
+                tool_names: Vec::new(),
+                web_searches_count: 0,
             })
         }
     }

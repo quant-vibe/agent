@@ -545,6 +545,9 @@ async fn start_mock_agent_swarm(
                         auth_slot: None,
                         loss_report: None,
                         last_event_seq: 1,
+                        tool_calls_count: 0,
+                        tool_names: Vec::new(),
+                        web_searches_count: 0,
                     }),
                 };
                 (200, "application/x-protobuf".into(), resp.encode_to_vec())

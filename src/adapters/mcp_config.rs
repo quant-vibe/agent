@@ -1,0 +1,298 @@
+use crate::dlp::{scan_text, DlpScanMode};
+use agent_swarm_core::{McpServerSpec, McpTransportSpec};
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::io::{self, ErrorKind};
+use std::path::{Component, Path, PathBuf};
+use url::Url;
+
+pub(crate) const MAX_STAGED_SKILL_FILES: usize = 256;
+pub(crate) const MAX_STAGED_SKILL_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_STAGED_SKILL_SINGLE_FILE_BYTES: usize = 512 * 1024;
+
+/// Normalizes a configured QuantVibe base URL to the platform MCP endpoint.
+///
+/// When the URL path is empty or `/`, `/api/v1/platform/mcp` is appended; otherwise the configured
+/// path is preserved without trailing slashes.
+pub(crate) fn normalize_platform_mcp_url(base: &str) -> String {
+    let trimmed = base.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(mut parsed) = Url::parse(trimmed) {
+        let path = parsed.path();
+        if path.is_empty() || path == "/" {
+            parsed.set_path("/api/v1/platform/mcp");
+            return parsed.to_string().trim_end_matches('/').to_string();
+        }
+        return parsed.to_string().trim_end_matches('/').to_string();
+    }
+    if trimmed.matches('/').count() <= 2 {
+        format!("{trimmed}/api/v1/platform/mcp")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Builds the remote HTTP [`McpServerSpec`] named `"quantvibe"` for `agent-swarm`.
+///
+/// Only passes `Authorization: Bearer <token>` in HTTP headers when `api_key` is non-empty; never
+/// leaks tokens into child process environment maps.
+pub(crate) fn build_quantvibe_http_mcp_spec(
+    base_or_mcp_url: &str,
+    api_key: Option<&str>,
+) -> McpServerSpec {
+    let url = normalize_platform_mcp_url(base_or_mcp_url);
+    let mut headers = BTreeMap::new();
+    if let Some(key) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
+        headers.insert("Authorization".to_string(), format!("Bearer {key}"));
+    }
+    McpServerSpec {
+        name: "quantvibe".to_string(),
+        transport: McpTransportSpec::Http { url, headers },
+    }
+}
+
+/// Splits `QUANT_SKILLS_DIRS` (colon- or comma-separated) and stages regular files into
+/// `dest_skills_dir` with read-only permissions.
+///
+/// Rejects path traversal (`..`), DLP secret hits, and oversized skill trees; skips missing
+/// roots and symlinks without following them.
+pub(crate) fn stage_skills_from_dirs(raw_dirs: &str, dest_skills_dir: &Path) -> io::Result<usize> {
+    let mut file_count = 0usize;
+    let mut total_bytes = 0usize;
+    let mut seen_roots = HashSet::new();
+
+    for entry in raw_dirs.split([':', ',']) {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let root = Path::new(trimmed);
+        if root.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("skill directory path must not contain `..`: {trimmed}"),
+            ));
+        }
+        let Ok(sym_meta) = fs::symlink_metadata(root) else {
+            continue;
+        };
+        if sym_meta.file_type().is_symlink() || !sym_meta.is_dir() {
+            continue;
+        }
+        let canon = fs::canonicalize(root)?;
+        if !seen_roots.insert(canon.clone()) {
+            continue;
+        }
+        fs::create_dir_all(dest_skills_dir)?;
+        stage_dir_recursive(
+            &canon,
+            &canon,
+            dest_skills_dir,
+            &mut file_count,
+            &mut total_bytes,
+        )?;
+    }
+
+    Ok(file_count)
+}
+
+fn stage_dir_recursive(
+    root_canon: &Path,
+    cur_dir: &Path,
+    dest_skills_dir: &Path,
+    file_count: &mut usize,
+    total_bytes: &mut usize,
+) -> io::Result<()> {
+    let mut entries: Vec<PathBuf> = fs::read_dir(cur_dir)?
+        .filter_map(|res| res.ok().map(|e| e.path()))
+        .collect();
+    entries.sort();
+
+    for src_path in entries {
+        let Some(name) = src_path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name == "." || name == ".." || name.starts_with(".git") {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&src_path)?;
+        if meta.file_type().is_symlink() {
+            tracing::warn!(
+                path = %src_path.display(),
+                "skipping symlink while staging Codex skills"
+            );
+            continue;
+        }
+        let rel = src_path
+            .strip_prefix(root_canon)
+            .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
+        let dst_path = dest_skills_dir.join(rel);
+
+        if meta.is_dir() {
+            fs::create_dir_all(&dst_path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&dst_path, fs::Permissions::from_mode(0o755))?;
+            }
+            stage_dir_recursive(
+                root_canon,
+                &src_path,
+                dest_skills_dir,
+                file_count,
+                total_bytes,
+            )?;
+        } else if meta.is_file() {
+            if *file_count >= MAX_STAGED_SKILL_FILES {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("staged skill file limit ({MAX_STAGED_SKILL_FILES}) exceeded"),
+                ));
+            }
+            let len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+            if len > MAX_STAGED_SKILL_SINGLE_FILE_BYTES {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "staged skill file `{}` exceeds {} bytes",
+                        rel.display(),
+                        MAX_STAGED_SKILL_SINGLE_FILE_BYTES
+                    ),
+                ));
+            }
+            if total_bytes.saturating_add(len) > MAX_STAGED_SKILL_TOTAL_BYTES {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "staged skills total size exceeds {MAX_STAGED_SKILL_TOTAL_BYTES} bytes"
+                    ),
+                ));
+            }
+
+            let bytes = fs::read(&src_path)?;
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                let dlp = scan_text(text, DlpScanMode::ConfigFile);
+                if !dlp.passed {
+                    let rule_ids: Vec<&str> =
+                        dlp.violations.iter().map(|v| v.rule_id.as_str()).collect();
+                    return Err(io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        format!(
+                            "staged skill file `{}` blocked by DLP ({})",
+                            rel.display(),
+                            rule_ids.join(", ")
+                        ),
+                    ));
+                }
+            }
+
+            if let Some(parent) = dst_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&dst_path, &bytes)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&dst_path, fs::Permissions::from_mode(0o444))?;
+            }
+            *file_count += 1;
+            *total_bytes += bytes.len();
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn normalize_platform_mcp_url_appends_only_when_empty_or_root() {
+        assert_eq!(
+            normalize_platform_mcp_url("https://mcp.quantvibe.app"),
+            "https://mcp.quantvibe.app/api/v1/platform/mcp"
+        );
+        assert_eq!(
+            normalize_platform_mcp_url("https://mcp.quantvibe.app/"),
+            "https://mcp.quantvibe.app/api/v1/platform/mcp"
+        );
+        assert_eq!(
+            normalize_platform_mcp_url("https://mcp.quantvibe.app/api/v1/platform/mcp"),
+            "https://mcp.quantvibe.app/api/v1/platform/mcp"
+        );
+        assert_eq!(
+            normalize_platform_mcp_url("https://mcp.quantvibe.app/custom/mcp/"),
+            "https://mcp.quantvibe.app/custom/mcp"
+        );
+    }
+
+    #[test]
+    fn build_quantvibe_http_mcp_spec_sets_bearer_only_when_present() {
+        let with_key = build_quantvibe_http_mcp_spec("https://mcp.quantvibe.app", Some("qv_test"));
+        assert_eq!(with_key.name, "quantvibe");
+        match with_key.transport {
+            McpTransportSpec::Http { url, headers } => {
+                assert_eq!(url, "https://mcp.quantvibe.app/api/v1/platform/mcp");
+                assert_eq!(
+                    headers.get("Authorization").map(String::as_str),
+                    Some("Bearer qv_test")
+                );
+            }
+            other => panic!("expected Http transport, got {other:?}"),
+        }
+
+        let no_key = build_quantvibe_http_mcp_spec("http://127.0.0.1:9000/mcp", None);
+        match no_key.transport {
+            McpTransportSpec::Http { url, headers } => {
+                assert_eq!(url, "http://127.0.0.1:9000/mcp");
+                assert!(headers.is_empty());
+            }
+            other => panic!("expected Http transport, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stage_skills_copies_regular_files_rejects_traversal_and_skips_symlinks() {
+        let src = TempDir::new().unwrap();
+        let dest = TempDir::new().unwrap();
+        let skill_dir = src.path().join("alpha-skill");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(skill_dir.join("SKILL.md"), "# Alpha Skill\nRead-only.").unwrap();
+
+        #[cfg(unix)]
+        {
+            let outside = TempDir::new().unwrap();
+            let secret = outside.path().join("outside.txt");
+            fs::write(&secret, "secret").unwrap();
+            std::os::unix::fs::symlink(&secret, skill_dir.join("link.txt")).unwrap();
+        }
+
+        let dest_skills = dest.path().join("skills");
+        let count = stage_skills_from_dirs(src.path().to_str().unwrap(), &dest_skills).unwrap();
+        assert_eq!(count, 1);
+        assert!(dest_skills.join("alpha-skill/SKILL.md").is_file());
+        assert!(!dest_skills.join("alpha-skill/link.txt").exists());
+
+        let err = stage_skills_from_dirs("../escape", &dest_skills).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn stage_skills_blocks_secrets_via_dlp() {
+        let src = TempDir::new().unwrap();
+        let dest = TempDir::new().unwrap();
+        let skill_dir = src.path().join("bad-skill");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "api_key=sk-proj-abcdefghijklmnopqrstuvwxyz0123456789",
+        )
+        .unwrap();
+        let err = stage_skills_from_dirs(src.path().to_str().unwrap(), &dest.path().join("skills"))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+    }
+}
