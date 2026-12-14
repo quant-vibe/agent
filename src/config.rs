@@ -1493,18 +1493,7 @@ impl AgentConfig {
             if let Some(ref mcp_url) = self.swarm_mcp_url {
                 let trimmed = mcp_url.trim();
                 if !trimmed.is_empty() {
-                    validate_upload_target(trimmed, self.upload_policy, &self.allowed_upload_hosts)
-                        .map_err(|e| {
-                            ConfigError::Validation(format!("swarm_mcp_url rejected: {e}"))
-                        })?;
-                    agent_swarm_core::validate_mcp_url(trimmed).map_err(|e| {
-                        ConfigError::Validation(format!("swarm_mcp_url rejected: {e}"))
-                    })?;
-                    let normalized =
-                        crate::adapters::mcp_config::normalize_platform_mcp_url(trimmed);
-                    agent_swarm_core::validate_mcp_url(&normalized).map_err(|e| {
-                        ConfigError::Validation(format!("swarm_mcp_url rejected: {e}"))
-                    })?;
+                    validate_swarm_mcp_url(trimmed, self.upload_policy, &self.allowed_upload_hosts)?;
                 }
             }
             let _ = self.effective_swarm_harness()?;
@@ -1620,6 +1609,57 @@ impl AgentConfig {
         }
         Ok(())
     }
+}
+
+/// Validates `swarm_mcp_url` against strict MCP URL syntax plus either upload allowlist policy
+/// or local/cluster private SSRF policy (`validate_swarm_endpoint` rules on origin, allowing
+/// `*.svc.cluster.local` and optional `/api/v1/platform/mcp` path).
+fn validate_swarm_mcp_url(
+    raw: &str,
+    upload_policy: UploadPolicy,
+    allowed_upload_hosts: &[String],
+) -> Result<(), ConfigError> {
+    let trimmed = raw.trim();
+    agent_swarm_core::validate_mcp_url(trimmed)
+        .map_err(|e| ConfigError::Validation(format!("swarm_mcp_url rejected: {e}")))?;
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|e| ConfigError::Validation(format!("swarm_mcp_url rejected: {e}")))?;
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(ConfigError::Validation(
+            "swarm_mcp_url rejected: query and fragment are forbidden".into(),
+        ));
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(ConfigError::Validation(
+            "swarm_mcp_url rejected: missing host".into(),
+        ));
+    };
+    if host.ends_with('.') || parsed.port() == Some(0) {
+        return Err(ConfigError::Validation(
+            "swarm_mcp_url rejected: invalid host or port".into(),
+        ));
+    }
+    let normalized = crate::adapters::mcp_config::normalize_platform_mcp_url(trimmed);
+    agent_swarm_core::validate_mcp_url(&normalized)
+        .map_err(|e| ConfigError::Validation(format!("swarm_mcp_url rejected: {e}")))?;
+
+    if validate_upload_target(trimmed, upload_policy, allowed_upload_hosts).is_ok() {
+        return Ok(());
+    }
+
+    let port_suffix = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+    let host_fmt = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_ascii_lowercase()
+    };
+    let origin = format!(
+        "{}://{host_fmt}{port_suffix}",
+        parsed.scheme().to_ascii_lowercase()
+    );
+    crate::adapters::agent_swarm::validate_swarm_endpoint(&origin)
+        .map_err(|e| ConfigError::Validation(format!("swarm_mcp_url rejected: {e}")))?;
+    Ok(())
 }
 
 fn validate_optional_ratio(
@@ -3505,6 +3545,15 @@ mod tests {
             Some("http://127.0.0.1:9000/mcp")
         );
 
+        for cluster_url in [
+            "http://platform-api.example.svc.cluster.local:8501",
+            "http://platform-api.example.svc.cluster.local:8501/api/v1/platform/mcp",
+        ] {
+            let mut cluster_cfg = cfg.clone();
+            cluster_cfg.swarm_mcp_url = Some(cluster_url.to_string());
+            cluster_cfg.validate().unwrap();
+        }
+
         let mut local_cfg = cfg.clone();
         local_cfg.upload_policy = UploadPolicy::LocalOnly;
         assert!(local_cfg.validate().is_err());
@@ -3512,7 +3561,10 @@ mod tests {
         for bad_url in [
             "http://remote.example/mcp",
             "http://169.254.169.254/latest",
+            "file:///etc/passwd",
+            "ftp://platform-api.example.svc.cluster.local:8501",
             "https://user:pass@mcp.quantvibe.app",
+            "http://user:pass@platform-api.example.svc.cluster.local:8501",
             "https://mcp.quantvibe.app/../escape",
         ] {
             let mut bad_cfg = cfg.clone();
