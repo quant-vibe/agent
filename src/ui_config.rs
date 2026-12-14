@@ -420,6 +420,12 @@ fn merge_risk_overrides(dst: &mut RiskOverrides, src: &RiskOverrides) {
     if src.max_limit_collar_pct.is_some() {
         dst.max_limit_collar_pct = src.max_limit_collar_pct;
     }
+    if src.min_reward_risk_ratio.is_some() {
+        dst.min_reward_risk_ratio = src.min_reward_risk_ratio;
+    }
+    if src.max_trade_risk_pct_nav.is_some() {
+        dst.max_trade_risk_pct_nav = src.max_trade_risk_pct_nav;
+    }
     if src.max_order_notional_usd.is_some() {
         dst.max_order_notional_usd = src.max_order_notional_usd;
     }

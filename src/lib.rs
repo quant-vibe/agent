@@ -5,6 +5,7 @@ pub mod cedar_guard;
 pub mod cli;
 pub mod config;
 pub mod crowdsource_report;
+pub mod cycle_guards;
 pub mod decimal;
 pub mod deep_analysis_worker;
 pub mod dexter;

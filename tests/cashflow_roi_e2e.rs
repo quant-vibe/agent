@@ -269,7 +269,7 @@ async fn spawn_telemetry_capture_server(
                                     200,
                                     json!({
                                         "quotes": [
-                                            {"symbol": "SPY", "price": 600.0, "change_pct": 0.1}
+                                            {"symbol": "SPY", "price": 600.0, "bid": 599.95, "ask": 600.05, "as_of_utc": Utc::now().to_rfc3339(), "change_pct": 0.1}
                                         ]
                                     }),
                                 )

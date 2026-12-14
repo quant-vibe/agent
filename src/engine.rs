@@ -15,7 +15,7 @@ use crate::broker::alpaca::{parse_occ_option_symbol_full, AlpacaBroker};
 use crate::broker::gateway::TradeGatewayBroker;
 use crate::broker::{
     AssetSpec, Broker, BrokerError, BrokerFill, DailyOrderStats, LiveQuote, MarketClock,
-    OpenOrder, OrderSubmission, ReplaceOrderRequest,
+    OpenOrder, OrderSubmission,
 };
 use crate::config::{AdapterKind, AgentConfig, BrokerKind, ConfigError, ExecutionEnv};
 use crate::decimal::{DecimalError, DecimalValue, FixedDecimal};
@@ -24,8 +24,12 @@ use crate::dexter::{
 };
 use crate::dlp::{redact_secrets, scan_json, scan_text, DlpScanMode, DlpScanReport};
 use crate::exit_manager::{
-    build_exit_order_intent, deterministic_exit_client_order_id, ExitOrderManager,
+    build_exit_order_intent_for_side, deterministic_exit_client_order_id, ExitOrderManager,
     OrderFillCallbackEvent, UnprotectedHolding,
+};
+use crate::cycle_guards::{
+    closed_session_stand_pat_decision, should_preserve_agent_open_order,
+    should_skip_closed_session_llm, validate_order_adjustment_risk_bounds,
 };
 use crate::permission::{
     build_order_permission_input, build_permission_prompt_summary, build_sector_by_symbol,
@@ -576,6 +580,28 @@ pub fn clamp_remote_risk_profile_with_env(
         auto_place_exit_orders: remote.auto_place_exit_orders
             || baseline.auto_place_exit_orders,
         wash_sale_policy: remote.wash_sale_policy.stricter(baseline.wash_sale_policy),
+        min_reward_risk_ratio: {
+            let valid_rr = remote
+                .min_reward_risk_ratio
+                .filter(|v| v.is_finite() && *v > 0.0 && *v <= 20.0);
+            match (valid_rr, baseline.min_reward_risk_ratio) {
+                (Some(r), Some(b)) => Some(r.max(b)),
+                (Some(r), None) => Some(r.max(0.50)),
+                (None, Some(b)) => Some(b),
+                (None, None) => remote.min_reward_risk_ratio.map(|_| 0.50),
+            }
+        },
+        max_trade_risk_pct_nav: {
+            let valid_risk = remote
+                .max_trade_risk_pct_nav
+                .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0);
+            match (valid_risk, baseline.max_trade_risk_pct_nav) {
+                (Some(r), Some(b)) => Some(r.min(b)),
+                (Some(r), None) => Some(r),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            }
+        },
     }
 }
 
@@ -2274,8 +2300,21 @@ pub async fn run_once_cycle(
         temp_ctx.account = pre_snapshot.clone();
     }
 
-    // 4. Invoke configured decision adapter (Turn 0)
-    let mut decision = adapter.decide(&temp_ctx).await?;
+    // 4. Invoke configured decision adapter (Turn 0) — skip when session cannot trade equities/options
+    //    and off-hours paper orders are disabled, while completing telemetry & fill sync cleanly.
+    let mut decision = if should_skip_closed_session_llm(
+        active_session,
+        risk_policy.allow_off_hours_paper_orders,
+    ) {
+        tracing::info!(
+            run_id = %run_id,
+            session = %active_session,
+            "skipping LLM adapter.decide during closed market session"
+        );
+        closed_session_stand_pat_decision(active_session)
+    } else {
+        adapter.decide(&temp_ctx).await?
+    };
     let mut tool_calls_count = decision.tool_calls_count;
     let mut web_searches_count = decision.web_searches_count;
     let mut tool_names = decision.tool_names.clone();
@@ -2602,11 +2641,12 @@ pub async fn run_once_cycle(
         && dexter_report.passed
         && !decision.order_adjustments.is_empty()
     {
-        execute_order_adjustments(
+        execute_order_adjustments_with_policy(
             config,
             broker,
             &broker_caps,
             risk_policy.allow_extended_hours,
+            risk_policy.min_reward_risk_ratio,
             &pre_snapshot,
             &open_orders,
             managed_set.as_ref(),
@@ -2840,13 +2880,12 @@ pub async fn run_once_cycle(
                         runtime_state.record_wash_sale_losses(&loss_recs, Utc::now());
                     }
 
-                    // Persist PendingExitPlan for opening BUY entries & trigger idempotent exit
-                    // arming on instant fill (no-op if broker bracket or gateway already armed it!).
-                    let is_opening_buy = order.side == OrderSide::Buy
-                        && risk_effect != PermissionRiskEffect::RiskReducing;
+                    // Persist PendingExitPlan for opening entries (long BUY & short SELL) & trigger
+                    // idempotent exit arming on instant fill (no-op if broker bracket already armed it!).
+                    let is_opening_entry = risk_effect != PermissionRiskEffect::RiskReducing;
                     let has_explicit_exit_plan =
                         order.take_profit_price.is_some() || order.stop_loss_price.is_some();
-                    if is_opening_buy && has_explicit_exit_plan {
+                    if is_opening_entry && has_explicit_exit_plan {
                         let now_iso = Utc::now().to_rfc3339();
                         let bracket_native = order.order_class == Some(OrderClass::Bracket);
                         let plan = PendingExitPlan {
@@ -2889,7 +2928,10 @@ pub async fn run_once_cycle(
                                     AssetType::Option => "option".to_string(),
                                     _ => "equity".to_string(),
                                 },
-                                side: "buy".to_string(),
+                                side: match fill.side {
+                                    OrderSide::Sell => "sell_to_open".to_string(),
+                                    OrderSide::Buy => "buy".to_string(),
+                                },
                                 filled_qty: fill.quantity.to_string(),
                                 filled_avg_price: fill.fill_price.to_string(),
                                 order_status: "filled".to_string(),
@@ -2954,11 +2996,10 @@ pub async fn run_once_cycle(
                             completed: false,
                         },
                     );
-                    let is_opening_buy = order.side == OrderSide::Buy
-                        && risk_effect != PermissionRiskEffect::RiskReducing;
+                    let is_opening_entry = risk_effect != PermissionRiskEffect::RiskReducing;
                     let has_explicit_exit_plan =
                         order.take_profit_price.is_some() || order.stop_loss_price.is_some();
-                    if is_opening_buy && has_explicit_exit_plan {
+                    if is_opening_entry && has_explicit_exit_plan {
                         let bracket_native = order.order_class == Some(OrderClass::Bracket);
                         runtime_state.record_pending_exit_plan(PendingExitPlan {
                             entry_order_id: broker_order_ref.clone(),
@@ -4583,11 +4624,7 @@ pub fn find_inflight_chain_blocker<'a>(
         return None;
     }
     let existing_compound = is_compound_exit_order_class(existing.order_class.as_deref());
-    let existing_parent = existing
-        .parent_order_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let existing_group = crate::risk::oco_group_id(existing);
     open_orders.iter().find(|other| {
         let other_ref = other.broker_order_ref.trim();
         if other_ref.is_empty()
@@ -4604,17 +4641,13 @@ pub fn find_inflight_chain_blocker<'a>(
         if !is_inflight {
             return false;
         }
-        let other_parent = other
-            .parent_order_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let other_group = crate::risk::oco_group_id(other);
         let same_leg_type = other.order_type == existing.order_type;
         let chain_linked = existing_compound
             || is_compound_exit_order_class(other.order_class.as_deref())
-            || existing_parent.is_some_and(|p| p == other_ref)
-            || other_parent
-                .is_some_and(|p| p == existing_ref || existing_parent.is_some_and(|ep| ep == p));
+            || existing_group.is_some_and(|g| g == other_ref)
+            || other_group
+                .is_some_and(|g| g == existing_ref || existing_group.is_some_and(|eg| eg == g));
         same_leg_type || chain_linked
     })
 }
@@ -4689,6 +4722,40 @@ pub async fn execute_order_adjustments(
     adjustments: &[OrderAdjustment],
     runtime_state: &mut AgentRuntimeState,
 ) -> usize {
+    execute_order_adjustments_with_policy(
+        config,
+        broker,
+        broker_caps,
+        allow_extended_hours,
+        FixedDecimal::from_str_exact("0.50").unwrap(),
+        pre_snapshot,
+        open_orders,
+        managed_set,
+        closing_symbols_in_batch,
+        market_session,
+        run_id,
+        adjustments,
+        runtime_state,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_order_adjustments_with_policy(
+    config: &AgentConfig,
+    broker: &dyn Broker,
+    broker_caps: &crate::broker::BrokerCapabilities,
+    allow_extended_hours: bool,
+    min_reward_risk_ratio: FixedDecimal,
+    pre_snapshot: &AccountSnapshot,
+    open_orders: &[OpenOrder],
+    managed_set: Option<&BTreeSet<String>>,
+    closing_symbols_in_batch: &BTreeSet<String>,
+    market_session: Option<&MarketSessionContext>,
+    run_id: &str,
+    adjustments: &[OrderAdjustment],
+    runtime_state: &mut AgentRuntimeState,
+) -> usize {
     if is_kill_switch_active(config) && !config.kill_switch_allow_risk_reducing {
         tracing::warn!("kill switch active; skipping AI order_adjustments");
         return 0;
@@ -4706,7 +4773,7 @@ pub async fn execute_order_adjustments(
         if closing_symbols_in_batch.contains(&sym) {
             tracing::info!(
                 symbol = %sym,
-                "skipping order_adjustment because an approved closing SELL order for this symbol is already queued in this cycle"
+                "skipping order_adjustment because an approved closing order for this symbol is already queued in this cycle"
             );
             continue;
         }
@@ -4719,10 +4786,22 @@ pub async fn execute_order_adjustments(
         let Some(pos) = pre_snapshot
             .positions
             .iter()
-            .find(|p| symbols_equal(&p.symbol, &sym) && p.quantity.is_positive())
+            .find(|p| symbols_equal(&p.symbol, &sym) && !p.quantity.is_zero())
         else {
-            tracing::warn!(symbol = %sym, "skipping order_adjustment: no live long position held");
+            tracing::warn!(symbol = %sym, "skipping order_adjustment: no live position held");
             continue;
+        };
+        let is_short = pos.quantity.is_negative();
+        let abs_pos_qty = pos.quantity.abs().unwrap_or(FixedDecimal::ZERO);
+        let expected_close_side = if is_short {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
+        let entry_side = if is_short {
+            OrderSide::Sell
+        } else {
+            OrderSide::Buy
         };
 
         // Validate positive prices & tick alignment deterministically.
@@ -4741,13 +4820,13 @@ pub async fn execute_order_adjustments(
             continue;
         }
         if let (Some(sp), Some(slp)) = (adj.new_stop_price, adj.new_stop_limit_price) {
-            if slp > sp {
-                tracing::warn!(symbol = %sym, "skipping order_adjustment: stop_limit_price > stop_price on SELL");
+            if (!is_short && slp > sp) || (is_short && slp < sp) {
+                tracing::warn!(symbol = %sym, "skipping order_adjustment: stop_limit_price conflicts with stop_price direction");
                 continue;
             }
         }
         if let Some(qty) = adj.new_quantity {
-            if !qty.is_positive() || qty > pos.quantity {
+            if !qty.is_positive() || qty > abs_pos_qty {
                 tracing::warn!(
                     symbol = %sym,
                     new_qty = %qty,
@@ -4767,8 +4846,20 @@ pub async fn execute_order_adjustments(
                     tracing::warn!(symbol = %sym, order_id = %oid, "skipping order_adjustment: resting order not found");
                     continue;
                 };
-                if existing.side != OrderSide::Sell {
+                if existing.side != expected_close_side {
                     tracing::warn!(symbol = %sym, order_id = %oid, "skipping order_adjustment on non-closing side");
+                    continue;
+                }
+                if let Err(reason) = validate_order_adjustment_risk_bounds(
+                    &sym,
+                    pos,
+                    adj,
+                    Some(existing),
+                    open_orders,
+                    runtime_state,
+                    min_reward_risk_ratio,
+                ) {
+                    tracing::warn!(symbol = %sym, order_id = %oid, reason, "skipping unsafe order_adjustment");
                     continue;
                 }
                 if is_non_replaceable_order_status(&existing.status) {
@@ -4792,13 +4883,21 @@ pub async fn execute_order_adjustments(
                     );
                     continue;
                 }
-                let replace_req = ReplaceOrderRequest {
-                    quantity: adj.new_quantity,
-                    limit_price: adj.new_limit_price,
-                    stop_price: adj.new_stop_price,
-                    stop_limit_price: adj.new_stop_limit_price,
-                    ..Default::default()
-                };
+                let replace_req = crate::cycle_guards::build_replace_order_request(
+                    existing,
+                    adj.new_quantity,
+                    adj.new_limit_price,
+                    adj.new_stop_price,
+                    adj.new_stop_limit_price,
+                );
+                if crate::cycle_guards::replace_request_is_empty(&replace_req) {
+                    tracing::info!(
+                        symbol = %sym,
+                        order_id = %oid,
+                        "skipping no-op order_adjustment: all replace fields are empty after unchanged advanced-order qty omission"
+                    );
+                    continue;
+                }
                 match broker.replace_order(oid, &replace_req).await {
                     Ok(replaced) => {
                         adjusted_count += 1;
@@ -4884,14 +4983,14 @@ pub async fn execute_order_adjustments(
                                 open_orders,
                                 runtime_state,
                             );
-                        let regular_compound_drops_sl =
-                            is_compound_exit_order_class(existing.order_class.as_deref())
-                                && preview_sl.is_none()
-                                && preview_tp.is_some();
+                        let regular_compound_drops_sl = (is_compound_exit_order_class(
+                            existing.order_class.as_deref(),
+                        ) || crate::risk::oco_group_id(existing).is_some())
+                            && (preview_sl.is_none() || preview_tp.is_none());
                         let preview_qty = adj
                             .new_quantity
                             .unwrap_or(existing.remaining_quantity)
-                            .min(pos.quantity);
+                            .min(abs_pos_qty);
                         if market_closed
                             || is_overnight
                             || ext_compound_exit
@@ -5025,8 +5124,15 @@ pub async fn execute_order_adjustments(
                         let fresh_qty = fresh_snap
                             .positions
                             .into_iter()
-                            .find(|p| symbols_equal(&p.symbol, &sym) && p.quantity.is_positive())
-                            .map(|p| p.quantity)
+                            .find(|p| {
+                                symbols_equal(&p.symbol, &sym)
+                                    && if is_short {
+                                        p.quantity.is_negative()
+                                    } else {
+                                        p.quantity.is_positive()
+                                    }
+                            })
+                            .and_then(|p| p.quantity.abs().ok())
                             .unwrap_or(FixedDecimal::ZERO);
                         if !fresh_qty.is_positive() {
                             remove_cancelled_exit_order_id(runtime_state, &sym, oid);
@@ -5062,9 +5168,10 @@ pub async fn execute_order_adjustments(
                                     adj.new_stop_limit_price,
                                 )
                             };
-                        let intent = match build_exit_order_intent(
+                        let intent = match build_exit_order_intent_for_side(
                             &sym,
                             pos.asset_type,
+                            entry_side,
                             target_qty,
                             tp,
                             sl,
@@ -5159,19 +5266,24 @@ pub async fn execute_order_adjustments(
             }
             None => {
                 // Attach a fresh resting exit order to an UNPROTECTED_HOLDING chosen by AI!
-                if let (Some(tp), Some(sl)) = (adj.new_limit_price, adj.new_stop_price) {
-                    if tp <= sl {
-                        tracing::warn!(symbol = %sym, "skipping attach_exit: take_profit <= stop_loss");
-                        continue;
-                    }
+                if let Err(reason) = validate_order_adjustment_risk_bounds(
+                    &sym,
+                    pos,
+                    adj,
+                    None,
+                    open_orders,
+                    runtime_state,
+                    min_reward_risk_ratio,
+                ) {
+                    tracing::warn!(symbol = %sym, reason, "skipping unsafe attach_exit order_adjustment");
+                    continue;
                 }
                 let covered = crate::exit_manager::covered_exit_qty_deduped(
                     open_orders,
                     &sym,
-                    OrderSide::Sell,
+                    expected_close_side,
                 );
-                let uncovered = pos
-                    .quantity
+                let uncovered = abs_pos_qty
                     .checked_sub(covered)
                     .unwrap_or(FixedDecimal::ZERO);
                 if !uncovered.is_positive() {
@@ -5188,9 +5300,10 @@ pub async fn execute_order_adjustments(
                 } else {
                     adj.rationale.clone()
                 };
-                if let Ok(intent) = build_exit_order_intent(
+                if let Ok(intent) = build_exit_order_intent_for_side(
                     &sym,
                     pos.asset_type,
+                    entry_side,
                     target_qty,
                     adj.new_limit_price,
                     adj.new_stop_price,
@@ -5233,7 +5346,7 @@ pub async fn execute_order_adjustments(
                                 client_order_id: cid,
                                 symbol: sym.clone(),
                                 asset_type: pos.asset_type,
-                                side: OrderSide::Buy,
+                                side: entry_side,
                                 qty: target_qty,
                                 entry_price: Some(pos.avg_cost),
                                 take_profit_price: intent.take_profit_price,
@@ -5296,6 +5409,24 @@ async fn reconcile_open_orders(
         });
     }
 
+    let is_closed_or_ext = crate::risk::resolve_active_market_session(base_risk_ctx)
+        .is_some_and(|ms| ms.is_closed_or_break() || ms.is_extended_hours());
+    let mut pos_qty_by_sym: BTreeMap<String, FixedDecimal> = BTreeMap::new();
+    for p in &pre_snapshot.positions {
+        let sym = canonicalize_symbol(&p.symbol);
+        if !sym.is_empty() {
+            let entry = pos_qty_by_sym.entry(sym).or_insert(FixedDecimal::ZERO);
+            *entry = entry.checked_add(p.quantity).unwrap_or(*entry);
+        }
+    }
+    let mut sym_intents_refs: BTreeMap<String, Vec<OrderIntent>> = BTreeMap::new();
+    for ord in &approved_orders {
+        let sym = canonicalize_symbol(&ord.symbol);
+        if !sym.is_empty() {
+            sym_intents_refs.entry(sym).or_default().push(ord.clone());
+        }
+    }
+
     let mut sym_intent_counts: BTreeMap<String, usize> = BTreeMap::new();
     for ord in &approved_orders {
         let sym = canonicalize_symbol(&ord.symbol);
@@ -5306,6 +5437,23 @@ async fn reconcile_open_orders(
     // Include agent-managed exit orders (`exit_*` client_order_id, tracked PendingExitPlan exit IDs,
     // and bracket child legs parented to tracked agent entries) so cancel-before-close works cleanly
     // while strictly preserving human/manual foreign orders.
+    let mut agent_oco_groups: HashSet<&str> = HashSet::new();
+    let is_direct_agent_owned = |open: &OpenOrder| -> bool {
+        (!agent_order_prefix.is_empty() && open.client_order_id.starts_with(agent_order_prefix))
+            || open.client_order_id.starts_with("exit_")
+            || tracked_exit_order_ids.contains(&open.broker_order_ref)
+            || crate::risk::oco_group_id(open).is_some_and(|gid| {
+                tracked_exit_order_ids.contains(gid) || tracked_entry_order_ids.contains(gid)
+            })
+    };
+    for open in open_orders {
+        if is_direct_agent_owned(open) {
+            if let Some(gid) = crate::risk::oco_group_id(open) {
+                agent_oco_groups.insert(gid);
+            }
+        }
+    }
+
     let mut agent_open_by_sym: BTreeMap<String, Vec<&OpenOrder>> = BTreeMap::new();
     let mut foreign_open_by_sym: BTreeMap<String, Vec<&OpenOrder>> = BTreeMap::new();
     for open in open_orders {
@@ -5313,14 +5461,8 @@ async fn reconcile_open_orders(
         if sym.is_empty() {
             continue;
         }
-        let is_agent_owned = (!agent_order_prefix.is_empty()
-            && open.client_order_id.starts_with(agent_order_prefix))
-            || open.client_order_id.starts_with("exit_")
-            || tracked_exit_order_ids.contains(&open.broker_order_ref)
-            || open
-                .parent_order_id
-                .as_deref()
-                .is_some_and(|pid| tracked_entry_order_ids.contains(pid));
+        let is_agent_owned = is_direct_agent_owned(open)
+            || crate::risk::oco_group_id(open).is_some_and(|gid| agent_oco_groups.contains(gid));
         if is_agent_owned {
             agent_open_by_sym.entry(sym).or_default().push(open);
         } else {
@@ -5380,7 +5522,28 @@ async fn reconcile_open_orders(
         }
 
         if let Some(list) = sym_agent_open {
+            let sym_intents_vec: Vec<&OrderIntent> = sym_intents_refs
+                .get(&sym)
+                .map(|v| v.iter().collect())
+                .unwrap_or_default();
+            let pos_qty = pos_qty_by_sym.get(&sym).copied().unwrap_or(FixedDecimal::ZERO);
             for open in list {
+                if should_preserve_agent_open_order(
+                    open,
+                    &sym_intents_vec,
+                    pos_qty,
+                    tracked_exit_order_ids,
+                    tracked_entry_order_ids,
+                    is_closed_or_ext,
+                ) {
+                    tracing::info!(
+                        symbol = %sym,
+                        broker_order_ref = %open.broker_order_ref,
+                        side = %open.side.as_wire_str(),
+                        "preserving protective exit / resting RTH bracket order during open-order reconciliation"
+                    );
+                    continue;
+                }
                 if seen_cancel_refs.insert(open.broker_order_ref.clone()) {
                     cancel_queue.push(open);
                 }
@@ -7741,6 +7904,8 @@ mod tests {
             require_bracket_on_entry: false,
             auto_place_exit_orders: false,
             wash_sale_policy: crate::wash_sale::WashSalePolicy::Off,
+            min_reward_risk_ratio: Some(0.1),
+            max_trade_risk_pct_nav: Some(0.5),
         };
         let clamped = clamp_remote_risk_profile(&loosened, &bundled.risk_profile);
         assert!(clamped.require_bracket_on_entry);
@@ -7753,6 +7918,25 @@ mod tests {
         assert!(clamped.max_single_position_pct <= bundled.risk_profile.max_single_position_pct);
         assert!(clamped.max_orders_per_cycle <= bundled.risk_profile.max_orders_per_cycle);
         assert!(clamped.max_limit_collar_pct <= bundled.risk_profile.max_limit_collar_pct);
+        assert_eq!(clamped.min_reward_risk_ratio, Some(0.50));
+        assert_eq!(clamped.max_trade_risk_pct_nav, Some(0.5));
+
+        for bad in [0.0_f64, -0.1, f64::NAN] {
+            let mut bad_remote = loosened.clone();
+            bad_remote.min_reward_risk_ratio = Some(bad);
+            bad_remote.max_trade_risk_pct_nav = Some(bad);
+
+            let mut baseline_with_bounds = bundled.risk_profile.clone();
+            baseline_with_bounds.min_reward_risk_ratio = Some(1.50);
+            baseline_with_bounds.max_trade_risk_pct_nav = Some(0.015);
+            let clamped_b = clamp_remote_risk_profile(&bad_remote, &baseline_with_bounds);
+            assert_eq!(clamped_b.min_reward_risk_ratio, Some(1.50));
+            assert_eq!(clamped_b.max_trade_risk_pct_nav, Some(0.015));
+
+            let clamped_none = clamp_remote_risk_profile(&bad_remote, &bundled.risk_profile);
+            assert_eq!(clamped_none.min_reward_risk_ratio, Some(0.50));
+            assert_eq!(clamped_none.max_trade_risk_pct_nav, None);
+        }
     }
 
     #[test]
@@ -8914,5 +9098,320 @@ mod tests {
         assert!(!bundled_semver_is_newer("1.4.0", "1.4.0"));
         assert!(!bundled_semver_is_newer("1.3.0", "1.4.0"));
         assert!(!bundled_semver_is_newer("1.4.0-rc1", "1.3.0"));
+    }
+
+    #[tokio::test]
+    async fn reconcile_open_orders_preserves_alpaca_oco_parent_and_held_child_order_independent() {
+        let fd = |s: &str| FixedDecimal::from_str_exact(s).unwrap();
+        let broker = crate::broker::gateway::TradeGatewayBroker::new(
+            "http://127.0.0.1:1".to_string(),
+            Some("loopback-oco-tok".to_string()),
+            crate::config::ExecutionEnv::Paper,
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        let mut pre_snapshot = AccountSnapshot {
+            equity_nav: fd("50000"),
+            cash: fd("49000"),
+            buying_power: fd("49000"),
+            last_equity: fd("50000"),
+            as_of_utc: Utc::now().to_rfc3339(),
+            positions: vec![crate::risk::PositionSnapshot {
+                symbol: "BB".to_string(),
+                asset_type: AssetType::Equity,
+                quantity: fd("10"),
+                avg_cost: fd("100"),
+                mark_price: fd("102"),
+                market_value: fd("1020"),
+                unrealized_pnl: fd("20"),
+                option_type: None,
+                strike: None,
+                expiration: None,
+            }],
+            ..Default::default()
+        };
+        let parent_tp = OpenOrder {
+            broker_order_ref: "bb-oco-P".to_string(),
+            client_order_id: "exit_bb_tp".to_string(),
+            symbol: "BB".to_string(),
+            asset_type: AssetType::Equity,
+            side: OrderSide::Sell,
+            order_type: crate::risk::OrderType::Limit,
+            quantity: fd("10"),
+            filled_quantity: FixedDecimal::ZERO,
+            remaining_quantity: fd("10"),
+            notional: None,
+            limit_price: Some(fd("130")),
+            stop_price: None,
+            status: "new".to_string(),
+            order_class: Some("oco".to_string()),
+            time_in_force: Some("gtc".to_string()),
+            submitted_at_utc: None,
+            parent_order_id: None,
+        };
+        let held_child_sl = OpenOrder {
+            broker_order_ref: "bb-oco-C".to_string(),
+            client_order_id: "alpaca-auto-child".to_string(),
+            symbol: "BB".to_string(),
+            asset_type: AssetType::Equity,
+            side: OrderSide::Sell,
+            order_type: crate::risk::OrderType::StopLimit,
+            quantity: fd("10"),
+            filled_quantity: FixedDecimal::ZERO,
+            remaining_quantity: fd("10"),
+            notional: None,
+            limit_price: Some(fd("94")),
+            stop_price: Some(fd("95")),
+            status: "held".to_string(),
+            order_class: None,
+            time_in_force: Some("gtc".to_string()),
+            submitted_at_utc: None,
+            parent_order_id: Some("bb-oco-P".to_string()),
+        };
+        let addon_buy = OrderIntent {
+            client_order_id: "qv-ag-bb-add".to_string(),
+            symbol: "BB".to_string(),
+            asset_type: AssetType::Equity,
+            side: OrderSide::Buy,
+            order_type: crate::risk::OrderType::Limit,
+            quantity: fd("5"),
+            limit_price: Some(fd("102")),
+            stop_price: None,
+            option_type: None,
+            strike: None,
+            expiration: None,
+            position_intent: None,
+            extended_hours: false,
+            time_in_force: Some("day".to_string()),
+            order_class: Some(crate::risk::OrderClass::Simple),
+            take_profit_price: Some(fd("132")),
+            stop_loss_price: Some(fd("82")),
+            stop_loss_limit_price: None,
+            rationale: "add on above stop".to_string(),
+        };
+        let spot_prices = BTreeMap::from([("BB".to_string(), fd("102"))]);
+        let risk_policy = RiskPolicy::default();
+        let ledger = crate::state::FundingPerformanceLedger::default();
+        let risk_ctx = RiskEvalContext::default();
+        let tracked_exit_ids = HashSet::from(["bb-oco-P".to_string()]);
+
+        for open_orders in [
+            vec![parent_tp.clone(), held_child_sl.clone()],
+            vec![held_child_sl.clone(), parent_tp.clone()],
+        ] {
+            let mut rejected = Vec::new();
+            let rec = reconcile_open_orders(
+                &broker,
+                &risk_policy,
+                &mut pre_snapshot,
+                &ledger,
+                FixedDecimal::ZERO,
+                &spot_prices,
+                &open_orders,
+                "qv-ag-",
+                &tracked_exit_ids,
+                &HashSet::new(),
+                vec![addon_buy.clone()],
+                &mut rejected,
+                &risk_ctx,
+                false,
+            )
+            .await
+            .unwrap();
+            assert!(rejected.is_empty(), "unexpected rejections: {:?}", rejected);
+            assert_eq!(rec.orders_cancelled, 0);
+            assert_eq!(rec.orders_to_submit.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_order_adjustments_skips_noop_replace_and_preserves_oco_child_sl_on_error() {
+        use bytes::Bytes;
+        use http_body_util::Full;
+        use hyper::body::Incoming;
+        use hyper::service::service_fn;
+        use hyper::{Request, Response, StatusCode};
+        use hyper_util::rt::TokioIo;
+        use std::convert::Infallible;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+
+        let patch_hits = Arc::new(AtomicUsize::new(0));
+        let delete_hits = Arc::new(AtomicUsize::new(0));
+        let ph = Arc::clone(&patch_hits);
+        let dh = Arc::clone(&delete_hits);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let ph = Arc::clone(&ph);
+                let dh = Arc::clone(&dh);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let ph = Arc::clone(&ph);
+                        let dh = Arc::clone(&dh);
+                        async move {
+                            let (code, body) = match req.method().as_str() {
+                                "PATCH" => {
+                                    ph.fetch_add(1, Ordering::SeqCst);
+                                    (400u16, r#"{"error":"bad request"}"#)
+                                }
+                                "DELETE" => {
+                                    dh.fetch_add(1, Ordering::SeqCst);
+                                    (204u16, "")
+                                }
+                                _ => (200u16, "{}"),
+                            };
+                            let resp = Response::builder()
+                                .status(StatusCode::from_u16(code).unwrap())
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(body)))
+                                .unwrap();
+                            Ok::<_, Infallible>(resp)
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, svc)
+                        .await;
+                });
+            }
+        });
+
+        let broker = crate::broker::gateway::TradeGatewayBroker::new(
+            format!("http://127.0.0.1:{}", addr.port()),
+            Some("loopback-adj-tok".to_string()),
+            crate::config::ExecutionEnv::Paper,
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        let fd = |s: &str| FixedDecimal::from_str_exact(s).unwrap();
+        let snap = AccountSnapshot {
+            equity_nav: fd("50000"),
+            cash: fd("49000"),
+            buying_power: fd("49000"),
+            last_equity: fd("50000"),
+            as_of_utc: Utc::now().to_rfc3339(),
+            positions: vec![crate::risk::PositionSnapshot {
+                symbol: "BB".to_string(),
+                asset_type: AssetType::Equity,
+                quantity: fd("10"),
+                avg_cost: fd("100"),
+                mark_price: fd("102"),
+                market_value: fd("1020"),
+                unrealized_pnl: fd("20"),
+                option_type: None,
+                strike: None,
+                expiration: None,
+            }],
+            ..Default::default()
+        };
+        let parent_tp = OpenOrder {
+            broker_order_ref: "bb-tp".to_string(),
+            client_order_id: "exit_bb_tp".to_string(),
+            symbol: "BB".to_string(),
+            asset_type: AssetType::Equity,
+            side: OrderSide::Sell,
+            order_type: crate::risk::OrderType::Limit,
+            quantity: fd("10"),
+            filled_quantity: FixedDecimal::ZERO,
+            remaining_quantity: fd("10"),
+            notional: None,
+            limit_price: Some(fd("130")),
+            stop_price: None,
+            status: "new".to_string(),
+            order_class: Some("oco".to_string()),
+            time_in_force: Some("gtc".to_string()),
+            submitted_at_utc: None,
+            parent_order_id: None,
+        };
+        // Child SL has `order_class: None`, linked via `parent_order_id: Some("bb-tp")`.
+        let child_sl = OpenOrder {
+            broker_order_ref: "bb-sl".to_string(),
+            client_order_id: "exit_bb_sl".to_string(),
+            order_type: crate::risk::OrderType::StopLimit,
+            limit_price: Some(fd("94")),
+            stop_price: Some(fd("95")),
+            status: "new".to_string(),
+            order_class: None,
+            parent_order_id: Some("bb-tp".to_string()),
+            ..parent_tp.clone()
+        };
+        let open_orders = vec![parent_tp, child_sl];
+        let cfg = AgentConfig::default();
+        let mut rt = crate::state::AgentRuntimeState::default();
+        let caps = crate::broker::BrokerCapabilities::default();
+        let closing_set = BTreeSet::new();
+
+        // 1. No-op OCO adjust (unchanged qty=10, all price fields None) -> skips PATCH & DELETE.
+        let noop_adj = crate::adapters::OrderAdjustment {
+            symbol: "BB".to_string(),
+            order_id: Some("bb-tp".to_string()),
+            new_quantity: Some(fd("10")),
+            new_limit_price: None,
+            new_stop_price: None,
+            new_stop_limit_price: None,
+            rationale: "noop qty echo".to_string(),
+        };
+        let adjusted_noop = execute_order_adjustments_with_policy(
+            &cfg,
+            &broker,
+            &caps,
+            false,
+            fd("1.5"),
+            &snap,
+            &open_orders,
+            None,
+            &closing_set,
+            None,
+            "run-adj-noop",
+            &[noop_adj],
+            &mut rt,
+        )
+        .await;
+        assert_eq!(adjusted_noop, 0);
+        assert_eq!(patch_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(delete_hits.load(Ordering::SeqCst), 0);
+
+        // 2. Price adjustment on child SL (`order_class: None`, `oco_group_id: Some("bb-tp")`)
+        // hitting 400 must preserve child SL via `regular_compound_drops_sl` (0 DELETE cancel).
+        let tighten_sl_adj = crate::adapters::OrderAdjustment {
+            symbol: "BB".to_string(),
+            order_id: Some("bb-sl".to_string()),
+            new_quantity: None,
+            new_limit_price: Some(fd("95")),
+            new_stop_price: Some(fd("96")),
+            new_stop_limit_price: None,
+            rationale: "tighten child SL".to_string(),
+        };
+        let adjusted_sl = execute_order_adjustments_with_policy(
+            &cfg,
+            &broker,
+            &caps,
+            false,
+            fd("1.5"),
+            &snap,
+            &open_orders,
+            None,
+            &closing_set,
+            None,
+            "run-adj-sl",
+            &[tighten_sl_adj],
+            &mut rt,
+        )
+        .await;
+        assert_eq!(adjusted_sl, 0);
+        assert_eq!(patch_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(delete_hits.load(Ordering::SeqCst), 0);
+        server.abort();
     }
 }

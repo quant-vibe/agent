@@ -270,8 +270,8 @@ async fn spawn_loopback_openai_with_responses(
 fn default_spy_decision() -> Value {
     json!({
         "orders": [
-            eq_order("SPY", "BUY", 100.0, 101.0, 94.0, 110.0),
-            eq_order("SPY", "BUY", 350.0, 101.0, 94.0, 110.0)
+            eq_order("SPY", "BUY", 100.0, 101.0, 95.0, 110.0),
+            eq_order("SPY", "BUY", 350.0, 101.0, 95.0, 110.0)
         ],
         "order_adjustments": [],
         "cited_metrics": { "SPY.spot_price": 100.0 },
@@ -587,8 +587,8 @@ async fn replay_live_bear_trend_inverse_etf_only_uses_symbols_search_and_overrid
     let resp = json!({
         "orders": [
             eq_order("SPY", "SELL", 50.0, 99.0, 105.0, 90.0),
-            eq_order("SH", "BUY", 100.0, 41.0, 37.0, 44.0),
-            eq_order("PSQ", "BUY", 100.0, 41.0, 37.0, 44.0)
+            eq_order("SH", "BUY", 100.0, 41.0, 39.0, 44.0),
+            eq_order("PSQ", "BUY", 100.0, 41.0, 39.0, 44.0)
         ],
         "order_adjustments": [],
         "cited_metrics": { "SPY.spot_price": 100.0, "SH.spot_price": 40.0, "PSQ.spot_price": 40.0 },

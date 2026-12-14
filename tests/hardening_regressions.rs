@@ -248,13 +248,14 @@ fn route_qv(
         if let Some(ref ov) = st.quotes_override {
             return (200, ov.to_string(), vec![]);
         }
+        let now = Utc::now().to_rfc3339();
         return (
             200,
             json!({
                 "quotes": {
-                    "NVDA": {"price": 125.0},
-                    "MSFT": {"price": 400.0},
-                    "MRNA": {"price": 60.0}
+                    "NVDA": {"price": 125.0, "bid": 124.95, "ask": 125.05, "as_of_utc": now},
+                    "MSFT": {"price": 400.0, "bid": 399.90, "ask": 400.10, "as_of_utc": now},
+                    "MRNA": {"price": 60.0, "bid": 59.95, "ask": 60.05, "as_of_utc": now}
                 }
             })
             .to_string(),
@@ -1622,7 +1623,11 @@ async fn p1_7_remote_custom_template_wrapper_latest_and_canonical_sha_e2e() {
 #[tokio::test]
 async fn p1_8_live_quotes_trigger_stale_crossed_and_spread_gates_in_stage_a() {
     let dir = test_artifact_dir();
-    let qv = MockQvServer::start(QvMockState::default()).await;
+    let qv = MockQvServer::start(QvMockState {
+        quotes_override: Some(json!({ "quotes": {} })),
+        ..QvMockState::default()
+    })
+    .await;
     let alpaca = MockAlpaca::start(AlpacaMockState {
         latest_quotes: Some(json!({
             "quotes": {
@@ -2359,6 +2364,16 @@ async fn multi_partial_fill_no_telemetry_idempotency_and_stage_b_approval_ration
     // Part 2: `--no-telemetry` delayed fills must NEVER double-count realized P&L
     //         on subsequent cycles while another resting order remains pending.
     // -----------------------------------------------------------------------
+    {
+        let mut qst = qv.state.lock().unwrap();
+        qst.spot_overrides.insert("NVDA".into(), fd("140.00"));
+        qst.quotes_override = Some(json!({
+            "quotes": {
+                "NVDA": { "price": 140.0, "bid": 139.95, "ask": 140.05, "as_of_utc": Utc::now().to_rfc3339() },
+                "MSFT": { "price": 400.0, "bid": 399.90, "ask": 400.10, "as_of_utc": Utc::now().to_rfc3339() }
+            }
+        }));
+    }
     let dir_notel = test_artifact_dir();
     let alpaca_notel = MockAlpaca::start(AlpacaMockState {
         submit_as_pending: true,
@@ -2465,6 +2480,11 @@ async fn multi_partial_fill_no_telemetry_idempotency_and_stage_b_approval_ration
     // Part 3: Stage B human-approved orders (BOTH Filled and Pending + blank
     //         order rationale -> AI thesis + concurrent cycle merge safety).
     // -----------------------------------------------------------------------
+    {
+        let mut qst = qv.state.lock().unwrap();
+        qst.spot_overrides.remove("NVDA");
+        qst.quotes_override = None;
+    }
     let dir_appr = test_artifact_dir();
     let alpaca_appr = MockAlpaca::start(AlpacaMockState {
         submit_as_pending: false,

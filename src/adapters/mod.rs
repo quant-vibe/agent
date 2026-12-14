@@ -1781,6 +1781,32 @@ pub fn parse_adapter_decision_json(
     })
 }
 
+/// Builds extra read-only research, skill, and broker-rule guidance appended ONLY when
+/// `allow_tools == true`, leaving no-tools prompt paths completely untouched.
+pub(crate) fn allow_tools_prompt_appendix(ctx: &CycleContext) -> String {
+    let required_tools: Vec<&str> = ctx
+        .template
+        .required_mcp_tools
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let required_tools_line = if required_tools.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " Required MCP tools configured for this strategy: `{}`.",
+            required_tools.join("`, `")
+        )
+    };
+    format!(
+        "{required_tools_line}\
+         \n- News fallback: if `get_latest_news(symbol)` returns `items: []` for a symbol with an active catalyst, earnings event, or notable price move, use `search_web` as a fallback to verify current news.\
+         \n- Skills: if `<skills>` entries are present, read relevant skill `SKILL.md` files via read-only file-reading tools (never shell commands).\
+         \n- Broker opposite-side leg rule: Alpaca rejects new same-symbol `BUY` orders while an opposite-side `SELL STOP` or `SELL STOP_LIMIT` leg is resting (FINRA 5210), so do not propose doomed add-on buys against resting stops."
+    )
+}
+
 pub fn build_capital_deployment(
     account: &AccountSnapshot,
     orders: &[OrderIntent],

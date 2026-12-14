@@ -271,6 +271,10 @@ pub struct RiskOverrides {
     pub allow_margin: Option<bool>,
     pub max_gross_leverage: Option<f64>,
     pub max_limit_collar_pct: Option<f64>,
+    #[serde(default)]
+    pub min_reward_risk_ratio: Option<f64>,
+    #[serde(default)]
+    pub max_trade_risk_pct_nav: Option<f64>,
     pub max_order_notional_usd: Option<f64>,
     pub max_daily_drawdown_pct: Option<f64>,
     pub max_orders_per_day: Option<usize>,
@@ -1569,6 +1573,20 @@ impl AgentConfig {
             if !lev.is_finite() || !(1.0..=10.0).contains(&lev) {
                 return Err(ConfigError::Validation(format!(
                     "max_gross_leverage must be within [1.0, 10.0], got {lev}"
+                )));
+            }
+        }
+        if let Some(rr) = self.risk_overrides.min_reward_risk_ratio {
+            if !rr.is_finite() || rr <= 0.0 || rr > 20.0 {
+                return Err(ConfigError::Validation(format!(
+                    "min_reward_risk_ratio must be within (0.0, 20.0], got {rr}"
+                )));
+            }
+        }
+        if let Some(risk_pct) = self.risk_overrides.max_trade_risk_pct_nav {
+            if !risk_pct.is_finite() || risk_pct <= 0.0 || risk_pct > 1.0 {
+                return Err(ConfigError::Validation(format!(
+                    "max_trade_risk_pct_nav must be within (0.0, 1.0], got {risk_pct}"
                 )));
             }
         }

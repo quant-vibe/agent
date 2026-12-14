@@ -2153,7 +2153,7 @@ async fn approval_queue_hydrates_option_iv_delta_regime_and_ground_truth() {
     eq_stack_delta.order_class = Some(OrderClass::Bracket);
     eq_stack_delta.time_in_force = Some("gtc".into());
     eq_stack_delta.take_profit_price = Some(fd("115"));
-    eq_stack_delta.stop_loss_price = Some(fd("92"));
+    eq_stack_delta.stop_loss_price = Some(fd("95"));
     let rec_eq_stack = queue
         .enqueue("appr-guard-agent", ExecutionEnv::Paper, eq_stack_delta, fd("100"), fd("9500"), vec![], "delta stack".into(), 600, now)
         .unwrap();

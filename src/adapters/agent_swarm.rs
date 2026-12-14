@@ -914,9 +914,12 @@ pub(crate) fn build_swarm_prompt_with_tools(
     .map(|b| format!("{b}\n\n"))
     .unwrap_or_default();
     let tool_guidance = if allow_tools {
-        "All core portfolio, quote, ground-truth, option-chain, desk-card, and market-session data is pre-loaded inline below. Bounded read-only research tools (configured `quantvibe` MCP server, installed read-only agent skills, and web search) are available when deeper research or verification improves conviction; do NOT perform mutating trades/shell actions or probe outside the workspace, verify cited numbers within 1.0% of GroundTruthPacks for Dexter grounding, and reply with ONLY the single strict JSON decision object."
+        format!(
+            "All core portfolio, quote, ground-truth, option-chain, desk-card, and market-session data is pre-loaded inline below. Bounded read-only research tools (configured `quantvibe` MCP server, installed read-only agent skills, and web search) are available when deeper research or verification improves conviction; do NOT perform mutating trades/shell actions or probe outside the workspace, verify cited numbers within 1.0% of GroundTruthPacks for Dexter grounding, and reply with ONLY the single strict JSON decision object.{}",
+            crate::adapters::allow_tools_prompt_appendix(ctx)
+        )
     } else {
-        "All required portfolio, quote, ground-truth, option-chain, desk-card, and market-session data is already provided inline below. Analyze the inline JSON directly without external MCP tools or web search, verify cited numbers within 1.0% of GroundTruthPacks for Dexter grounding, and reply with ONLY the single strict JSON decision object."
+        "All required portfolio, quote, ground-truth, option-chain, desk-card, and market-session data is already provided inline below. Analyze the inline JSON directly without external MCP tools or web search, verify cited numbers within 1.0% of GroundTruthPacks for Dexter grounding, and reply with ONLY the single strict JSON decision object.".to_string()
     };
     let prompt = format!(
         "You are running inside an isolated BYOA `agent-swarm` sidecar orchestrated by `quant-agent`.\n\
@@ -2045,5 +2048,40 @@ mod tests {
         let core_default_no_swarm_mcp =
             agent_swarm_proto::task_request_from_pb(tasks[2].clone()).unwrap();
         assert!(core_default_no_swarm_mcp.mcp_servers.is_empty());
+    }
+
+    #[test]
+    fn allow_tools_prompt_injects_required_mcp_search_web_skills_and_finra_without_altering_no_tools(
+    ) {
+        let mut ctx = minimal_cycle_context();
+        ctx.template.required_mcp_tools = vec![
+            "quantvibe_get_quotes".to_string(),
+            "  ".to_string(),
+            "quantvibe_get_desk_card".to_string(),
+        ];
+
+        let with_tools = build_swarm_prompt_with_tools(&ctx, "agent_swarm", true).unwrap();
+        assert!(with_tools.contains("Required MCP tools configured for this strategy: `quantvibe_get_quotes`, `quantvibe_get_desk_card`."));
+        assert!(with_tools.contains("get_latest_news(symbol)"));
+        assert!(with_tools.contains("`items: []`"));
+        assert!(with_tools.contains("use `search_web` as a fallback"));
+        assert!(with_tools.contains("<skills>"));
+        assert!(with_tools.contains("`SKILL.md`"));
+        assert!(with_tools.contains("read-only file-reading tools (never shell commands)"));
+        assert!(with_tools.contains("FINRA 5210"));
+        assert!(with_tools.contains("SELL STOP"));
+        assert!(!with_tools.contains("Do NOT execute shell commands"));
+
+        let no_tools = build_swarm_prompt_with_tools(&ctx, "agent_swarm", false).unwrap();
+        assert!(no_tools.contains("without external MCP tools or web search"));
+        assert!(!no_tools.contains("Required MCP tools configured"));
+        assert!(!no_tools.contains("get_latest_news(symbol)"));
+        assert!(!no_tools.contains("SKILL.md"));
+        assert!(!no_tools.contains("FINRA 5210"));
+
+        ctx.template.required_mcp_tools.clear();
+        let with_tools_no_req = build_swarm_prompt_with_tools(&ctx, "agent_swarm", true).unwrap();
+        assert!(!with_tools_no_req.contains("Required MCP tools configured"));
+        assert!(with_tools_no_req.contains("FINRA 5210"));
     }
 }
