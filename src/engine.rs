@@ -3150,6 +3150,76 @@ pub async fn run_once_cycle(
 
         sanitize_run_analysis_floats(&mut decision.run_analysis);
 
+        // Best-effort cross-replica ground-truth persistence strictly AFTER DLP and ONLY when
+        // telemetry is enabled: ensures server-side ingest on another replica can verify any `gt_`
+        // snapshot ID or cited ground-truth metrics without altering `snapshot_id` or failing
+        // the cycle on older replicas that return 403/404/405/501/503.
+        if platform_enabled && !platform_unreachable {
+            let mut persist_syms: BTreeSet<String> = BTreeSet::new();
+            let snap_id = decision.ground_truth_snapshot_id.trim();
+            if snap_id.starts_with("gt_") {
+                for (gt_key, pack) in &temp_ctx.ground_truth {
+                    if pack.snapshot_id.trim() == snap_id {
+                        let sym = if !pack.symbol.trim().is_empty() {
+                            canonicalize_symbol(&pack.symbol)
+                        } else {
+                            canonicalize_symbol(gt_key)
+                        };
+                        if !sym.is_empty() {
+                            persist_syms.insert(sym);
+                        }
+                    }
+                }
+            }
+            for metric_key in telemetry_cited_metrics.keys() {
+                if let Some((canon_prefix, _)) = crate::symbols::split_cited_metric_key(metric_key) {
+                    for (gt_key, pack) in &temp_ctx.ground_truth {
+                        let pack_sym = if !pack.symbol.trim().is_empty() {
+                            canonicalize_symbol(&pack.symbol)
+                        } else {
+                            canonicalize_symbol(gt_key)
+                        };
+                        if !pack_sym.is_empty()
+                            && (pack_sym == canon_prefix || canonicalize_symbol(gt_key) == canon_prefix)
+                        {
+                            persist_syms.insert(pack_sym);
+                        }
+                    }
+                }
+            }
+            for sym in persist_syms {
+                if let Err(err) = client.persist_ground_truth(&sym).await {
+                    match err {
+                        QuantVibeClientError::HttpStatus {
+                            status: 403 | 405 | 501 | 503,
+                            ..
+                        } => {
+                            tracing::debug!(
+                                symbol = %sym,
+                                error = %err,
+                                "platform POST ground-truth persistence unsupported/unavailable on replica; skipping remaining persistence calls"
+                            );
+                            break;
+                        }
+                        QuantVibeClientError::HttpStatus { status: 404, .. } => {
+                            tracing::debug!(
+                                symbol = %sym,
+                                "ground-truth symbol not found during best-effort POST persistence; continuing"
+                            );
+                        }
+                        other => {
+                            let msg = redact_secrets(&other.to_string(), &[]);
+                            tracing::warn!(
+                                symbol = %sym,
+                                error = %msg,
+                                "best-effort ground-truth POST persistence failed; continuing"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         let run_req = TelemetryRunRequest {
             agent_id: config.agent_id.clone(),
             idempotency_key: format!("run-{run_id}"),
@@ -4450,6 +4520,10 @@ pub fn find_inflight_chain_blocker<'a>(
     existing: &OpenOrder,
     open_orders: &'a [OpenOrder],
 ) -> Option<&'a OpenOrder> {
+    let existing_ref = existing.broker_order_ref.trim();
+    if existing_ref.is_empty() {
+        return None;
+    }
     let existing_compound = is_compound_exit_order_class(existing.order_class.as_deref());
     let existing_parent = existing
         .parent_order_id
@@ -4457,7 +4531,9 @@ pub fn find_inflight_chain_blocker<'a>(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     open_orders.iter().find(|other| {
-        if other.broker_order_ref == existing.broker_order_ref
+        let other_ref = other.broker_order_ref.trim();
+        if other_ref.is_empty()
+            || other_ref == existing_ref
             || other.side != existing.side
             || !symbols_equal(&other.symbol, &existing.symbol)
         {
@@ -4470,18 +4546,17 @@ pub fn find_inflight_chain_blocker<'a>(
         if !is_inflight {
             return false;
         }
+        let other_parent = other
+            .parent_order_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let same_leg_type = other.order_type == existing.order_type;
         let chain_linked = existing_compound
             || is_compound_exit_order_class(other.order_class.as_deref())
-            || existing_parent.is_some_and(|p| p == other.broker_order_ref.trim())
-            || other
-                .parent_order_id
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|p| {
-                    p == existing.broker_order_ref.trim()
-                        || existing_parent.is_some_and(|ep| ep == p)
-                });
+            || existing_parent.is_some_and(|p| p == other_ref)
+            || other_parent
+                .is_some_and(|p| p == existing_ref || existing_parent.is_some_and(|ep| ep == p));
         same_leg_type || chain_linked
     })
 }
@@ -4498,8 +4573,10 @@ pub fn is_extended_hours_protected_compound_exit(
     if is_compound_exit_order_class(existing.order_class.as_deref()) {
         return true;
     }
+    let existing_ref = existing.broker_order_ref.trim();
     let has_sibling_stop_open = open_orders.iter().any(|other| {
-        other.broker_order_ref != existing.broker_order_ref
+        let other_ref = other.broker_order_ref.trim();
+        (existing_ref.is_empty() || other_ref != existing_ref)
             && other.side == existing.side
             && symbols_equal(&other.symbol, &existing.symbol)
             && !is_terminal_open_order_status(&other.status)
@@ -4516,7 +4593,7 @@ pub fn is_extended_hours_protected_compound_exit(
             && !plan.status.is_terminal()
             && plan.exit_order_ids.iter().any(|id| {
                 let clean = id.trim();
-                !clean.is_empty() && clean != existing.broker_order_ref.trim()
+                !clean.is_empty() && (existing_ref.is_empty() || clean != existing_ref)
             })
     })
 }
@@ -4723,22 +4800,24 @@ pub async fn execute_order_adjustments(
                             );
                             continue;
                         }
-                        let (preview_tp, _, _) =
-                            if existing.order_type == crate::risk::OrderType::StopLimit {
-                                (
-                                    None,
-                                    adj.new_stop_price.or(existing.stop_price),
-                                    adj.new_stop_limit_price
-                                        .or(adj.new_limit_price)
-                                        .or(existing.limit_price),
-                                )
-                            } else {
-                                (
-                                    adj.new_limit_price.or(existing.limit_price),
-                                    adj.new_stop_price.or(existing.stop_price),
-                                    adj.new_stop_limit_price,
-                                )
-                            };
+                        let (preview_tp, preview_sl, _) = if matches!(
+                            existing.order_type,
+                            crate::risk::OrderType::Stop | crate::risk::OrderType::StopLimit
+                        ) {
+                            (
+                                None,
+                                adj.new_stop_price.or(existing.stop_price),
+                                adj.new_stop_limit_price
+                                    .or(adj.new_limit_price)
+                                    .or(existing.limit_price),
+                            )
+                        } else {
+                            (
+                                adj.new_limit_price.or(existing.limit_price),
+                                adj.new_stop_price.or(existing.stop_price),
+                                adj.new_stop_limit_price,
+                            )
+                        };
                         let is_overnight = market_session
                             .is_some_and(|ms| ms.session == MarketSession::Overnight);
                         let ext_compound_exit = is_extended_hours
@@ -4747,6 +4826,10 @@ pub async fn execute_order_adjustments(
                                 open_orders,
                                 runtime_state,
                             );
+                        let regular_compound_drops_sl =
+                            is_compound_exit_order_class(existing.order_class.as_deref())
+                                && preview_sl.is_none()
+                                && preview_tp.is_some();
                         let preview_qty = adj
                             .new_quantity
                             .unwrap_or(existing.remaining_quantity)
@@ -4754,6 +4837,7 @@ pub async fn execute_order_adjustments(
                         if market_closed
                             || is_overnight
                             || ext_compound_exit
+                            || regular_compound_drops_sl
                             || (is_extended_hours
                                 && (!allow_extended_hours
                                     || preview_tp.is_none()
@@ -4769,9 +4853,10 @@ pub async fn execute_order_adjustments(
                                 market_closed,
                                 is_overnight,
                                 ext_compound_exit,
+                                regular_compound_drops_sl,
                                 allow_extended_hours,
                                 protection_at_risk = false,
-                                "replace_order failed during closed, overnight, compound extended-hours, or ineligible extended hours; preserving existing resting exit order instead of canceling"
+                                "replace_order failed during closed, overnight, compound-exit protection, or ineligible extended hours; preserving existing resting exit order instead of canceling"
                             );
                             continue;
                         }

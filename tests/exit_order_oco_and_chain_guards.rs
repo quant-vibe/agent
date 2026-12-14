@@ -1,7 +1,6 @@
 //! Zero-mock loopback HTTP integration tests for:
-//! 1. Extended-hours (`PreMarket` / `AfterHours`) OCO/bracket & sibling-stop protection guards.
-//! 2. Upfront `pending_replace` / `pending_cancel` parent-chain deferral in `execute_order_adjustments`.
-//! 3. `QuantVibeClient::get_ground_truth` authenticated `POST` + transparent `GET`/`dash-alias` fallbacks.
+//! 1. Extended-hours (`PreMarket` / `AfterHours`) & regular-session OCO/bracket/sibling-stop/standalone-Stop protection guards.
+//! 2. Upfront `pending_replace` / `pending_cancel` parent/shared-parent/share-class chain deferral in `execute_order_adjustments`.
 
 use bytes::Bytes;
 use chrono::Utc;
@@ -14,14 +13,13 @@ use hyper_util::rt::TokioIo;
 use quant_agent::adapters::{MarketSessionContext, OrderAdjustment};
 use quant_agent::broker::gateway::TradeGatewayBroker;
 use quant_agent::broker::{BrokerCapabilities, OpenOrder};
-use quant_agent::config::{AgentConfig, ExecutionEnv, UploadPolicy};
+use quant_agent::config::{AgentConfig, ExecutionEnv};
 use quant_agent::decimal::FixedDecimal;
 use quant_agent::engine::{
     execute_order_adjustments, find_inflight_chain_blocker,
     is_extended_hours_protected_compound_exit,
 };
 use quant_agent::permission::MarketSession;
-use quant_agent::quantvibe_client::QuantVibeClient;
 use quant_agent::risk::{AccountSnapshot, AssetType, OrderSide, OrderType, PositionSnapshot};
 use quant_agent::state::{AgentRuntimeState, PendingExitPlan, PendingExitPlanStatus};
 use serde_json::{json, Value};
@@ -235,6 +233,42 @@ fn default_caps() -> BrokerCapabilities {
     }
 }
 
+fn gw_order_json(id: &str, symbol: &str, tif: &str, limit: &str, status: &str) -> Value {
+    json!({
+        "id": id, "client_order_id": format!("cid-{id}"), "plugin_id": "alpaca_paper",
+        "symbol": symbol, "broker_symbol": symbol, "asset_class": "us_equity",
+        "side": "sell", "order_type": "limit", "order_class": "simple", "time_in_force": tif,
+        "qty": "10", "filled_qty": "0", "limit_price": limit,
+        "status": status, "raw_status": status, "submitted_at_utc": Utc::now().to_rfc3339()
+    })
+}
+
+async fn run_single_adjustment(
+    broker: &TradeGatewayBroker,
+    snap: &AccountSnapshot,
+    open_orders: &[OpenOrder],
+    session: MarketSession,
+    run_id: &str,
+    adj: OrderAdjustment,
+    rt: &mut AgentRuntimeState,
+) -> usize {
+    execute_order_adjustments(
+        &AgentConfig::default(),
+        broker,
+        &default_caps(),
+        true,
+        snap,
+        open_orders,
+        None,
+        &BTreeSet::new(),
+        Some(&ext_session(session)),
+        run_id,
+        &[adj],
+        rt,
+    )
+    .await
+}
+
 #[tokio::test]
 async fn ext_hours_preserves_oco_bracket_and_sibling_stop_while_allowing_plain_simple_limit() {
     let st = Arc::new(Mutex::new(LoopbackServerState::default()));
@@ -278,52 +312,30 @@ async fn ext_hours_preserves_oco_bracket_and_sibling_stop_while_allowing_plain_s
             "GET",
             "/v1/orders/ord-simple-tp",
             200,
-            json!({
-                "id": "ord-simple-tp", "client_order_id": "cid-simple", "plugin_id": "alpaca_paper",
-                "symbol": "AAPL", "broker_symbol": "AAPL", "asset_class": "us_equity",
-                "side": "sell", "order_type": "limit", "order_class": "simple", "time_in_force": "gtc",
-                "qty": "10", "filled_qty": "0", "limit_price": "220",
-                "status": "canceled", "raw_status": "canceled", "submitted_at_utc": Utc::now().to_rfc3339()
-            }),
+            gw_order_json("ord-simple-tp", "AAPL", "gtc", "220", "canceled"),
         );
         g.push(
             "GET",
             "/v1/account",
             200,
-            json!({
-                "plugin_id": "alpaca_paper", "environment": "paper", "account_id": "acct-1",
-                "account_label": "paper", "status": "ACTIVE", "currency": "USD",
-                "cash": "40000", "buying_power": "40000", "equity": "50000", "last_equity": "50000"
-            }),
+            json!({ "plugin_id": "alpaca_paper", "environment": "paper", "account_id": "acct-1", "account_label": "paper", "status": "ACTIVE", "currency": "USD", "cash": "40000", "buying_power": "40000", "equity": "50000", "last_equity": "50000" }),
         );
         g.push(
             "GET",
             "/v1/positions",
             200,
-            json!([{
-                "symbol": "AAPL", "broker_symbol": "AAPL", "asset_class": "us_equity",
-                "qty": "10", "avg_entry_price": "200", "current_price": "205",
-                "market_value": "2050", "unrealized_pl": "50"
-            }]),
+            json!([{ "symbol": "AAPL", "broker_symbol": "AAPL", "asset_class": "us_equity", "qty": "10", "avg_entry_price": "200", "current_price": "205", "market_value": "2050", "unrealized_pl": "50" }]),
         );
         g.push(
             "POST",
             "/v1/orders",
             200,
-            json!({
-                "id": "ord-simple-new", "client_order_id": "cid-simple-new", "plugin_id": "alpaca_paper",
-                "symbol": "AAPL", "broker_symbol": "AAPL", "asset_class": "us_equity",
-                "side": "sell", "order_type": "limit", "order_class": "simple", "time_in_force": "day",
-                "qty": "10", "filled_qty": "0", "limit_price": "225",
-                "status": "new", "raw_status": "new", "submitted_at_utc": Utc::now().to_rfc3339()
-            }),
+            gw_order_json("ord-simple-new", "AAPL", "day", "225", "new"),
         );
     }
 
     let (base_url, server) = spawn_loopback_server(Arc::clone(&st)).await;
     let broker = build_gateway_broker(base_url);
-    let cfg = AgentConfig::default();
-    let caps = default_caps();
     let snap = sample_snapshot("AAPL", "10", "205");
 
     // 1. PreMarket OCO TP leg
@@ -341,22 +353,19 @@ async fn ext_hours_preserves_oco_bracket_and_sibling_stop_while_allowing_plain_s
         &oco_open,
         &rt_oco
     ));
-    let n1 = execute_order_adjustments(
-        &cfg,
-        &broker,
-        &caps,
-        true,
-        &snap,
-        &oco_open,
-        None,
-        &BTreeSet::new(),
-        Some(&ext_session(MarketSession::PreMarket)),
-        "run-ext-oco",
-        &[sample_adjustment("ord-oco-tp", "AAPL", "225")],
-        &mut rt_oco,
-    )
-    .await;
-    assert_eq!(n1, 0);
+    assert_eq!(
+        run_single_adjustment(
+            &broker,
+            &snap,
+            &oco_open,
+            MarketSession::PreMarket,
+            "run-ext-oco",
+            sample_adjustment("ord-oco-tp", "AAPL", "225"),
+            &mut rt_oco
+        )
+        .await,
+        0
+    );
 
     // 2. AfterHours Bracket TP leg
     let brk_open = vec![sample_open_exit(
@@ -368,22 +377,19 @@ async fn ext_hours_preserves_oco_bracket_and_sibling_stop_while_allowing_plain_s
         Some("entry-parent"),
     )];
     let mut rt_brk = sample_runtime_with_plan("AAPL", vec!["ord-brk-tp"]);
-    let n2 = execute_order_adjustments(
-        &cfg,
-        &broker,
-        &caps,
-        true,
-        &snap,
-        &brk_open,
-        None,
-        &BTreeSet::new(),
-        Some(&ext_session(MarketSession::AfterHours)),
-        "run-ext-brk",
-        &[sample_adjustment("ord-brk-tp", "AAPL", "225")],
-        &mut rt_brk,
-    )
-    .await;
-    assert_eq!(n2, 0);
+    assert_eq!(
+        run_single_adjustment(
+            &broker,
+            &snap,
+            &brk_open,
+            MarketSession::AfterHours,
+            "run-ext-brk",
+            sample_adjustment("ord-brk-tp", "AAPL", "225"),
+            &mut rt_brk
+        )
+        .await,
+        0
+    );
 
     // 3. PreMarket Simple TP leg with sibling held StopLimit leg
     let paired_open = vec![
@@ -398,22 +404,19 @@ async fn ext_hours_preserves_oco_bracket_and_sibling_stop_while_allowing_plain_s
         ),
     ];
     let mut rt_pair = sample_runtime_with_plan("AAPL", vec!["ord-pair-tp", "ord-pair-sl"]);
-    let n3 = execute_order_adjustments(
-        &cfg,
-        &broker,
-        &caps,
-        true,
-        &snap,
-        &paired_open,
-        None,
-        &BTreeSet::new(),
-        Some(&ext_session(MarketSession::PreMarket)),
-        "run-ext-pair",
-        &[sample_adjustment("ord-pair-tp", "AAPL", "225")],
-        &mut rt_pair,
-    )
-    .await;
-    assert_eq!(n3, 0);
+    assert_eq!(
+        run_single_adjustment(
+            &broker,
+            &snap,
+            &paired_open,
+            MarketSession::PreMarket,
+            "run-ext-pair",
+            sample_adjustment("ord-pair-tp", "AAPL", "225"),
+            &mut rt_pair
+        )
+        .await,
+        0
+    );
 
     // 4. AfterHours plain Simple limit with no sibling stop -> cancel+replace succeeds cleanly
     let simple_open = vec![sample_open_exit(
@@ -430,22 +433,19 @@ async fn ext_hours_preserves_oco_bracket_and_sibling_stop_while_allowing_plain_s
         &simple_open,
         &rt_simple
     ));
-    let n4 = execute_order_adjustments(
-        &cfg,
-        &broker,
-        &caps,
-        true,
-        &snap,
-        &simple_open,
-        None,
-        &BTreeSet::new(),
-        Some(&ext_session(MarketSession::AfterHours)),
-        "run-ext-simple",
-        &[sample_adjustment("ord-simple-tp", "AAPL", "225")],
-        &mut rt_simple,
-    )
-    .await;
-    assert_eq!(n4, 1);
+    assert_eq!(
+        run_single_adjustment(
+            &broker,
+            &snap,
+            &simple_open,
+            MarketSession::AfterHours,
+            "run-ext-simple",
+            sample_adjustment("ord-simple-tp", "AAPL", "225"),
+            &mut rt_simple
+        )
+        .await,
+        1
+    );
     assert_eq!(
         rt_simple.pending_exit_plans["entry-AAPL"].exit_order_ids,
         vec!["ord-simple-new"]
@@ -479,9 +479,6 @@ async fn defers_upfront_when_parent_or_chain_leg_is_pending_replace_without_patc
 
     let (base_url, server) = spawn_loopback_server(Arc::clone(&st)).await;
     let broker = build_gateway_broker(base_url);
-    let cfg = AgentConfig::default();
-    let caps = default_caps();
-    let rth = ext_session(MarketSession::Regular);
 
     // 1. Replacement child reports "new" while replaced parent in open_orders reports "pending_replace"
     let child_with_inflight_parent = vec![
@@ -508,22 +505,19 @@ async fn defers_upfront_when_parent_or_chain_leg_is_pending_replace_without_patc
     )
     .is_some());
     let mut rt_u = sample_runtime_with_plan("U", vec!["ord-u-child"]);
-    let n_u = execute_order_adjustments(
-        &cfg,
-        &broker,
-        &caps,
-        true,
-        &sample_snapshot("U", "10", "20"),
-        &child_with_inflight_parent,
-        None,
-        &BTreeSet::new(),
-        Some(&rth),
-        "run-parent-chain",
-        &[sample_adjustment("ord-u-child", "U", "25")],
-        &mut rt_u,
-    )
-    .await;
-    assert_eq!(n_u, 0);
+    assert_eq!(
+        run_single_adjustment(
+            &broker,
+            &sample_snapshot("U", "10", "20"),
+            &child_with_inflight_parent,
+            MarketSession::Regular,
+            "run-parent-chain",
+            sample_adjustment("ord-u-child", "U", "25"),
+            &mut rt_u
+        )
+        .await,
+        0
+    );
 
     // 2. OCO Limit child must ALSO defer upfront when its OCO Stop sibling is pending_replace!
     let oco_chain_open = vec![
@@ -546,22 +540,19 @@ async fn defers_upfront_when_parent_or_chain_leg_is_pending_replace_without_patc
     ];
     assert!(find_inflight_chain_blocker(&oco_chain_open[1], &oco_chain_open).is_some());
     let mut rt_nvda = sample_runtime_with_plan("NVDA", vec!["ord-oco-tp-new"]);
-    let n_nvda = execute_order_adjustments(
-        &cfg,
-        &broker,
-        &caps,
-        true,
-        &sample_snapshot("NVDA", "10", "135"),
-        &oco_chain_open,
-        None,
-        &BTreeSet::new(),
-        Some(&rth),
-        "run-oco-chain",
-        &[sample_adjustment("ord-oco-tp-new", "NVDA", "150")],
-        &mut rt_nvda,
-    )
-    .await;
-    assert_eq!(n_nvda, 0);
+    assert_eq!(
+        run_single_adjustment(
+            &broker,
+            &sample_snapshot("NVDA", "10", "135"),
+            &oco_chain_open,
+            MarketSession::Regular,
+            "run-oco-chain",
+            sample_adjustment("ord-oco-tp-new", "NVDA", "150"),
+            &mut rt_nvda
+        )
+        .await,
+        0
+    );
 
     // 3. Unrelated Simple Stop leg in pending_replace must NOT block replacing a Simple Limit leg
     let unrelated_open = vec![
@@ -584,22 +575,19 @@ async fn defers_upfront_when_parent_or_chain_leg_is_pending_replace_without_patc
     ];
     assert!(find_inflight_chain_blocker(&unrelated_open[0], &unrelated_open).is_none());
     let mut rt_aapl = sample_runtime_with_plan("AAPL", vec!["ord-unrelated-tp"]);
-    let n_aapl = execute_order_adjustments(
-        &cfg,
-        &broker,
-        &caps,
-        true,
-        &sample_snapshot("AAPL", "10", "205"),
-        &unrelated_open,
-        None,
-        &BTreeSet::new(),
-        Some(&rth),
-        "run-unrelated-ok",
-        &[sample_adjustment("ord-unrelated-tp", "AAPL", "226")],
-        &mut rt_aapl,
-    )
-    .await;
-    assert_eq!(n_aapl, 1);
+    assert_eq!(
+        run_single_adjustment(
+            &broker,
+            &sample_snapshot("AAPL", "10", "205"),
+            &unrelated_open,
+            MarketSession::Regular,
+            "run-unrelated-ok",
+            sample_adjustment("ord-unrelated-tp", "AAPL", "226"),
+            &mut rt_aapl
+        )
+        .await,
+        1
+    );
 
     let g = st.lock().unwrap();
     assert_eq!(g.count("PATCH", "/v1/orders/ord-u-child"), 0);
@@ -610,92 +598,200 @@ async fn defers_upfront_when_parent_or_chain_leg_is_pending_replace_without_patc
 }
 
 #[tokio::test]
-async fn get_ground_truth_prefers_post_when_authenticated_and_falls_back_cleanly() {
+async fn protects_standalone_stop_plan_sibling_and_regular_oco_while_matching_canonical_chains() {
     let st = Arc::new(Mutex::new(LoopbackServerState::default()));
     {
         let mut g = st.lock().unwrap();
-        // 1. Authenticated POST hits 200 directly for NVDA
+        // 1. Standalone Stop in PreMarket fails replace -> MUST NOT cancel or replace with day Limit
         g.push(
-            "POST",
-            "/api/v1/platform/ground-truth/NVDA",
-            200,
-            json!({ "snapshot_id": "gt_NVDA_post1", "symbol": "nvda", "numeric_ground_truth": { "spot_price": 135.5 } }),
+            "PATCH",
+            "/v1/orders/ord-ext-stop",
+            422,
+            json!({ "error": "cannot_replace_ext" }),
         );
-        // 2. Older server returns 405 on POST for AMD -> falls back to GET /ground-truth/AMD
+        // 2. Plan-only sibling exit ID in AfterHours fails replace -> MUST NOT cancel
         g.push(
-            "POST",
-            "/api/v1/platform/ground-truth/AMD",
-            405,
-            json!({ "error": "method_not_allowed" }),
+            "PATCH",
+            "/v1/orders/ord-plan-sib-tp",
+            422,
+            json!({ "error": "cannot_replace_ext" }),
         );
+        // 3. Regular-session OCO TP leg with sl=None fails replace -> MUST NOT cancel (would strip sibling SL!)
         g.push(
-            "GET",
-            "/api/v1/platform/ground-truth/AMD",
-            200,
-            json!({ "snapshot_id": "gt_AMD_get1", "symbol": "AMD", "numeric_ground_truth": { "spot_price": 162.0 } }),
-        );
-        // 3. 501 on POST + 404 on dotted GET -> falls back to dash alias BRK-B (POST succeeds)
-        g.push(
-            "POST",
-            "/api/v1/platform/ground-truth/BRK.B",
-            501,
-            json!({ "error": "not_implemented" }),
-        );
-        g.push(
-            "GET",
-            "/api/v1/platform/ground-truth/BRK.B",
-            404,
-            json!({ "error": "not_found" }),
-        );
-        g.push(
-            "POST",
-            "/api/v1/platform/ground-truth/BRK-B",
-            200,
-            json!({ "snapshot_id": "gt_BRK_B_post", "symbol": "BRK-B", "numeric_ground_truth": { "spot_price": 480.0 } }),
-        );
-        // 4. Unauthenticated client (QUANTVIBE_LOCAL_ONLY=1) uses GET directly without POST
-        g.push(
-            "GET",
-            "/api/v1/platform/ground-truth/SPY",
-            200,
-            json!({ "snapshot_id": "gt_SPY_anon", "symbol": "SPY", "numeric_ground_truth": { "spot_price": 590.0 } }),
+            "PATCH",
+            "/v1/orders/ord-reg-oco-tp",
+            422,
+            json!({ "error": "cannot_replace_reg" }),
         );
     }
-
     let (base_url, server) = spawn_loopback_server(Arc::clone(&st)).await;
-    let auth_client = QuantVibeClient::new_with_policy(
-        &base_url,
-        Some("qv_test_key_gt_post".to_string()),
-        UploadPolicy::LocalOnly,
+    let broker = build_gateway_broker(base_url);
+
+    // 1. Standalone Stop in PreMarket even when adjustment supplies new_limit_price
+    let stop_open = vec![sample_open_exit(
+        "ord-ext-stop",
+        "AAPL",
+        OrderType::Stop,
+        Some("simple"),
+        "accepted",
+        None,
+    )];
+    let mut rt_stop = sample_runtime_with_plan("AAPL", vec!["ord-ext-stop"]);
+    let stop_adj = OrderAdjustment {
+        order_id: Some("ord-ext-stop".to_string()),
+        symbol: "AAPL".to_string(),
+        new_limit_price: Some(fd("210")),
+        new_stop_price: Some(fd("195")),
+        new_stop_limit_price: None,
+        new_quantity: None,
+        rationale: "adjust stop".to_string(),
+    };
+    assert_eq!(
+        run_single_adjustment(
+            &broker,
+            &sample_snapshot("AAPL", "10", "205"),
+            &stop_open,
+            MarketSession::PreMarket,
+            "run-ext-stop",
+            stop_adj,
+            &mut rt_stop
+        )
+        .await,
+        0
+    );
+
+    // 2. Isolated pending_exit_plans sibling-leg detection (no Stop in open_orders) + BRK.B vs BRK-B canonical match
+    let plan_sib_open = vec![sample_open_exit(
+        "ord-plan-sib-tp",
+        "BRK.B",
+        OrderType::Limit,
+        Some("simple"),
+        "accepted",
+        None,
+    )];
+    let mut rt_brk = sample_runtime_with_plan("BRK-B", vec!["ord-plan-sib-tp", "ord-plan-sib-sl"]);
+    assert!(is_extended_hours_protected_compound_exit(
+        &plan_sib_open[0],
         &[],
-    )
-    .unwrap();
+        &rt_brk
+    ));
+    assert_eq!(
+        run_single_adjustment(
+            &broker,
+            &sample_snapshot("BRK.B", "10", "480"),
+            &plan_sib_open,
+            MarketSession::AfterHours,
+            "run-plan-sib",
+            sample_adjustment("ord-plan-sib-tp", "BRK-B", "495"),
+            &mut rt_brk
+        )
+        .await,
+        0
+    );
 
-    let nvda = auth_client.get_ground_truth("NVDA").await.unwrap();
-    assert_eq!(nvda.snapshot_id, "gt_NVDA_post1");
-    assert_eq!(nvda.symbol, "NVDA");
+    // 3. Regular-session OCO TP leg with sl=None preserves compound protection
+    let reg_oco_open = vec![sample_open_exit(
+        "ord-reg-oco-tp",
+        "AAPL",
+        OrderType::Limit,
+        Some("oco"),
+        "accepted",
+        None,
+    )];
+    let mut rt_reg_oco = sample_runtime_with_plan("AAPL", vec!["ord-reg-oco-tp"]);
+    assert_eq!(
+        run_single_adjustment(
+            &broker,
+            &sample_snapshot("AAPL", "10", "205"),
+            &reg_oco_open,
+            MarketSession::Regular,
+            "run-reg-oco",
+            sample_adjustment("ord-reg-oco-tp", "AAPL", "225"),
+            &mut rt_reg_oco
+        )
+        .await,
+        0
+    );
 
-    let amd = auth_client.get_ground_truth("AMD").await.unwrap();
-    assert_eq!(amd.snapshot_id, "gt_AMD_get1");
+    // 4. Isolated unit checks: pending_cancel, shared parent_order_id, BRK.B/BRK-B, and empty IDs
+    let pc_same_type = [
+        sample_open_exit(
+            "ord-pc-1",
+            "BRK-B",
+            OrderType::Limit,
+            Some("simple"),
+            "pending_cancel",
+            None,
+        ),
+        sample_open_exit(
+            "ord-pc-2",
+            "BRK.B",
+            OrderType::Limit,
+            Some("simple"),
+            "new",
+            None,
+        ),
+    ];
+    assert_eq!(
+        find_inflight_chain_blocker(&pc_same_type[1], &pc_same_type)
+            .map(|o| o.broker_order_ref.as_str()),
+        Some("ord-pc-1")
+    );
 
-    let brkb = auth_client.get_ground_truth("BRK.B").await.unwrap();
-    assert_eq!(brkb.snapshot_id, "gt_BRK_B_post");
-    assert_eq!(brkb.symbol, "BRK.B");
+    let shared_parent = [
+        sample_open_exit(
+            "ord-sp-1",
+            "NVDA",
+            OrderType::Stop,
+            Some("simple"),
+            "pending_replace",
+            Some("shared-entry-1"),
+        ),
+        sample_open_exit(
+            "ord-sp-2",
+            "NVDA",
+            OrderType::Limit,
+            Some("simple"),
+            "new",
+            Some("shared-entry-1"),
+        ),
+    ];
+    assert_eq!(
+        find_inflight_chain_blocker(&shared_parent[1], &shared_parent)
+            .map(|o| o.broker_order_ref.as_str()),
+        Some("ord-sp-1")
+    );
 
-    let anon_client =
-        QuantVibeClient::new_with_policy(&base_url, None, UploadPolicy::LocalOnly, &[])
-            .unwrap()
-            .with_local_anonymous_reads(true);
-    let spy = anon_client.get_ground_truth("SPY").await.unwrap();
-    assert_eq!(spy.snapshot_id, "gt_SPY_anon");
+    let empty_id_orders = [
+        sample_open_exit(
+            "",
+            "AAPL",
+            OrderType::Limit,
+            Some("simple"),
+            "pending_replace",
+            Some("   "),
+        ),
+        sample_open_exit(
+            "   ",
+            "AAPL",
+            OrderType::Stop,
+            Some("simple"),
+            "new",
+            Some(""),
+        ),
+        sample_open_exit(
+            "ord-ok",
+            "AAPL",
+            OrderType::Stop,
+            Some("simple"),
+            "pending_replace",
+            Some(""),
+        ),
+    ];
+    assert!(find_inflight_chain_blocker(&empty_id_orders[1], &empty_id_orders).is_none());
+    assert!(find_inflight_chain_blocker(&empty_id_orders[0], &empty_id_orders[1..]).is_none());
 
     let g = st.lock().unwrap();
-    assert_eq!(g.count("POST", "/api/v1/platform/ground-truth/NVDA"), 1);
-    assert_eq!(g.count("GET", "/api/v1/platform/ground-truth/NVDA"), 0);
-    assert_eq!(g.count("POST", "/api/v1/platform/ground-truth/AMD"), 1);
-    assert_eq!(g.count("GET", "/api/v1/platform/ground-truth/AMD"), 1);
-    assert_eq!(g.count("POST", "/api/v1/platform/ground-truth/BRK-B"), 1);
-    assert_eq!(g.count("POST", "/api/v1/platform/ground-truth/SPY"), 0);
-    assert_eq!(g.count("GET", "/api/v1/platform/ground-truth/SPY"), 1);
+    assert_eq!(g.count("DELETE", "/v1/orders/"), 0);
     server.abort();
 }

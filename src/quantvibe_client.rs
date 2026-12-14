@@ -875,41 +875,16 @@ impl QuantVibeClient {
         self.get_json(&path).await
     }
 
-    async fn fetch_ground_truth_path(
-        &self,
-        path: &str,
-    ) -> Result<GroundTruthPackProto, QuantVibeClientError> {
-        if self.has_api_key() {
-            let empty_body = serde_json::json!({});
-            match self
-                .post_json::<_, GroundTruthPackProto>(path, &empty_body, None, true)
-                .await
-            {
-                Ok(pack) => return Ok(pack),
-                Err(QuantVibeClientError::HttpStatus {
-                    status: 404 | 405 | 501,
-                    ..
-                }) => {
-                    // Older platform replicas only expose GET /ground-truth/{sym}; fall back cleanly.
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        self.get_json::<GroundTruthPackProto>(path).await
-    }
-
-    /// Fetches deterministic ground-truth metrics for `symbol`.
-    /// When authenticated with an API key, calls `POST /api/v1/platform/ground-truth/{sym}` first
-    /// so multi-replica servers persist the generated snapshot for subsequent cross-replica
-    /// verification, falling back transparently to `GET` on HTTP `404`/`405`/`501` and retaining
-    /// anonymous `GET` compatibility when unauthenticated (`QUANTVIBE_LOCAL_ONLY=1`).
+    /// Strictly read-only ground-truth lookup (`GET /api/v1/platform/ground-truth/{symbol}`
+    /// with transparent `404 -> to_dash_alias` `GET` fallback). Never emits `POST` requests,
+    /// preserving MCP, `--dry-run`, `--no-telemetry`, and pre-DLP read-only invariants.
     pub async fn get_ground_truth(
         &self,
         symbol: &str,
     ) -> Result<GroundTruthPackProto, QuantVibeClientError> {
         let canon = canonicalize_symbol(symbol);
         let path = format!("/api/v1/platform/ground-truth/{}", encode_segment(&canon));
-        match self.fetch_ground_truth_path(&path).await {
+        match self.get_json::<GroundTruthPackProto>(&path).await {
             Ok(mut pack) => {
                 if !pack.symbol.trim().is_empty() {
                     pack.symbol = canonicalize_symbol(&pack.symbol);
@@ -919,11 +894,47 @@ impl QuantVibeClient {
             Err(QuantVibeClientError::HttpStatus { status: 404, .. }) => {
                 if let Some(dash) = to_dash_alias(&canon) {
                     let alt = format!("/api/v1/platform/ground-truth/{}", encode_segment(&dash));
-                    let mut pack = self.fetch_ground_truth_path(&alt).await?;
+                    let mut pack: GroundTruthPackProto = self.get_json(&alt).await?;
                     if !pack.symbol.trim().is_empty() {
                         pack.symbol = canonicalize_symbol(&pack.symbol);
                     }
                     return Ok(pack);
+                }
+                Err(QuantVibeClientError::HttpStatus {
+                    status: 404,
+                    path,
+                    body: format!("ground truth not found for {canon}"),
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Best-effort cross-replica snapshot persistence (`POST /api/v1/platform/ground-truth/{sym}`
+    /// with `{}` JSON body and `retryable = false`). No-op when unauthenticated (`!self.has_api_key()`).
+    /// On HTTP `404` only, retries once with `to_dash_alias` when distinct (`retryable = false`).
+    pub async fn persist_ground_truth(&self, symbol: &str) -> Result<(), QuantVibeClientError> {
+        if !self.has_api_key() {
+            return Ok(());
+        }
+        let canon = canonicalize_symbol(symbol);
+        if canon.is_empty() {
+            return Ok(());
+        }
+        let path = format!("/api/v1/platform/ground-truth/{}", encode_segment(&canon));
+        let empty_body = serde_json::json!({});
+        match self
+            .post_json::<_, Value>(&path, &empty_body, None, false)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(QuantVibeClientError::HttpStatus { status: 404, .. }) => {
+                if let Some(dash) = to_dash_alias(&canon).filter(|d| d != &canon) {
+                    let alt = format!("/api/v1/platform/ground-truth/{}", encode_segment(&dash));
+                    let _ = self
+                        .post_json::<_, Value>(&alt, &empty_body, None, false)
+                        .await?;
+                    return Ok(());
                 }
                 Err(QuantVibeClientError::HttpStatus {
                     status: 404,
@@ -1355,6 +1366,7 @@ impl QuantVibeClient {
                     let should_retry = retryable
                         && attempt + 1 < attempts
                         && !retry_after_too_long
+                        && status != StatusCode::NOT_IMPLEMENTED
                         && (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error());
                     if should_retry {
                         let backoff_ms = self
