@@ -152,18 +152,29 @@ async fn spawn_canary_mcp_server() -> (String, Arc<McpServerState>) {
                                     }
                                 }))
                             }
-                            _ => None,
+                            _ => id.as_ref().map(|req_id| {
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "error": {
+                                        "code": -32601,
+                                        "message": "Method not found"
+                                    }
+                                })
+                            }),
                         };
                         let (status, body) = match reply {
                             Some(val) => (StatusCode::OK, val.to_string()),
                             None => (StatusCode::ACCEPTED, String::new()),
                         };
+                        let mut builder = Response::builder()
+                            .status(status)
+                            .header("content-type", "application/json");
+                        if status == StatusCode::OK {
+                            builder = builder.header("mcp-session-id", "canary-session-1");
+                        }
                         Ok::<_, std::convert::Infallible>(
-                            Response::builder()
-                                .status(status)
-                                .header("content-type", "application/json")
-                                .body(Full::new(Bytes::from(body)))
-                                .unwrap(),
+                            builder.body(Full::new(Bytes::from(body))).unwrap(),
                         )
                     }
                 });
@@ -341,12 +352,16 @@ async fn live_acp_swarm_adapter_calls_mcp_and_reads_skill() {
         let cfg_path = tmp.path().join("daemon.json");
         let state_dir = tmp.path().join("state");
         std::fs::create_dir_all(&state_dir).unwrap();
+        let mut acp_args = vec!["acp".to_string()];
+        if let Ok(extra) = std::env::var("ACP_EXTRA_ARGS") {
+            acp_args.extend(extra.split_whitespace().map(str::to_string));
+        }
         let cfg_json = json!({
             "bwrap": false,
             "harnesses": [{
                 "type": "acp_v1",
                 "program": acp_bin,
-                "args": ["acp"],
+                "args": acp_args,
                 "additional_dirs": [skills_dir]
             }],
             "permission_mode": "read_only_and_mcp",
@@ -443,4 +458,46 @@ async fn live_acp_swarm_adapter_calls_mcp_and_reads_skill() {
         "expected decision to contain {CANARY_SKILL_TOKEN}: {:?}",
         decision.run_analysis
     );
+}
+
+#[tokio::test]
+async fn canary_mcp_server_handles_unknown_requests_and_notifications() {
+    let (mcp_base, _mcp_state) = spawn_canary_mcp_server().await;
+    let client = reqwest::Client::new();
+
+    let discover_resp = client
+        .post(&mcp_base)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "method": "server/discover"
+        }))
+        .send()
+        .await
+        .expect("discover probe should connect");
+    assert_eq!(discover_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        discover_resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok()),
+        Some("canary-session-1")
+    );
+    let discover_json: Value = discover_resp.json().await.expect("valid json-rpc error");
+    assert_eq!(discover_json["jsonrpc"], "2.0");
+    assert_eq!(discover_json["id"], 42);
+    assert_eq!(discover_json["error"]["code"], -32601);
+    assert_eq!(discover_json["error"]["message"], "Method not found");
+
+    let notify_resp = client
+        .post(&mcp_base)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }))
+        .send()
+        .await
+        .expect("notification should connect");
+    assert_eq!(notify_resp.status(), reqwest::StatusCode::ACCEPTED);
+    assert!(notify_resp.text().await.unwrap().is_empty());
 }
