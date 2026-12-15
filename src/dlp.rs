@@ -348,6 +348,26 @@ pub fn redact_secrets(text: &str, extra_secrets: &[&str]) -> String {
     after_tok.into_owned()
 }
 
+/// Redacts secrets plus every non-template-only `TelemetryPayload` DLP pattern
+/// (emails, private IPs, cluster-internal hosts, prompt-injection phrases) so optional
+/// telemetry metadata cannot trigger `assert_dlp_clean` rejections on core run records.
+pub fn redact_telemetry_text(text: &str, extra_secrets: &[&str]) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let mut out = redact_secrets(text, extra_secrets);
+    for rule in compiled_rules() {
+        out = rule.regex.replace_all(&out, "[REDACTED]").into_owned();
+    }
+    let runtime_secrets = collect_runtime_env_secrets();
+    let mut combined: Vec<&str> = extra_secrets.to_vec();
+    combined.extend(runtime_secrets.iter().map(String::as_str));
+    if !scan_text_with_runtime_secrets(&out, DlpScanMode::TelemetryPayload, &combined).passed {
+        return "[REDACTED]".to_string();
+    }
+    out
+}
+
 /// Mask a secret keeping at most 1/4 of characters (capped at 4) as a trailing hint (`***xxxx`).
 pub fn mask_secret_tail(secret: &str) -> String {
     let chars: Vec<char> = secret.trim().chars().collect();

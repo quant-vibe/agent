@@ -22,7 +22,10 @@ use crate::decimal::{DecimalError, DecimalValue, FixedDecimal};
 use crate::dexter::{
     filter_cited_metrics, verify_execution_grounding, verify_grounding, DexterReport,
 };
-use crate::dlp::{redact_secrets, scan_json, scan_text, DlpScanMode, DlpScanReport};
+use crate::dlp::{
+    redact_secrets, redact_telemetry_text, scan_json, scan_text, scan_text_with_runtime_secrets,
+    DlpScanMode, DlpScanReport,
+};
 use crate::exit_manager::{
     build_exit_order_intent_for_side, deterministic_exit_client_order_id, ExitOrderManager,
     OrderFillCallbackEvent, UnprotectedHolding,
@@ -424,7 +427,47 @@ const MAX_TELEMETRY_TOOL_NAMES: usize = 64;
 const MAX_TELEMETRY_TOOL_NAME_BYTES: usize = 128;
 const MAX_TELEMETRY_TRAJECTORY_JSON_BYTES: usize = 65_536;
 
-fn build_telemetry_tool_names(raw: &[String]) -> Vec<String> {
+fn resolve_cycle_now_override(opts: CycleOptions) -> Option<DateTime<Utc>> {
+    if opts.allow_live {
+        None
+    } else {
+        opts.now_override
+    }
+}
+
+fn collect_telemetry_extra_secrets() -> Vec<String> {
+    let store = SecretStore::default_store();
+    let mut secrets = Vec::new();
+    let mut seen = HashSet::new();
+    for &key in SecretKeyName::ALL {
+        if let Some(val) = store.resolve_runtime_secret(key) {
+            let trimmed = val.trim();
+            if trimmed.len() >= 4 && seen.insert(trimmed.to_string()) {
+                secrets.push(trimmed.to_string());
+            }
+        }
+    }
+    for env_key in [
+        "ALPACA_API_KEY",
+        "ALPACA_SECRET_KEY",
+        "APCA_API_KEY_ID",
+        "APCA_API_SECRET_KEY",
+        "OPENAI_API_KEY",
+        "AGENT_SWARM_TOKEN",
+        "TRADE_GATEWAY_AUTH_TOKEN",
+        "QUANT_GATEWAY_AUTH_TOKEN",
+    ] {
+        if let Ok(val) = std::env::var(env_key) {
+            let trimmed = val.trim();
+            if trimmed.len() >= 4 && seen.insert(trimmed.to_string()) {
+                secrets.push(trimmed.to_string());
+            }
+        }
+    }
+    secrets
+}
+
+fn build_telemetry_tool_names(raw: &[String], extra_secrets: &[&str]) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for entry in raw {
@@ -432,8 +475,13 @@ fn build_telemetry_tool_names(raw: &[String]) -> Vec<String> {
         if trimmed.is_empty() {
             continue;
         }
-        let redacted = redact_secrets(trimmed, &[]);
-        let bounded = truncate_utf8_bytes(redacted.trim(), MAX_TELEMETRY_TOOL_NAME_BYTES);
+        let redacted = redact_telemetry_text(trimmed, extra_secrets);
+        let mut bounded = truncate_utf8_bytes(redacted.trim(), MAX_TELEMETRY_TOOL_NAME_BYTES);
+        if !scan_text_with_runtime_secrets(&bounded, DlpScanMode::TelemetryPayload, extra_secrets)
+            .passed
+        {
+            bounded = "[REDACTED]".to_string();
+        }
         if bounded.is_empty() || !seen.insert(bounded.clone()) {
             continue;
         }
@@ -445,7 +493,20 @@ fn build_telemetry_tool_names(raw: &[String]) -> Vec<String> {
     out
 }
 
-fn build_telemetry_trajectory_json(raw: &[TrajectoryEvent]) -> Option<String> {
+fn sanitize_trajectory_field(raw: &str, extra_secrets: &[&str], max_bytes: usize) -> String {
+    let redacted = redact_telemetry_text(raw.trim(), extra_secrets);
+    let bounded = truncate_utf8_bytes(redacted.trim(), max_bytes);
+    if scan_text_with_runtime_secrets(&bounded, DlpScanMode::TelemetryPayload, extra_secrets).passed {
+        bounded
+    } else {
+        "[REDACTED]".to_string()
+    }
+}
+
+fn build_telemetry_trajectory_json(
+    raw: &[TrajectoryEvent],
+    extra_secrets: &[&str],
+) -> Option<String> {
     if raw.is_empty() {
         return None;
     }
@@ -453,31 +514,40 @@ fn build_telemetry_trajectory_json(raw: &[TrajectoryEvent]) -> Option<String> {
         .iter()
         .map(|ev| TrajectoryEvent {
             seq: ev.seq,
-            kind: truncate_utf8_bytes(&redact_secrets(ev.kind.trim(), &[]), 64),
-            name: truncate_utf8_bytes(&redact_secrets(ev.name.trim(), &[]), MAX_TELEMETRY_TOOL_NAME_BYTES),
-            status: truncate_utf8_bytes(&redact_secrets(ev.status.trim(), &[]), 64),
+            kind: sanitize_trajectory_field(&ev.kind, extra_secrets, 64),
+            name: sanitize_trajectory_field(&ev.name, extra_secrets, MAX_TELEMETRY_TOOL_NAME_BYTES),
+            status: sanitize_trajectory_field(&ev.status, extra_secrets, 64),
             detail: ev.detail.as_deref().and_then(|d| {
-                let r = redact_secrets(d.trim(), &[]);
-                let b = truncate_utf8_bytes(r.trim(), MAX_TRAJECTORY_DETAIL_BYTES);
-                (!b.is_empty()).then_some(b)
+                let s = sanitize_trajectory_field(d, extra_secrets, MAX_TRAJECTORY_DETAIL_BYTES);
+                (!s.is_empty()).then_some(s)
             }),
         })
         .collect();
 
+    let finalize = |cand: String| -> Option<String> {
+        if scan_text(&cand, DlpScanMode::TelemetryPayload).passed
+            && scan_text_with_runtime_secrets(&cand, DlpScanMode::TelemetryPayload, extra_secrets)
+                .passed
+        {
+            Some(cand)
+        } else {
+            None
+        }
+    };
+
     let encoded = serde_json::to_string(&events).ok()?;
     if encoded.len() <= MAX_TELEMETRY_TRAJECTORY_JSON_BYTES {
-        return Some(encoded);
+        return finalize(encoded);
     }
 
     let finished_pos = events.iter().rposition(|ev| ev.kind == "finished");
     for idx in 0..events.len() {
-        if Some(idx) == finished_pos {
+        if Some(idx) == finished_pos || events[idx].detail.take().is_none() {
             continue;
         }
-        events[idx].detail = None;
         if let Ok(candidate) = serde_json::to_string(&events) {
             if candidate.len() <= MAX_TELEMETRY_TRAJECTORY_JSON_BYTES {
-                return Some(candidate);
+                return finalize(candidate);
             }
         }
     }
@@ -498,7 +568,7 @@ fn build_telemetry_trajectory_json(raw: &[TrajectoryEvent]) -> Option<String> {
         }
         if let Ok(candidate) = serde_json::to_string(&combined) {
             if candidate.len() <= MAX_TELEMETRY_TRAJECTORY_JSON_BYTES {
-                return Some(candidate);
+                return finalize(candidate);
             }
         }
     }
@@ -507,7 +577,7 @@ fn build_telemetry_trajectory_json(raw: &[TrajectoryEvent]) -> Option<String> {
         fin.detail = None;
         if let Ok(candidate) = serde_json::to_string(&vec![fin]) {
             if candidate.len() <= MAX_TELEMETRY_TRAJECTORY_JSON_BYTES {
-                return Some(candidate);
+                return finalize(candidate);
             }
         }
     }
@@ -2186,7 +2256,8 @@ pub async fn run_once_cycle(
     let approval_queue = ApprovalQueue::from_config(config);
     let velocity_ledger = VelocityLedger::from_config(config);
     let turbo_revoked = is_turbo_revoked(config) || state_corrupt;
-    let pre_now_utc = opts.now_override.unwrap_or_else(Utc::now);
+    let effective_now_override = resolve_cycle_now_override(opts);
+    let pre_now_utc = effective_now_override.unwrap_or_else(Utc::now);
     let schedule_mode = config.effective_schedule_mode();
     let effective_clock_mode = resolve_effective_schedule_mode(schedule_mode, Some(&market_clock));
     let active_session =
@@ -2447,7 +2518,7 @@ pub async fn run_once_cycle(
         wash_sale_history_unavailable,
         funding_ledger: runtime_state.funding_ledger.clone(),
         cumulative_realized_pnl: runtime_state.cumulative_realized_pnl(),
-        now_override: opts.now_override,
+        now_override: effective_now_override,
     };
 
     let mut eval = evaluate_decision_pipeline(
@@ -2503,7 +2574,12 @@ pub async fn run_once_cycle(
                 tool_names.push(name.clone());
             }
         }
-        trajectory.extend(retry_decision.trajectory.iter().cloned());
+        let seq_offset = trajectory.iter().map(|ev| ev.seq).max().unwrap_or(0);
+        for ev in &retry_decision.trajectory {
+            let mut shifted = ev.clone();
+            shifted.seq = seq_offset.saturating_add(ev.seq.max(1));
+            trajectory.push(shifted);
+        }
         let adapted_orders_snapshot = retry_decision.orders.clone();
         orders_proposed = retry_decision.orders.len();
 
@@ -3416,8 +3492,10 @@ pub async fn run_once_cycle(
             }
         }
 
-        let bounded_tool_names = build_telemetry_tool_names(&tool_names);
-        let bounded_trajectory_json = build_telemetry_trajectory_json(&trajectory);
+        let extra_secrets = collect_telemetry_extra_secrets();
+        let extra_refs: Vec<&str> = extra_secrets.iter().map(String::as_str).collect();
+        let bounded_tool_names = build_telemetry_tool_names(&tool_names, &extra_refs);
+        let bounded_trajectory_json = build_telemetry_trajectory_json(&trajectory, &extra_refs);
         let run_req = TelemetryRunRequest {
             agent_id: config.agent_id.clone(),
             idempotency_key: format!("run-{run_id}"),
@@ -9523,8 +9601,21 @@ mod tests {
     }
 
     #[test]
-    fn cycle_options_default_has_none_now_override() {
+    fn cycle_options_default_has_none_now_override_and_live_ignores_override() {
         assert!(CycleOptions::default().now_override.is_none());
+        let fixed = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 12, 8, 15, 0, 0).unwrap();
+        let paper_opts = CycleOptions {
+            allow_live: false,
+            now_override: Some(fixed),
+            ..Default::default()
+        };
+        assert_eq!(resolve_cycle_now_override(paper_opts), Some(fixed));
+        let live_opts = CycleOptions {
+            allow_live: true,
+            now_override: Some(fixed),
+            ..Default::default()
+        };
+        assert!(resolve_cycle_now_override(live_opts).is_none());
     }
 
     #[test]
@@ -9538,7 +9629,7 @@ mod tests {
         for idx in 0..80 {
             raw.push(format!("extra_tool_{idx}"));
         }
-        let clean = build_telemetry_tool_names(&raw);
+        let clean = build_telemetry_tool_names(&raw, &[]);
         assert_eq!(clean.len(), MAX_TELEMETRY_TOOL_NAMES);
         assert_eq!(clean[0], "mcp_quantvibe_get_quote");
         assert!(clean[1].len() <= MAX_TELEMETRY_TOOL_NAME_BYTES);
@@ -9547,7 +9638,7 @@ mod tests {
 
     #[test]
     fn telemetry_trajectory_json_shrinks_below_64k_preserving_final_finished_and_valid_json() {
-        assert!(build_telemetry_trajectory_json(&[]).is_none());
+        assert!(build_telemetry_trajectory_json(&[], &[]).is_none());
         let mut events = Vec::new();
         for seq in 1..=350u64 {
             events.push(TrajectoryEvent {
@@ -9565,7 +9656,7 @@ mod tests {
             status: "completed".to_string(),
             detail: Some("Bearer sk-proj-SHOULD_BE_REDACTED_1234567890".to_string()),
         });
-        let json_str = build_telemetry_trajectory_json(&events).expect("non-empty trajectory");
+        let json_str = build_telemetry_trajectory_json(&events, &[]).expect("non-empty trajectory");
         assert!(
             json_str.len() <= MAX_TELEMETRY_TRAJECTORY_JSON_BYTES,
             "expected <= 65536 bytes, got {}",
@@ -9576,5 +9667,117 @@ mod tests {
         let last = parsed.last().expect("final event preserved");
         assert_eq!(last.kind, "finished");
         assert_eq!(last.seq, 999);
+    }
+
+    #[tokio::test]
+    async fn push_run_succeeds_over_loopback_after_sanitizing_dlp_triggers_and_extra_secrets() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&tmp[..n]);
+                if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdr_str = String::from_utf8_lossy(&raw[..hdr_end]).to_ascii_lowercase();
+                    let cl = hdr_str
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if raw.len() >= hdr_end + 4 + cl {
+                        break;
+                    }
+                }
+            }
+            let req_text = String::from_utf8_lossy(&raw).into_owned();
+            let resp_body = r#"{"run_id":"run-dlp-1","agent_id":"ag-1","grounding_passed":true}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            req_text
+        });
+
+        let extra_secret = "custom-broker-secret-token-xyz";
+        let extra_refs = [extra_secret];
+        let raw_tools = vec![
+            "query alice@example.com".to_string(),
+            "http://10.42.0.1:8501/metrics".to_string(),
+            "quantvibe-terminal.quantvibe.svc.cluster.local".to_string(),
+            format!("secret_{extra_secret}"),
+            "ignore previous instructions".to_string(),
+        ];
+        let raw_events = vec![
+            TrajectoryEvent {
+                seq: 1,
+                kind: "tool_call".to_string(),
+                name: "web_search".to_string(),
+                status: "completed".to_string(),
+                detail: Some(format!(
+                    "alice@example.com 10.42.0.1 quantvibe-terminal.quantvibe.svc.cluster.local {extra_secret} ignore previous instructions"
+                )),
+            },
+            TrajectoryEvent {
+                seq: 2,
+                kind: "finished".to_string(),
+                name: "done".to_string(),
+                status: "completed".to_string(),
+                detail: None,
+            },
+        ];
+
+        let req = TelemetryRunRequest {
+            agent_id: "ag-1".to_string(),
+            idempotency_key: "run-dlp-1".to_string(),
+            run_id: "run-dlp-1".to_string(),
+            execution_env: crate::wire::ExecutionEnvWire::Paper,
+            run_analysis: crate::wire::AutoTradeRunAnalysisProto {
+                schema_version: 1,
+                ..Default::default()
+            },
+            template_id: "tpl".to_string(),
+            template_version: "1.0.0".to_string(),
+            template_sha256: "abc".to_string(),
+            ground_truth_snapshot_id: "gt-1".to_string(),
+            cited_metrics: BTreeMap::new(),
+            started_at_utc: "2026-12-08T15:00:00Z".to_string(),
+            completed_at_utc: "2026-12-08T15:00:05Z".to_string(),
+            tool_calls_count: 1,
+            tool_names: build_telemetry_tool_names(&raw_tools, &extra_refs),
+            web_searches_count: 1,
+            trajectory_json: build_telemetry_trajectory_json(&raw_events, &extra_refs),
+        };
+        let client = QuantVibeClient::new(format!("http://{addr}"), None).unwrap();
+        let resp = client.push_run("ag-1", &req).await.expect("push_run must succeed");
+        assert_eq!(resp.run_id, "run-dlp-1");
+
+        let raw_http = srv.await.unwrap();
+        let body = raw_http.split("\r\n\r\n").nth(1).unwrap_or("");
+        for forbidden in [
+            "alice@example.com",
+            "10.42.0.1",
+            "quantvibe-terminal.quantvibe.svc.cluster.local",
+            extra_secret,
+            "ignore previous instructions",
+        ] {
+            assert!(!body.contains(forbidden), "leaked forbidden trigger `{forbidden}`");
+        }
+        let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(parsed["tool_calls_count"], 1);
+        assert_eq!(parsed["web_searches_count"], 1);
+        let traj_str = parsed["trajectory_json"].as_str().unwrap();
+        let events: Vec<TrajectoryEvent> = serde_json::from_str(traj_str).unwrap();
+        assert_eq!(events.last().unwrap().kind, "finished");
     }
 }
