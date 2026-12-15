@@ -1740,29 +1740,25 @@ pub fn parse_adapter_decision_json(
         run_analysis.generated_at_utc = Utc::now().to_rfc3339();
     }
     if ctx.account.equity_nav.is_positive() {
-        let fallback = build_capital_deployment(&ctx.account, &orders);
+        let authoritative = build_capital_deployment(&ctx.account, &orders);
         match run_analysis.capital_deployment.as_mut() {
             None => {
-                run_analysis.capital_deployment = Some(fallback);
+                run_analysis.capital_deployment = Some(authoritative);
             }
-            Some(cd) if cd.equity_nav == 0.0 => {
-                cd.equity_nav = fallback.equity_nav;
-                cd.cash_available = fallback.cash_available;
-                cd.invested_pct = fallback.invested_pct;
-                cd.cash_pct = fallback.cash_pct;
+            Some(cd) => {
+                // Always overwrite LLM-authored numeric deployment metrics from the authoritative
+                // broker snapshot while preserving non-empty qualitative posture and rationale.
+                cd.equity_nav = authoritative.equity_nav;
+                cd.cash_available = authoritative.cash_available;
+                cd.invested_pct = authoritative.invested_pct;
+                cd.cash_pct = authoritative.cash_pct;
                 if cd.posture.trim().is_empty() {
-                    cd.posture = fallback.posture;
+                    cd.posture = authoritative.posture;
                 }
                 if cd.rationale.trim().is_empty() {
-                    cd.rationale = fallback.rationale;
+                    cd.rationale = authoritative.rationale;
                 }
             }
-            // Reconcile short-position accounts where LLM copied raw cash > equity as 100% cash / 0% invested.
-            Some(cd) if cd.invested_pct <= 0.0 && fallback.invested_pct > 0.0 => {
-                cd.invested_pct = fallback.invested_pct;
-                cd.cash_pct = fallback.cash_pct;
-            }
-            Some(_) => {}
         }
     }
 
@@ -2311,6 +2307,36 @@ Note: {disclaimer}"#;
         let serialized = serde_json::to_value(&decision.run_analysis).unwrap();
         assert!(serialized["thinking_process"].is_array());
         assert!(serialized["reviewed_investments"].is_array());
+    }
+
+    #[test]
+    fn parse_adapter_decision_overwrites_inflated_llm_capital_deployment_numbers() {
+        let mut ctx = sample_cycle_ctx();
+        ctx.account.equity_nav = FixedDecimal::from_str_exact("4978.00").unwrap();
+        ctx.account.cash = FixedDecimal::from_str_exact("2972.00").unwrap();
+        let expected = build_capital_deployment(&ctx.account, &[]);
+        let raw = r#"{
+            "headline_action": "HOLD",
+            "orders": [],
+            "run_analysis": {
+                "capital_deployment": {
+                    "equity_nav": 5100.0,
+                    "cash_available": 2703.0,
+                    "invested_pct": 47.0,
+                    "cash_pct": 53.0,
+                    "posture": "cap_disciplined",
+                    "rationale": "Preserving dry powder near $2000 cap."
+                }
+            }
+        }"#;
+        let decision = parse_adapter_decision_json(raw, &ctx, "openai_compatible").unwrap();
+        let cd = decision.run_analysis.capital_deployment.expect("capital_deployment");
+        assert_eq!(cd.equity_nav, expected.equity_nav);
+        assert_eq!(cd.cash_available, expected.cash_available);
+        assert_eq!(cd.invested_pct, expected.invested_pct);
+        assert_eq!(cd.cash_pct, expected.cash_pct);
+        assert_eq!(cd.posture, "cap_disciplined");
+        assert_eq!(cd.rationale, "Preserving dry powder near $2000 cap.");
     }
 
     #[test]
