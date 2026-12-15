@@ -1544,12 +1544,19 @@ impl TradeGatewayBroker {
     }
 
     async fn fetch_orders_pb(&self, status_filter: &str) -> Result<Vec<pb::Order>, BrokerError> {
-        let (is_proto, bytes) = self
-            .get_wire(&format!(
-                "/v1/orders?status={}",
-                encode_segment(status_filter)
-            ))
-            .await?;
+        self.fetch_orders_pb_with_limit(status_filter, None).await
+    }
+
+    async fn fetch_orders_pb_with_limit(
+        &self,
+        status_filter: &str,
+        limit: Option<usize>,
+    ) -> Result<Vec<pb::Order>, BrokerError> {
+        let mut path = format!("/v1/orders?status={}", encode_segment(status_filter));
+        if let Some(lim) = limit {
+            path.push_str(&format!("&limit={lim}"));
+        }
+        let (is_proto, bytes) = self.get_wire(&path).await?;
         if is_proto {
             Ok(decode_pb::<pb::ListOrdersResponse>(&bytes)?.orders)
         } else {
@@ -1843,6 +1850,21 @@ fn push_pb_order_as_open(
         push_pb_order_as_open(leg, parent_ref, seen_ids, out)?;
     }
     Ok(())
+}
+
+fn find_pb_order_by_ref(orders: Vec<pb::Order>, clean_ref: &str) -> Option<pb::Order> {
+    if clean_ref.is_empty() {
+        return None;
+    }
+    for order in orders {
+        if order.id.trim() == clean_ref || order.client_order_id.trim() == clean_ref {
+            return Some(order);
+        }
+        if let Some(found) = find_pb_order_by_ref(order.legs, clean_ref) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 fn order_proto_to_status(o: pb::Order) -> Result<OrderStatusSnapshot, BrokerError> {
@@ -2277,18 +2299,22 @@ impl Broker for TradeGatewayBroker {
         broker_order_ref: &str,
     ) -> Result<OrderStatusSnapshot, BrokerError> {
         let clean = broker_order_ref.trim();
+        if clean.is_empty() {
+            return Err(BrokerError::HttpStatus {
+                status: 404,
+                body: "order `` not found on trade_gateway".to_string(),
+            });
+        }
         match self
             .get_wire(&format!("/v1/orders/{}", encode_segment(clean)))
             .await
         {
             Ok((is_proto, bytes)) => order_proto_to_status(decode_order(is_proto, &bytes)?),
             Err(BrokerError::HttpStatus { status, .. }) if status == 404 || status == 405 => {
-                // Fallback for older trade-gateway builds without `GET /v1/orders/{id}`.
-                let all = self.fetch_orders_pb("all").await?;
-                if let Some(found) = all
-                    .into_iter()
-                    .find(|o| o.id.trim() == clean || o.client_order_id.trim() == clean)
-                {
+                // Fallback for older trade-gateway builds without `GET /v1/orders/{id}` or
+                // plugins whose single-order lookup misses nested bracket/OCO/OTO legs.
+                let all = self.fetch_orders_pb_with_limit("all", Some(500)).await?;
+                if let Some(found) = find_pb_order_by_ref(all, clean) {
                     return order_proto_to_status(found);
                 }
                 Err(BrokerError::HttpStatus {
