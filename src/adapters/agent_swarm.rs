@@ -1343,6 +1343,143 @@ fn parse_sse_swarm_event_json(
     ))
 }
 
+fn record_trajectory_event(
+    events_ref: &Arc<Mutex<BTreeMap<u64, TrajectoryEvent>>>,
+    ev: TrajectoryEvent,
+    terminal: bool,
+) {
+    let mut guard = events_ref.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.contains_key(&ev.seq) || guard.len() < MAX_TRAJECTORY_EVENTS {
+        guard.insert(ev.seq, ev);
+    } else if terminal {
+        if let Some(evict_key) = guard
+            .iter()
+            .rev()
+            .find(|(_, v)| v.kind != "finished")
+            .map(|(k, _)| *k)
+        {
+            guard.remove(&evict_key);
+            guard.insert(ev.seq, ev);
+        }
+    }
+}
+
+struct SseEventAccumulator {
+    line_buf: Vec<u8>,
+    line_oversized: bool,
+    event_data_lines: Vec<String>,
+    event_bytes: usize,
+    event_oversized: bool,
+}
+
+impl SseEventAccumulator {
+    fn new() -> Self {
+        Self {
+            line_buf: Vec::new(),
+            line_oversized: false,
+            event_data_lines: Vec::new(),
+            event_bytes: 0,
+            event_oversized: false,
+        }
+    }
+
+    fn flush_line(
+        &mut self,
+        events_ref: &Arc<Mutex<BTreeMap<u64, TrajectoryEvent>>>,
+        extra_refs: &[&str],
+    ) -> bool {
+        let line_bytes = std::mem::take(&mut self.line_buf);
+        let was_oversized = std::mem::take(&mut self.line_oversized);
+        if was_oversized {
+            self.event_data_lines.clear();
+            self.event_bytes = 0;
+            self.event_oversized = true;
+            return false;
+        }
+        let line = String::from_utf8_lossy(&line_bytes);
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            return self.dispatch_event(events_ref, extra_refs);
+        }
+        if !self.event_oversized {
+            if let Some(rest) = trimmed.strip_prefix("data:") {
+                let data_str = rest.trim_start();
+                let sep = usize::from(!self.event_data_lines.is_empty());
+                if self
+                    .event_bytes
+                    .saturating_add(sep)
+                    .saturating_add(data_str.len())
+                    > MAX_SSE_LINE_BYTES
+                {
+                    self.event_data_lines.clear();
+                    self.event_bytes = 0;
+                    self.event_oversized = true;
+                } else {
+                    self.event_bytes = self
+                        .event_bytes
+                        .saturating_add(sep)
+                        .saturating_add(data_str.len());
+                    self.event_data_lines.push(data_str.to_string());
+                }
+            }
+        }
+        false
+    }
+
+    fn dispatch_event(
+        &mut self,
+        events_ref: &Arc<Mutex<BTreeMap<u64, TrajectoryEvent>>>,
+        extra_refs: &[&str],
+    ) -> bool {
+        let was_oversized = std::mem::take(&mut self.event_oversized);
+        self.event_bytes = 0;
+        if was_oversized || self.event_data_lines.is_empty() {
+            self.event_data_lines.clear();
+            return false;
+        }
+        let payload = self.event_data_lines.join("\n");
+        self.event_data_lines.clear();
+        if let Some((ev, terminal)) = parse_sse_swarm_event_json(&payload, extra_refs) {
+            record_trajectory_event(events_ref, ev, terminal);
+            return terminal;
+        }
+        false
+    }
+
+    fn feed_byte(
+        &mut self,
+        b: u8,
+        events_ref: &Arc<Mutex<BTreeMap<u64, TrajectoryEvent>>>,
+        extra_refs: &[&str],
+    ) -> bool {
+        if b == b'\n' {
+            return self.flush_line(events_ref, extra_refs);
+        }
+        if !self.line_oversized {
+            if self.line_buf.len() < MAX_SSE_LINE_BYTES {
+                self.line_buf.push(b);
+            } else {
+                self.line_oversized = true;
+                self.line_buf.clear();
+            }
+        }
+        false
+    }
+
+    fn finish(
+        &mut self,
+        events_ref: &Arc<Mutex<BTreeMap<u64, TrajectoryEvent>>>,
+        extra_refs: &[&str],
+    ) {
+        if (!self.line_buf.is_empty() || self.line_oversized)
+            && self.flush_line(events_ref, extra_refs)
+        {
+            return;
+        }
+        let _ = self.dispatch_event(events_ref, extra_refs);
+    }
+}
+
 impl AgentSwarmAdapter {
     fn spawn_sse_trajectory_collector(
         &self,
@@ -1350,7 +1487,8 @@ impl AgentSwarmAdapter {
         extra_owned: Vec<String>,
     ) -> SseTrajectoryCollector {
         let events = Arc::new(Mutex::new(BTreeMap::new()));
-        if task_id.trim().is_empty() {
+        let tid = task_id.trim();
+        if tid.is_empty() || tid == "." || tid == ".." {
             return SseTrajectoryCollector {
                 events,
                 handle: None,
@@ -1373,7 +1511,7 @@ impl AgentSwarmAdapter {
         let url = format!(
             "{}/v1/tasks/{}/events?after_seq=0",
             self.endpoint.trim_end_matches('/'),
-            percent_encode_path_segment(task_id)
+            percent_encode_path_segment(tid)
         );
         let client = self.http.clone();
         let events_ref = Arc::clone(&events);
@@ -1392,9 +1530,7 @@ impl AgentSwarmAdapter {
                 return;
             }
             let extra_refs: Vec<&str> = extra_owned.iter().map(String::as_str).collect();
-            let mut line_buf: Vec<u8> = Vec::new();
-            let mut oversized = false;
-            let mut event_data_lines: Vec<String> = Vec::new();
+            let mut acc = SseEventAccumulator::new();
             let mut done = false;
 
             while !done {
@@ -1403,54 +1539,14 @@ impl AgentSwarmAdapter {
                     _ => break,
                 };
                 for &b in chunk.as_ref() {
-                    if b == b'\n' {
-                        let line_bytes = std::mem::take(&mut line_buf);
-                        let was_oversized = std::mem::take(&mut oversized);
-                        if was_oversized {
-                            event_data_lines.clear();
-                            continue;
-                        }
-                        let line = String::from_utf8_lossy(&line_bytes);
-                        let trimmed = line.trim_end_matches('\r');
-                        if trimmed.is_empty() {
-                            if !event_data_lines.is_empty() {
-                                let payload = event_data_lines.join("\n");
-                                event_data_lines.clear();
-                                if let Some((ev, terminal)) =
-                                    parse_sse_swarm_event_json(&payload, &extra_refs)
-                                {
-                                    let mut guard =
-                                        events_ref.lock().unwrap_or_else(|e| e.into_inner());
-                                    if guard.len() < MAX_TRAJECTORY_EVENTS {
-                                        guard.insert(ev.seq, ev);
-                                    }
-                                    if terminal {
-                                        done = true;
-                                        break;
-                                    }
-                                }
-                            }
-                        } else if let Some(rest) = trimmed.strip_prefix("data:") {
-                            event_data_lines.push(rest.trim_start().to_string());
-                        }
-                    } else if !oversized {
-                        if line_buf.len() < MAX_SSE_LINE_BYTES {
-                            line_buf.push(b);
-                        } else {
-                            oversized = true;
-                            line_buf.clear();
-                        }
+                    if acc.feed_byte(b, &events_ref, &extra_refs) {
+                        done = true;
+                        break;
                     }
                 }
             }
-            if !done && !event_data_lines.is_empty() && !oversized {
-                let payload = event_data_lines.join("\n");
-                if let Some((ev, _)) = parse_sse_swarm_event_json(&payload, &extra_refs) {
-                    let mut guard = events_ref.lock().unwrap_or_else(|e| e.into_inner());
-                    if guard.len() < MAX_TRAJECTORY_EVENTS {
-                        guard.insert(ev.seq, ev);
-                    }
-                }
+            if !done {
+                acc.finish(&events_ref, &extra_refs);
             }
         });
 
@@ -2561,5 +2657,74 @@ mod tests {
         let serialized_traj = serde_json::to_string(&decision.trajectory).unwrap();
         assert!(!serialized_traj.contains(secret_token));
         assert!(serialized_traj.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn sse_accumulator_bounds_multiline_events_flushes_eof_retains_finished_and_rejects_dots()
+    {
+        let events_ref = Arc::new(Mutex::new(BTreeMap::new()));
+        let mut acc = SseEventAccumulator::new();
+
+        // 1. Multi-line data event exceeding 1 MiB must be dropped cleanly without splicing
+        let half_meg = "x".repeat(600 * 1024);
+        let oversized_stream = format!(
+            "data: {{\"seq\":1,\"type\":\"tool_call\",\"title\":\"{half_meg}\",\"status\":\"in_progress\"}}\n\
+             data: ,\"extra\":\"{half_meg}\"}}\n\
+             \n\
+             data: {{\"seq\":2,\"type\":\"tool_call\",\"title\":\"ping_canary_quote\",\"status\":\"completed\"}}"
+        );
+        for &b in oversized_stream.as_bytes() {
+            assert!(!acc.feed_byte(b, &events_ref, &[]));
+        }
+        // 2. Trailing data line without trailing '\n' must still be flushed at EOF
+        acc.finish(&events_ref, &[]);
+        {
+            let guard = events_ref.lock().unwrap();
+            assert_eq!(guard.len(), 1);
+            assert!(guard.contains_key(&2));
+            assert!(!guard.contains_key(&1));
+        }
+
+        // 3. 520 structural events + finished still retains terminal finished at cap=512
+        let cap_events = Arc::new(Mutex::new(BTreeMap::new()));
+        for seq in 1..=520u64 {
+            let line = json!({"seq": seq, "type": "tool_call", "title": format!("tool-{seq}"), "status": "completed"}).to_string();
+            let (ev, term) = parse_sse_swarm_event_json(&line, &[]).unwrap();
+            record_trajectory_event(&cap_events, ev, term);
+        }
+        let fin_line = json!({"seq": 521, "type": "finished", "status": "Completed"}).to_string();
+        let (fin_ev, fin_term) = parse_sse_swarm_event_json(&fin_line, &[]).unwrap();
+        record_trajectory_event(&cap_events, fin_ev, fin_term);
+        {
+            let guard = cap_events.lock().unwrap();
+            assert_eq!(guard.len(), MAX_TRAJECTORY_EVENTS);
+            assert_eq!(
+                guard.values().last().map(|e| e.kind.as_str()),
+                Some("finished")
+            );
+            assert_eq!(guard.values().last().map(|e| e.seq), Some(521));
+        }
+
+        // 4. Dot-segment task_id never spawns an SSE fetch
+        let adapter = AgentSwarmAdapter::new(
+            SwarmAdapterMode::Acp,
+            "http://127.0.0.1:7777".to_string(),
+            SwarmHarness::Acp,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(adapter
+            .spawn_sse_trajectory_collector("..", vec![])
+            .handle
+            .is_none());
+        assert!(adapter
+            .spawn_sse_trajectory_collector(".", vec![])
+            .handle
+            .is_none());
+        assert!(adapter
+            .spawn_sse_trajectory_collector("   ", vec![])
+            .handle
+            .is_none());
     }
 }

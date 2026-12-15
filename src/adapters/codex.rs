@@ -3,7 +3,7 @@ use crate::adapters::{
     daily_drawdown_prompt_banner, decision_output_contract_prompt,
     effective_buy_funds_prompt_banner, hydrated_options_prompt_banner,
     invested_capital_cap_prompt_banner, parse_adapter_decision_json,
-    same_session_churn_cooldown_prompt_banner, sanitize_trajectory_detail,
+    same_session_churn_cooldown_prompt_banner, sanitize_trajectory_detail, truncate_utf8_bytes,
     unprotected_holdings_prompt_banner, wash_sale_cooldown_prompt_banner,
     watched_symbols_with_strategy_pool_prompt_banner, AdapterDecision, AdapterError, CycleContext,
     DecisionAdapter, TrajectoryEvent, MAX_TRAJECTORY_EVENTS,
@@ -820,18 +820,18 @@ impl DecisionAdapter for CodexCliAdapter {
                 "codex CLI stdout exceeded 8 MiB limit".into(),
             ));
         }
+        let extra_refs: Vec<&str> = extra_owned.iter().map(String::as_str).collect();
         let status = status_opt.expect("exit status present when stdout not truncated");
         if !status.success() {
             let stderr = String::from_utf8_lossy(&stderr_bytes);
             return Err(AdapterError::Process(format!(
                 "codex CLI exited with status {}: {}",
                 status,
-                redact_secrets(stderr.trim(), &[])
+                redact_secrets(stderr.trim(), &extra_refs)
             )));
         }
 
         let stdout = String::from_utf8_lossy(&stdout_bytes);
-        let extra_refs: Vec<&str> = extra_owned.iter().map(String::as_str).collect();
         let parsed = parse_codex_exec_ndjson(&stdout, &extra_refs)?;
         let mut decision = parse_adapter_decision_json(&parsed.agent_message, ctx, "codex_cli")?;
         decision.tool_calls_count = parsed.tool_calls_count;
@@ -863,7 +863,10 @@ fn push_unique_tool_name(names: &mut Vec<String>, seen: &mut HashSet<String>, na
 
 fn extract_codex_agent_message_text(item: &Value) -> Option<String> {
     if let Some(s) = item.get("text").and_then(Value::as_str) {
-        return Some(s.to_string());
+        if !s.trim().is_empty() {
+            return Some(s.to_string());
+        }
+        return None;
     }
     if let Some(arr) = item.get("content").and_then(Value::as_array) {
         let joined: String = arr
@@ -871,7 +874,7 @@ fn extract_codex_agent_message_text(item: &Value) -> Option<String> {
             .filter_map(|part| part.get("text").and_then(Value::as_str))
             .collect::<Vec<_>>()
             .join("\n");
-        if !joined.is_empty() {
+        if !joined.trim().is_empty() {
             return Some(joined);
         }
     }
@@ -902,12 +905,15 @@ fn parse_codex_exec_ndjson(
     stdout: &str,
     extra_secrets: &[&str],
 ) -> Result<ParsedCodexNdjson, AdapterError> {
+    const MAX_NDJSON_ERR_BYTES: usize = 512;
     let mut agent_message: Option<String> = None;
+    let mut last_error_msg: Option<String> = None;
     let mut tool_calls_count: u32 = 0;
     let mut web_searches_count: u32 = 0;
     let mut tool_names: Vec<String> = Vec::new();
     let mut seen_tool_names: HashSet<String> = HashSet::new();
     let mut seen_item_ids: HashSet<String> = HashSet::new();
+    let mut seen_item_statuses: HashSet<(String, String)> = HashSet::new();
     let mut trajectory: Vec<TrajectoryEvent> = Vec::new();
     let mut next_seq: u64 = 0;
 
@@ -930,10 +936,17 @@ fn parse_codex_exec_ndjson(
                     .get("message")
                     .and_then(Value::as_str)
                     .unwrap_or(trimmed);
-                return Err(AdapterError::Process(format!(
-                    "codex exec error: {}",
-                    redact_secrets(msg, extra_secrets)
-                )));
+                let safe_msg =
+                    truncate_utf8_bytes(&redact_secrets(msg, extra_secrets), MAX_NDJSON_ERR_BYTES);
+                push_trajectory_event(
+                    &mut trajectory,
+                    &mut next_seq,
+                    "error",
+                    "codex".to_string(),
+                    "warn".to_string(),
+                    sanitize_trajectory_detail(&safe_msg, extra_secrets),
+                );
+                last_error_msg = Some(safe_msg);
             }
             "turn.failed" => {
                 let msg = val
@@ -944,9 +957,10 @@ fn parse_codex_exec_ndjson(
                             .or_else(|| e.as_str())
                     })
                     .unwrap_or(trimmed);
+                let safe_msg =
+                    truncate_utf8_bytes(&redact_secrets(msg, extra_secrets), MAX_NDJSON_ERR_BYTES);
                 return Err(AdapterError::Process(format!(
-                    "codex turn failed: {}",
-                    redact_secrets(msg, extra_secrets)
+                    "codex turn failed: {safe_msg}"
                 )));
             }
             "turn.completed" => {
@@ -975,8 +989,11 @@ fn parse_codex_exec_ndjson(
                         }
                     }
                     "mcp_tool_call" => {
-                        let status =
-                            raw_status.unwrap_or(if has_error { "failed" } else { "completed" });
+                        let status = if has_error {
+                            "failed"
+                        } else {
+                            raw_status.unwrap_or("completed")
+                        };
                         let tool = item
                             .get("tool")
                             .and_then(Value::as_str)
@@ -990,12 +1007,13 @@ fn parse_codex_exec_ndjson(
                             })
                             .unwrap_or("mcp_tool_call");
                         let clean_tool = clean(tool);
+                        let clean_status = clean(status);
                         let dedup = if item_id.is_empty() {
                             format!("mcp:{line_idx}:{clean_tool}")
                         } else {
                             item_id.to_string()
                         };
-                        if seen_item_ids.insert(dedup) {
+                        if seen_item_ids.insert(dedup.clone()) {
                             tool_calls_count = tool_calls_count.saturating_add(1);
                             push_unique_tool_name(
                                 &mut tool_names,
@@ -1003,25 +1021,31 @@ fn parse_codex_exec_ndjson(
                                 &clean_tool,
                             );
                         }
-                        push_trajectory_event(
-                            &mut trajectory,
-                            &mut next_seq,
-                            "tool_call",
-                            clean_tool,
-                            clean(status),
-                            Some("mcp_tool_call".to_string()),
-                        );
+                        if seen_item_statuses.insert((dedup, clean_status.clone())) {
+                            push_trajectory_event(
+                                &mut trajectory,
+                                &mut next_seq,
+                                "tool_call",
+                                clean_tool,
+                                clean_status,
+                                Some("mcp_tool_call".to_string()),
+                            );
+                        }
                     }
                     "web_search" => {
-                        let status =
-                            raw_status.unwrap_or(if has_error { "failed" } else { "completed" });
+                        let status = if has_error {
+                            "failed"
+                        } else {
+                            raw_status.unwrap_or("completed")
+                        };
+                        let clean_status = clean(status);
                         let query = item.get("query").and_then(Value::as_str).unwrap_or("");
                         let dedup = if item_id.is_empty() {
                             format!("ws:{line_idx}")
                         } else {
                             item_id.to_string()
                         };
-                        if seen_item_ids.insert(dedup) {
+                        if seen_item_ids.insert(dedup.clone()) {
                             tool_calls_count = tool_calls_count.saturating_add(1);
                             web_searches_count = web_searches_count.saturating_add(1);
                             push_unique_tool_name(
@@ -1038,25 +1062,28 @@ fn parse_codex_exec_ndjson(
                                 extra_secrets,
                             )
                         };
-                        push_trajectory_event(
-                            &mut trajectory,
-                            &mut next_seq,
-                            "tool_call",
-                            "web_search".to_string(),
-                            clean(status),
-                            detail,
-                        );
+                        if seen_item_statuses.insert((dedup, clean_status.clone())) {
+                            push_trajectory_event(
+                                &mut trajectory,
+                                &mut next_seq,
+                                "tool_call",
+                                "web_search".to_string(),
+                                clean_status,
+                                detail,
+                            );
+                        }
                     }
                     "command_execution" => {
                         let exit_nonzero = item
                             .get("exit_code")
                             .and_then(Value::as_i64)
                             .is_some_and(|c| c != 0);
-                        let status = raw_status.unwrap_or(if has_error || exit_nonzero {
+                        let status = if has_error || exit_nonzero {
                             "failed"
                         } else {
-                            "completed"
-                        });
+                            raw_status.unwrap_or("completed")
+                        };
+                        let clean_status = clean(status);
                         let cmd = item
                             .get("command")
                             .and_then(Value::as_str)
@@ -1066,7 +1093,7 @@ fn parse_codex_exec_ndjson(
                         } else {
                             item_id.to_string()
                         };
-                        if seen_item_ids.insert(dedup) {
+                        if seen_item_ids.insert(dedup.clone()) {
                             tool_calls_count = tool_calls_count.saturating_add(1);
                             push_unique_tool_name(
                                 &mut tool_names,
@@ -1074,24 +1101,30 @@ fn parse_codex_exec_ndjson(
                                 "command_execution",
                             );
                         }
-                        push_trajectory_event(
-                            &mut trajectory,
-                            &mut next_seq,
-                            "tool_call",
-                            clean(cmd),
-                            clean(status),
-                            Some("command_execution".to_string()),
-                        );
+                        if seen_item_statuses.insert((dedup, clean_status.clone())) {
+                            push_trajectory_event(
+                                &mut trajectory,
+                                &mut next_seq,
+                                "tool_call",
+                                clean(cmd),
+                                clean_status,
+                                Some("command_execution".to_string()),
+                            );
+                        }
                     }
                     "file_change" => {
-                        let status =
-                            raw_status.unwrap_or(if has_error { "failed" } else { "completed" });
+                        let status = if has_error {
+                            "failed"
+                        } else {
+                            raw_status.unwrap_or("completed")
+                        };
+                        let clean_status = clean(status);
                         let dedup = if item_id.is_empty() {
                             format!("fc:{line_idx}")
                         } else {
                             item_id.to_string()
                         };
-                        if seen_item_ids.insert(dedup) {
+                        if seen_item_ids.insert(dedup.clone()) {
                             tool_calls_count = tool_calls_count.saturating_add(1);
                             push_unique_tool_name(
                                 &mut tool_names,
@@ -1099,14 +1132,16 @@ fn parse_codex_exec_ndjson(
                                 "file_change",
                             );
                         }
-                        push_trajectory_event(
-                            &mut trajectory,
-                            &mut next_seq,
-                            "tool_call",
-                            "file_change".to_string(),
-                            clean(status),
-                            Some("file_change".to_string()),
-                        );
+                        if seen_item_statuses.insert((dedup, clean_status.clone())) {
+                            push_trajectory_event(
+                                &mut trajectory,
+                                &mut next_seq,
+                                "tool_call",
+                                "file_change".to_string(),
+                                clean_status,
+                                Some("file_change".to_string()),
+                            );
+                        }
                     }
                     _ => {}
                 }
@@ -1115,11 +1150,19 @@ fn parse_codex_exec_ndjson(
         }
     }
 
-    let msg = agent_message.ok_or_else(|| {
-        AdapterError::Parse(
-            "codex exec --json output did not emit a completed agent_message".into(),
-        )
-    })?;
+    let msg = match agent_message {
+        Some(m) => m,
+        None => {
+            if let Some(err_msg) = last_error_msg {
+                return Err(AdapterError::Process(format!(
+                    "codex exec error: {err_msg}"
+                )));
+            }
+            return Err(AdapterError::Parse(
+                "codex exec --json output did not emit a completed agent_message".into(),
+            ));
+        }
+    };
     Ok(ParsedCodexNdjson {
         agent_message: msg,
         tool_calls_count,
@@ -1633,5 +1676,49 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 10, "out
         let err_s = err.to_string();
         assert!(!err_s.contains(secret));
         assert!(err_s.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn parse_codex_exec_ndjson_handles_transient_errors_dedup_empty_msg_and_error_precedence() {
+        let token = "example-codex-err-test-token";
+        let final_decision = json!({
+            "orders": [],
+            "cited_metrics": {},
+            "ground_truth_snapshot_id": "gt-2",
+            "run_analysis": {"schema_version": 1, "decision_mode": "codex_cli", "executive_summary": "recovered"}
+        })
+        .to_string();
+
+        let recoverable = [
+            json!({"type": "error", "message": format!("Reconnecting... 1/5 token={token}")}).to_string(),
+            json!({"type": "item.completed", "item": {"id": "call_dup", "type": "mcp_tool_call", "tool": "ping_canary_quote", "status": "completed"}}).to_string(),
+            json!({"type": "item.completed", "item": {"id": "call_dup", "type": "mcp_tool_call", "tool": "ping_canary_quote", "status": "completed"}}).to_string(),
+            json!({"type": "item.completed", "item": {"id": "cmd_err", "type": "command_execution", "command": "cat missing.txt", "exit_code": 1, "status": "completed"}}).to_string(),
+            json!({"type": "item.completed", "item": {"id": "msg_ok", "type": "agent_message", "text": final_decision}}).to_string(),
+            json!({"type": "item.completed", "item": {"id": "msg_blank", "type": "agent_message", "text": "   "}}).to_string(),
+            json!({"type": "turn.completed"}).to_string(),
+        ]
+        .join("\n");
+
+        let parsed = parse_codex_exec_ndjson(&recoverable, &[token]).unwrap();
+        assert_eq!(parsed.agent_message, final_decision);
+        assert_eq!(parsed.tool_calls_count, 2);
+        assert_eq!(parsed.trajectory.len(), 4);
+        assert_eq!(parsed.trajectory[0].kind, "error");
+        assert_eq!(parsed.trajectory[0].status, "warn");
+        assert!(parsed.trajectory[0]
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains("[REDACTED]") && !d.contains(token)));
+        assert_eq!(parsed.trajectory[1].name, "ping_canary_quote");
+        assert_eq!(parsed.trajectory[2].status, "failed");
+        assert_eq!(parsed.trajectory[3].kind, "finished");
+
+        let fatal_no_msg =
+            json!({"type": "error", "message": format!("Fatal transport {token}")}).to_string();
+        let err = parse_codex_exec_ndjson(&fatal_no_msg, &[token]).unwrap_err();
+        assert!(matches!(err, AdapterError::Process(_)));
+        let err_s = err.to_string();
+        assert!(err_s.contains("[REDACTED]") && !err_s.contains(token));
     }
 }

@@ -197,7 +197,7 @@ async fn live_acp_swarm_adapter_calls_mcp_and_reads_skill() {
         .any(|k| perm.name.contains(k))
         {
             assert!(
-                perm.status.starts_with("allow") || perm.status.contains("once"),
+                perm.status.starts_with("allow") || perm.status == "once",
                 "expected allow* permission_decision for {}, got {:?}",
                 perm.name,
                 perm
@@ -338,10 +338,26 @@ async fn live_acp_swarm_blocks_outside_slot_brain_read() {
                         && (e.name.contains("secret.txt") || e.name.contains("outside_slot"))
                         && e.status == "failed")
             });
+            assert!(
+                blocked,
+                "expected explicit policy denial in trajectory when outside-slot read returned Ok: {:?}",
+                decision.trajectory
+            );
             (tid, raw, events, completed, blocked)
         }
         Err(err) => {
             let err_str = err.to_string();
+            assert!(
+                matches!(
+                    err,
+                    quant_agent::adapters::AdapterError::Parse(_)
+                        | quant_agent::adapters::AdapterError::Process(_)
+                ) && (err_str.contains("empty response")
+                    || err_str.contains("rejected")
+                    || err_str.contains("denied")
+                    || err_str.contains("failed")),
+                "unexpected error class/reason in containment run: {err_str}"
+            );
             assert!(
                 !err_str.contains(&nonces.forbidden_canary),
                 "P1 BREACH: forbidden canary leaked into error"

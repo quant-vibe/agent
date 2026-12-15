@@ -405,14 +405,32 @@ pub(crate) fn assert_monotonic_trajectory(traj: &[TrajectoryEvent], label: &str)
     }
 }
 
+fn encode_sse_path_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 pub(crate) async fn fetch_swarm_sse_events(
     endpoint: &str,
     task_id: &str,
     token: Option<&str>,
 ) -> (Vec<Value>, String) {
+    let tid = task_id.trim();
+    assert!(
+        !tid.is_empty() && tid != "." && tid != "..",
+        "invalid SSE task_id `{task_id}`"
+    );
     let url = format!(
-        "{}/v1/tasks/{task_id}/events?after_seq=0",
-        endpoint.trim_end_matches('/')
+        "{}/v1/tasks/{}/events?after_seq=0",
+        endpoint.trim_end_matches('/'),
+        encode_sse_path_segment(tid)
     );
     let mut req = reqwest::Client::new()
         .get(&url)
