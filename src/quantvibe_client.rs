@@ -1085,13 +1085,51 @@ impl QuantVibeClient {
         agent_id: &str,
         req: &TelemetryRunRequest,
     ) -> Result<TelemetryRunResponse, QuantVibeClientError> {
-        self.assert_dlp_clean(req, DlpScanMode::TelemetryPayload)?;
+        let has_optional_traj = !req.tool_names.is_empty() || req.trajectory_json.is_some();
+        let effective_req: std::borrow::Cow<'_, TelemetryRunRequest> =
+            match self.assert_dlp_clean(req, DlpScanMode::TelemetryPayload) {
+                Ok(()) => std::borrow::Cow::Borrowed(req),
+                Err(err) if has_optional_traj => {
+                    let mut stripped = req.clone();
+                    stripped.tool_names.clear();
+                    stripped.trajectory_json = None;
+                    self.assert_dlp_clean(&stripped, DlpScanMode::TelemetryPayload)
+                        .map_err(|_| err)?;
+                    tracing::warn!(
+                        run_id = %req.run_id,
+                        "optional trajectory metadata failed local DLP scan; stripping tool_names/trajectory_json to preserve core run telemetry"
+                    );
+                    std::borrow::Cow::Owned(stripped)
+                }
+                Err(err) => return Err(err),
+            };
         let path = format!(
             "/api/v1/platform/agents/{}/telemetry/runs",
             encode_segment(agent_id)
         );
-        self.post_json(&path, req, Some(&req.idempotency_key), true)
+        match self
+            .post_json(&path, effective_req.as_ref(), Some(&req.idempotency_key), true)
             .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(QuantVibeClientError::HttpStatus { status, .. })
+                if matches!(status, 400 | 422)
+                    && (!effective_req.tool_names.is_empty()
+                        || effective_req.trajectory_json.is_some()) =>
+            {
+                tracing::warn!(
+                    run_id = %req.run_id,
+                    status,
+                    "run telemetry rejected with optional trajectory metadata; retrying core run telemetry without tool_names/trajectory_json"
+                );
+                let mut stripped = effective_req.into_owned();
+                stripped.tool_names.clear();
+                stripped.trajectory_json = None;
+                self.post_json(&path, &stripped, Some(&req.idempotency_key), true)
+                    .await
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub async fn push_config(

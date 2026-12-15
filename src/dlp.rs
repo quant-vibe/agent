@@ -348,9 +348,156 @@ pub fn redact_secrets(text: &str, extra_secrets: &[&str]) -> String {
     after_tok.into_owned()
 }
 
-/// Redacts secrets plus every non-template-only `TelemetryPayload` DLP pattern
-/// (emails, private IPs, cluster-internal hosts, prompt-injection phrases) so optional
-/// telemetry metadata cannot trigger `assert_dlp_clean` rejections on core run records.
+fn telemetry_parity_rules() -> &'static Vec<(Regex, &'static str)> {
+    static RULES: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
+    RULES.get_or_init(|| {
+        [
+            (
+                r#"(?:/home/[A-Za-z0-9._-]+(?:/[^\s'"`)\]>]+)?|/Users/[A-Za-z0-9._-]+(?:/[^\s'"`)\]>]+)?|/mnt/(?:ssd|hdd|nas-hdd)(?:/[^\s'"`)\]>]+)?|/app/\.(?:[A-Za-z0-9_.-]*auth[A-Za-z0-9_.-]*|codex(?:_host)?)(?:/[^\s'"`)\]>]+)?|/app/data/(?:[^\s'"`)\]>]*vault[^\s'"`)\]>]*|users\.db[^\s'"`)\]>]*|tenants/[^\s'"`)\]>]*))"#,
+                "[REDACTED]",
+            ),
+            (
+                r"\beyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b",
+                "[REDACTED]",
+            ),
+            (
+                r"\bgAAAAAB[A-Za-z0-9_-]{32,}={0,2}",
+                "[REDACTED]",
+            ),
+            (
+                r"\b(?:xox[baprs]-[A-Za-z0-9-]{10,}|gsk_[A-Za-z0-9]{20,}|xai-[A-Za-z0-9]{20,})\b",
+                "[REDACTED]",
+            ),
+            (
+                r#"https://(?:hooks\.slack\.com/services|discord(?:app)?\.com/api/webhooks)/[^\s"'`)\]>]+"#,
+                "[REDACTED]",
+            ),
+            (
+                r#"(?i)([?&](?:token|key|api_key|apikey|secret|access_token|auth|password|sig)=)[^&\s"'`)\]>]+"#,
+                "${1}[REDACTED]",
+            ),
+            (
+                r#"(?i)\b(password|passwd|secret|sso[_-]?proxy[_-]?secret|api[_-]?key|api[_-]?secret|private[_-]?key|vault[_-]?key|fernet[_-]?key|device[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|db[_-]?token|exec[_-]?token|client[_-]?secret|bot[_-]?token|webhook[_-]?secret|signing[_-]?key|token|broker_account_id|account_number|iban)\s*[:=]\s*(?:"[^"\r\n]{6,}"|'[^'\r\n]{6,}'|[^\s,;'"`]{6,})"#,
+                "${1}=[REDACTED]",
+            ),
+            (
+                r"\b(?:DU|DF|U)\d{6,10}\b",
+                "[REDACTED]",
+            ),
+        ]
+        .into_iter()
+        .map(|(pat, rep)| (Regex::new(pat).expect("valid telemetry parity regex"), rep))
+        .collect()
+    })
+}
+
+fn shannon_entropy_bits(bytes: &[u8]) -> f64 {
+    if bytes.is_empty() {
+        return 0.0;
+    }
+    let mut counts = [0u32; 256];
+    for &b in bytes {
+        counts[b as usize] += 1;
+    }
+    let len = bytes.len() as f64;
+    let mut ent = 0.0_f64;
+    for &c in &counts {
+        if c > 0 {
+            let p = (c as f64) / len;
+            ent -= p * p.log2();
+        }
+    }
+    ent
+}
+
+fn has_mixed_secret_classes(tok: &str) -> bool {
+    let (mut has_digit, mut has_upper, mut has_lower, mut has_symbol) = (false, false, false, false);
+    for b in tok.bytes() {
+        if !b.is_ascii_graphic() {
+            return false;
+        }
+        if b.is_ascii_digit() {
+            has_digit = true;
+        } else if b.is_ascii_uppercase() {
+            has_upper = true;
+        } else if b.is_ascii_lowercase() {
+            has_lower = true;
+        } else {
+            has_symbol = true;
+        }
+    }
+    (has_digit && has_upper && has_lower) || (has_digit && (has_upper || has_lower) && has_symbol)
+}
+
+fn is_high_entropy_opaque_token(tok: &str) -> bool {
+    let seg = tok.split('=').next_back().unwrap_or(tok);
+    if seg.len() < 24 || seg.contains("://") || seg.contains("[REDACTED]") {
+        return false;
+    }
+    if seg.bytes().all(|b| b.is_ascii_hexdigit())
+        || seg.starts_with("sha256-")
+        || seg.starts_with("sha384-")
+        || seg.starts_with("sha512-")
+    {
+        return false;
+    }
+    // Preserve standard dashed lowercase UUIDs while scrubbing high-entropy mixed-class secrets.
+    let is_uuid = seg.len() == 36
+        && seg
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() });
+    if is_uuid {
+        return false;
+    }
+    has_mixed_secret_classes(seg) && shannon_entropy_bits(seg.as_bytes()) >= 4.5
+}
+
+fn redact_high_entropy_tokens(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut idx = 0usize;
+    let is_delim = |b: u8| {
+        b.is_ascii_whitespace()
+            || matches!(
+                b,
+                b'\'' | b'"' | b'`' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b',' | b';' | b'<' | b'>'
+            )
+    };
+    while idx < bytes.len() {
+        if is_delim(bytes[idx]) {
+            let start = idx;
+            while idx < bytes.len() && is_delim(bytes[idx]) {
+                idx += 1;
+            }
+            out.push_str(&input[start..idx]);
+        } else {
+            let start = idx;
+            while idx < bytes.len() && !is_delim(bytes[idx]) {
+                idx += 1;
+            }
+            let tok = &input[start..idx];
+            if is_high_entropy_opaque_token(tok) {
+                if let Some((lhs, _rhs)) = tok.split_once('=') {
+                    if !tok.contains("://") && _rhs.len() >= 24 {
+                        out.push_str(lhs);
+                        out.push_str("=[REDACTED]");
+                        continue;
+                    }
+                }
+                out.push_str("[REDACTED]");
+            } else {
+                out.push_str(tok);
+            }
+        }
+    }
+    out
+}
+
+/// Redacts secrets plus every `TelemetryPayload` / template-only / server-parity DLP pattern
+/// (emails, private IPs, cluster hosts, prompt-injection phrases, host paths, JWTs, query/kv tokens,
+/// account IDs, webhooks, and high-entropy opaque tokens) so optional telemetry metadata cannot
+/// trigger `assert_dlp_clean` or server `scan_json` rejections on core run records.
 pub fn redact_telemetry_text(text: &str, extra_secrets: &[&str]) -> String {
     if text.is_empty() {
         return String::new();
@@ -359,6 +506,10 @@ pub fn redact_telemetry_text(text: &str, extra_secrets: &[&str]) -> String {
     for rule in compiled_rules() {
         out = rule.regex.replace_all(&out, "[REDACTED]").into_owned();
     }
+    for (re, rep) in telemetry_parity_rules() {
+        out = re.replace_all(&out, *rep).into_owned();
+    }
+    out = redact_high_entropy_tokens(&out);
     let runtime_secrets = collect_runtime_env_secrets();
     let mut combined: Vec<&str> = extra_secrets.to_vec();
     combined.extend(runtime_secrets.iter().map(String::as_str));

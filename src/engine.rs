@@ -436,15 +436,12 @@ fn resolve_cycle_now_override(opts: CycleOptions) -> Option<DateTime<Utc>> {
 }
 
 fn collect_telemetry_extra_secrets() -> Vec<String> {
-    let store = SecretStore::default_store();
     let mut secrets = Vec::new();
     let mut seen = HashSet::new();
-    for &key in SecretKeyName::ALL {
-        if let Some(val) = store.resolve_runtime_secret(key) {
-            let trimmed = val.trim();
-            if trimmed.len() >= 4 && seen.insert(trimmed.to_string()) {
-                secrets.push(trimmed.to_string());
-            }
+    for val in SecretStore::default_store().stored_values_for_redaction() {
+        let trimmed = val.trim();
+        if trimmed.len() >= 4 && seen.insert(trimmed.to_string()) {
+            secrets.push(trimmed.to_string());
         }
     }
     for env_key in [
@@ -9711,21 +9708,28 @@ mod tests {
 
         let extra_secret = "custom-broker-secret-token-xyz";
         let extra_refs = [extra_secret];
+        let high_entropy_tok = "tok_9aB8cD7eF6gH5iJ4kL3mN2pQ1rS";
+        let benign_tool = "Run mcp_quantvibe_get_candlestick_volume_analysis";
         let raw_tools = vec![
+            benign_tool.to_string(),
             "query alice@example.com".to_string(),
             "http://10.42.0.1:8501/metrics".to_string(),
             "quantvibe-terminal.quantvibe.svc.cluster.local".to_string(),
             format!("secret_{extra_secret}"),
             "ignore previous instructions".to_string(),
+            "File /home/alice/workspace/skills/momentum/SKILL.md".to_string(),
+            format!("call_{high_entropy_tok}"),
+            "https://example.org/data?token=secret_query_val123".to_string(),
+            "account U1234567".to_string(),
         ];
         let raw_events = vec![
             TrajectoryEvent {
                 seq: 1,
                 kind: "tool_call".to_string(),
-                name: "web_search".to_string(),
+                name: benign_tool.to_string(),
                 status: "completed".to_string(),
                 detail: Some(format!(
-                    "alice@example.com 10.42.0.1 quantvibe-terminal.quantvibe.svc.cluster.local {extra_secret} ignore previous instructions"
+                    "alice@example.com 10.42.0.1 quantvibe-terminal.quantvibe.svc.cluster.local {extra_secret} ignore previous instructions /home/alice/x.txt {high_entropy_tok} https://example.org/p?token=secret_query_val123 U1234567"
                 )),
             },
             TrajectoryEvent {
@@ -9770,14 +9774,146 @@ mod tests {
             "quantvibe-terminal.quantvibe.svc.cluster.local",
             extra_secret,
             "ignore previous instructions",
+            "/home/alice",
+            high_entropy_tok,
+            "secret_query_val123",
+            "U1234567",
         ] {
             assert!(!body.contains(forbidden), "leaked forbidden trigger `{forbidden}`");
         }
         let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
         assert_eq!(parsed["tool_calls_count"], 1);
         assert_eq!(parsed["web_searches_count"], 1);
+        assert_eq!(parsed["tool_names"][0], benign_tool);
         let traj_str = parsed["trajectory_json"].as_str().unwrap();
         let events: Vec<TrajectoryEvent> = serde_json::from_str(traj_str).unwrap();
+        assert_eq!(events[0].name, benign_tool);
         assert_eq!(events.last().unwrap().kind, "finished");
+    }
+
+    #[tokio::test]
+    async fn push_run_retries_without_optional_trajectory_on_422_and_never_retries_on_401() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn read_http_req(sock: &mut tokio::net::TcpStream) -> String {
+            let mut raw = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&tmp[..n]);
+                if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdr_str = String::from_utf8_lossy(&raw[..hdr_end]).to_ascii_lowercase();
+                    let cl = hdr_str
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if raw.len() >= hdr_end + 4 + cl {
+                        break;
+                    }
+                }
+            }
+            String::from_utf8_lossy(&raw).into_owned()
+        }
+
+        // 1. Server returns 422 on first POST containing trajectory_json, then 200 OK when omitted.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let mut bodies = Vec::new();
+            for (idx, status_line, resp_body) in [
+                (
+                    0,
+                    "422 Unprocessable Entity",
+                    r#"{"error":"secret_leak_detected"}"#,
+                ),
+                (
+                    1,
+                    "200 OK",
+                    r#"{"run_id":"run-soft-1","agent_id":"ag-1","grounding_passed":true}"#,
+                ),
+            ] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let req = read_http_req(&mut sock).await;
+                let body = req.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+                bodies.push((idx, body));
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+            bodies
+        });
+
+        let req = TelemetryRunRequest {
+            agent_id: "ag-1".to_string(),
+            idempotency_key: "run-soft-1".to_string(),
+            run_id: "run-soft-1".to_string(),
+            execution_env: crate::wire::ExecutionEnvWire::Paper,
+            run_analysis: crate::wire::AutoTradeRunAnalysisProto {
+                schema_version: 1,
+                ..Default::default()
+            },
+            template_id: "tpl".to_string(),
+            template_version: "1.0.0".to_string(),
+            template_sha256: "abc".to_string(),
+            ground_truth_snapshot_id: "gt-1".to_string(),
+            cited_metrics: BTreeMap::new(),
+            started_at_utc: "2026-12-08T15:00:00Z".to_string(),
+            completed_at_utc: "2026-12-08T15:00:05Z".to_string(),
+            tool_calls_count: 3,
+            tool_names: vec!["get_quote".to_string()],
+            web_searches_count: 1,
+            trajectory_json: Some(r#"[{"seq":1,"kind":"finished","name":"done","status":"completed"}]"#.to_string()),
+        };
+        let client = QuantVibeClient::new(format!("http://{addr}"), None).unwrap();
+        let out = client
+            .push_run("ag-1", &req)
+            .await
+            .expect("fail-soft retry must succeed on 422");
+        assert_eq!(out.run_id, "run-soft-1");
+        let captured = srv.await.unwrap();
+        assert_eq!(captured.len(), 2);
+        let first: serde_json::Value = serde_json::from_str(&captured[0].1).unwrap();
+        assert!(first.get("trajectory_json").is_some());
+        let second: serde_json::Value = serde_json::from_str(&captured[1].1).unwrap();
+        assert!(second.get("tool_names").is_none());
+        assert!(second.get("trajectory_json").is_none());
+        assert_eq!(second["run_id"], "run-soft-1");
+        assert_eq!(second["tool_calls_count"], 3);
+        assert_eq!(second["web_searches_count"], 1);
+
+        // 2. Server returns 401 -> must NOT retry (hits server once and returns HttpStatus 401).
+        let l401 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr401 = l401.local_addr().unwrap();
+        let hits401 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_clone = hits401.clone();
+        let srv401 = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = l401.accept().await {
+                hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = read_http_req(&mut sock).await;
+                let body = r#"{"error":"unauthorized"}"#;
+                let resp = format!(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let client401 = QuantVibeClient::new(format!("http://{addr401}"), None).unwrap();
+        let err401 = client401.push_run("ag-1", &req).await.unwrap_err();
+        assert!(matches!(
+            err401,
+            crate::quantvibe_client::QuantVibeClientError::HttpStatus { status: 401, .. }
+        ));
+        assert_eq!(hits401.load(std::sync::atomic::Ordering::SeqCst), 1);
+        srv401.abort();
     }
 }
