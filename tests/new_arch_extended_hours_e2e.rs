@@ -768,6 +768,7 @@ async fn three_container_architecture_extended_hours_23_5_all_session_phases_e2e
             dry_run: false,
             no_telemetry: false,
             allow_live: false,
+            now_override: None,
         },
     )
     .await
@@ -865,6 +866,7 @@ async fn three_container_architecture_extended_hours_23_5_all_session_phases_e2e
             dry_run: false,
             no_telemetry: true,
             allow_live: false,
+            now_override: None,
         },
     )
     .await
@@ -891,6 +893,7 @@ async fn three_container_architecture_extended_hours_23_5_all_session_phases_e2e
             dry_run: false,
             no_telemetry: true,
             allow_live: false,
+            now_override: None,
         },
     )
     .await
@@ -918,6 +921,7 @@ async fn three_container_architecture_extended_hours_23_5_all_session_phases_e2e
             dry_run: false,
             no_telemetry: true,
             allow_live: false,
+            now_override: None,
         },
     )
     .await
@@ -977,6 +981,7 @@ async fn three_container_architecture_extended_hours_23_5_all_session_phases_e2e
                 dry_run: false,
                 no_telemetry: true,
                 allow_live: false,
+                now_override: None,
             },
         )
         .await
@@ -1023,6 +1028,7 @@ async fn three_container_architecture_extended_hours_23_5_all_session_phases_e2e
                 dry_run: false,
                 no_telemetry: true,
                 allow_live: false,
+                now_override: None,
             },
         )
         .await
@@ -1041,6 +1047,7 @@ async fn three_container_architecture_extended_hours_23_5_all_session_phases_e2e
                 dry_run: false,
                 no_telemetry: true,
                 allow_live: false,
+                now_override: None,
             },
         )
         .await
@@ -1100,6 +1107,7 @@ async fn three_container_architecture_extended_hours_23_5_all_session_phases_e2e
             dry_run: false,
             no_telemetry: true,
             allow_live: false,
+            now_override: None,
         },
     )
     .await
@@ -1150,6 +1158,7 @@ async fn three_container_architecture_extended_hours_23_5_all_session_phases_e2e
             dry_run: false,
             no_telemetry: true,
             allow_live: false,
+            now_override: None,
         },
     )
     .await

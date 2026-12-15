@@ -832,6 +832,7 @@ async fn standalone_without_api_key_makes_zero_platform_calls_and_trades_via_bro
             dry_run: false,
             no_telemetry: false,
             allow_live: false,
+            now_override: None,
         },
     )
     .await
@@ -913,6 +914,7 @@ async fn offline_platform_with_api_key_degrades_gracefully_and_executes_via_brok
             dry_run: false,
             no_telemetry: false,
             allow_live: false,
+            now_override: None,
         },
     )
     .await

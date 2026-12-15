@@ -677,6 +677,7 @@ async fn handle_order_filled_callback_via_ui(
         dry_run: false,
         no_telemetry: ctl.no_telemetry,
         allow_live: ctl.allow_live,
+        now_override: None,
     };
     let broker_box =
         match build_broker_from_config_with_secrets(&cfg, opts, &ctl.secret_store) {
@@ -1752,6 +1753,7 @@ async fn fetch_ui_market_session(
         dry_run: false,
         no_telemetry: true,
         allow_live,
+        now_override: None,
     };
     let clock_opt = match build_broker_from_config_with_secrets(cfg, opts, secret_store) {
         Ok(broker) => tokio::time::timeout(Duration::from_millis(1500), broker.get_market_clock())
@@ -1809,6 +1811,7 @@ async fn fetch_ui_account_snapshot(
         dry_run: false,
         no_telemetry: true,
         allow_live,
+        now_override: None,
     };
     let broker = build_broker_from_config_with_secrets(cfg, opts, secret_store).ok()?;
     let snap = tokio::time::timeout(Duration::from_millis(2500), broker.get_account_snapshot())
@@ -2636,6 +2639,7 @@ async fn handle_run_now(ctl: Arc<UiControlState>) -> Response<Full<Bytes>> {
         dry_run: false,
         no_telemetry: ctl.no_telemetry,
         allow_live: ctl.allow_live,
+        now_override: None,
     };
     let broker = match build_broker_from_config_with_secrets(&cfg, opts, &ctl.secret_store) {
         Ok(b) => b,
@@ -2711,6 +2715,7 @@ async fn handle_approve_order(
         dry_run: false,
         no_telemetry: ctl.no_telemetry,
         allow_live: ctl.allow_live && payload.confirm_live,
+        now_override: None,
     };
     let broker = match build_broker_from_config_with_secrets(&cfg, opts, &ctl.secret_store) {
         Ok(b) => b,

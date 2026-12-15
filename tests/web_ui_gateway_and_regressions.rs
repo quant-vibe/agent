@@ -1811,7 +1811,7 @@ async fn web_ui_write_only_secrets_zero_leak_csrf_csp_and_strategy_control() {
 
     let canaries = [
         ("QUANTVIBE_API_KEY", "qv_live_CANARY_QV_918273645511"),
-        ("TRADE_GATEWAY_TOKEN", "gwt_CANARY_GATEWAY_3322110099"),
+        ("TRADE_GATEWAY_TOKEN", "gwt_CANARY_GATEWAY_332211Z9Q4"),
         ("AGENT_AI_API_KEY", "sk-proj-CANARY_AGENT_AI_8877665544"),
         ("QUANTVIBE_SWARM_TOKEN", "swm_CANARY_SIDECAR_7766554433"),
     ];
@@ -2339,6 +2339,7 @@ async fn two_layer_engine_enforces_common_layer_and_additive_broker_validation()
             dry_run: false,
             no_telemetry: true,
             allow_live: false,
+            now_override: None,
         },
     )
     .await

@@ -723,6 +723,7 @@ async fn wash_sale_cooldown_recovers_from_broker_fills_after_local_state_db_wipe
         dry_run: false,
         no_telemetry: true,
         allow_live: false,
+        now_override: None,
     };
 
     let summary = run_once_cycle(&cfg, &client, broker.as_ref(), &adapter, opts)

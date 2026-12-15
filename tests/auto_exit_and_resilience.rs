@@ -503,6 +503,7 @@ async fn scenario_1_option_buy_with_target_price_arms_sell_to_close_via_monitor_
         dry_run: false,
         no_telemetry: true,
         allow_live: false,
+        now_override: None,
     };
 
     let summary = run_once_cycle(&cfg, &client, broker.as_ref(), &adapter, opts)
@@ -795,6 +796,7 @@ async fn scenario_4_ai_order_adjustments_replaces_resting_exit_cleanly() {
             dry_run: false,
             no_telemetry: true,
             allow_live: false,
+            now_override: None,
         },
     )
     .await
@@ -888,6 +890,7 @@ async fn scenario_5_cancel_before_close_tp_filled_during_cancel_aborts_with_zero
             dry_run: false,
             no_telemetry: true,
             allow_live: false,
+            now_override: None,
         },
     )
     .await
@@ -957,6 +960,7 @@ async fn scenario_6_corrupt_state_quarantines_surfaces_unprotected_holding_to_ai
             dry_run: false,
             no_telemetry: true,
             allow_live: false,
+            now_override: None,
         },
     )
     .await

@@ -345,6 +345,7 @@ async fn e2e_live_deposit_position_sale_and_withdrawal_report_true_funded_roi() 
         dry_run: false,
         no_telemetry: false,
         allow_live: true,
+        now_override: None,
     };
 
     let current = Arc::new(Mutex::new(ScriptedSnapshot {

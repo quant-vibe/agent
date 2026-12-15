@@ -667,6 +667,7 @@ async fn closed_session_llm_gate_skips_adapter_decide_and_completes_cycle() {
             dry_run: true,
             no_telemetry: true,
             allow_live: false,
+            now_override: None,
         },
     )
     .await

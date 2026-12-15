@@ -721,6 +721,7 @@ async fn handle_doctor(args: DoctorArgs) -> Result<()> {
         dry_run: false,
         no_telemetry: true,
         allow_live: args.allow_live,
+        now_override: None,
     };
     match build_broker_from_config(&cfg, doctor_opts) {
         Ok(broker) => {
@@ -797,6 +798,7 @@ async fn handle_run(args: RunArgs) -> Result<()> {
         dry_run: args.dry_run,
         no_telemetry: args.no_telemetry,
         allow_live: args.allow_live,
+        now_override: None,
     };
     cfg.validate_telemetry_policy(qv_key.is_some(), opts.no_telemetry, opts.dry_run)?;
     let client = QuantVibeClient::from_config(&cfg, qv_key)?;
@@ -911,6 +913,7 @@ async fn run_daemon_loop(
         dry_run: false,
         no_telemetry,
         allow_live,
+        now_override: None,
     };
 
     // Standard CLI fail-closed startup verification when NOT in interactive Web UI setup-wait mode.
@@ -1383,6 +1386,7 @@ async fn handle_approvals(args: ApprovalsArgs) -> Result<()> {
                 dry_run: false,
                 no_telemetry: true,
                 allow_live: app_args.allow_live,
+                now_override: None,
             };
             let broker = build_broker_from_config(&cfg, opts)?;
             let risk_policy = crate::engine::resolve_approval_risk_policy(
