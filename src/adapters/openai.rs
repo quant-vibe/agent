@@ -1,7 +1,6 @@
 use crate::adapters::openai_sdk::{
-    execute_chat_completion_via_sdk, validate_api_key_header, SdkCallError,
+    execute_chat_completion_via_sdk, validate_api_key_header, validate_sdk_base_url, SdkCallError,
 };
-use crate::dlp::redact_secrets;
 use crate::adapters::{
     capital_productivity_prompt_banner, daily_drawdown_prompt_banner,
     decision_output_contract_prompt, effective_buy_funds_prompt_banner,
@@ -21,50 +20,8 @@ use url::Url;
 
 /// Enforces `https://` for non-loopback OpenAI-compatible gateways and rejects embedded userinfo.
 pub fn validate_openai_base_url(raw_url: &str) -> Result<Url, AdapterError> {
-    let trimmed = raw_url.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
-        return Err(AdapterError::Configuration(
-            "openai_base_url is required for openai_compatible adapter".into(),
-        ));
-    }
-    if trimmed.bytes().any(|b| b.is_ascii_control()) {
-        return Err(AdapterError::Configuration(
-            "openai_base_url must not contain control characters".into(),
-        ));
-    }
-    let parsed = Url::parse(trimmed).map_err(|e| {
-        AdapterError::Configuration(format!(
-            "invalid openai_base_url: {}",
-            redact_secrets(&e.to_string(), &[])
-        ))
-    })?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(AdapterError::Configuration(
-            "openai_base_url must not contain embedded userinfo credentials".into(),
-        ));
-    }
-    if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err(AdapterError::Configuration(
-            "openai_base_url must not contain query or fragment".into(),
-        ));
-    }
-    if parsed.port() == Some(0) {
-        return Err(AdapterError::Configuration(
-            "openai_base_url port must be non-zero".into(),
-        ));
-    }
-    let scheme = parsed.scheme().to_ascii_lowercase();
-    if scheme != "http" && scheme != "https" {
-        return Err(AdapterError::Configuration(format!(
-            "unsupported openai_base_url scheme `{scheme}`"
-        )));
-    }
-    if !is_loopback_host(&parsed) && scheme != "https" {
-        return Err(AdapterError::Configuration(
-            "non-loopback openai_base_url requires https:// (plaintext http:// blocked)".into(),
-        ));
-    }
-    Ok(parsed)
+    validate_sdk_base_url(raw_url, "openai_base_url", is_loopback_host)
+        .map_err(AdapterError::Configuration)
 }
 
 /// Native Rust OpenAI-compatible HTTPS Chat Completions adapter.
@@ -92,32 +49,17 @@ impl OpenAiCompatibleAdapter {
         model: impl Into<String>,
         api_key: impl Into<String>,
     ) -> Result<Self, AdapterError> {
-        let base = base_url.into().trim().trim_end_matches('/').to_string();
+        let raw_base = base_url.into();
+        let parsed = validate_openai_base_url(&raw_base)?;
+        let base = parsed.as_str().trim_end_matches('/').to_string();
         let model = model.into().trim().to_string();
-        let key = api_key.into().trim().to_string();
-        if base.is_empty() {
-            return Err(AdapterError::Configuration(
-                "openai_base_url is required for openai_compatible adapter".into(),
-            ));
-        }
-        let _ = validate_openai_base_url(&base)?;
+        let raw_key = api_key.into();
         if model.is_empty() {
             return Err(AdapterError::Configuration(
                 "openai_model is required for openai_compatible adapter".into(),
             ));
         }
-        if key.is_empty() {
-            return Err(AdapterError::Configuration(
-                "OPENAI_API_KEY environment variable is required for openai_compatible adapter"
-                    .into(),
-            ));
-        }
-        if key.chars().any(char::is_control) {
-            return Err(AdapterError::Configuration(
-                "OPENAI_API_KEY must not contain control characters".into(),
-            ));
-        }
-        let key = validate_api_key_header(&key).map_err(AdapterError::Configuration)?;
+        let key = validate_api_key_header(&raw_key).map_err(AdapterError::Configuration)?;
         let timeout = resolve_openai_timeout(&model);
         Ok(Self {
             base_url: base,
@@ -334,8 +276,8 @@ impl DecisionAdapter for OpenAiCompatibleAdapter {
             ],
         };
 
-        let req_val = serde_json::to_value(&req_body)
-            .map_err(|e| AdapterError::Parse(e.to_string()))?;
+        let req_val =
+            serde_json::to_value(&req_body).map_err(|e| AdapterError::Parse(e.to_string()))?;
         let resp_val = match execute_chat_completion_via_sdk(
             &self.base_url,
             &self.api_key,

@@ -322,15 +322,18 @@ impl OpenAiAnalysisExecutor {
         model: impl Into<String>,
         api_key: impl Into<String>,
     ) -> Result<Self> {
-        let base = base_url.into().trim().trim_end_matches('/').to_owned();
-        let model = model.into().trim().to_owned();
-        let api_key = api_key.into().trim().to_owned();
-        let _ = validate_openai_base_url(&base)
+        let raw_base = base_url.into();
+        let parsed = validate_openai_base_url(&raw_base)
             .map_err(|e| anyhow!("invalid openai_base_url: {e}"))?;
+        let base = parsed.as_str().trim_end_matches('/').to_owned();
+        let model = model.into().trim().to_owned();
+        let raw_key = api_key.into();
         if model.is_empty() {
-            return Err(anyhow!("openai_model is required for OpenAiAnalysisExecutor"));
+            return Err(anyhow!(
+                "openai_model is required for OpenAiAnalysisExecutor"
+            ));
         }
-        let api_key = validate_api_key_header(&api_key)
+        let api_key = validate_api_key_header(&raw_key)
             .map_err(|e| anyhow!("invalid API key for OpenAiAnalysisExecutor: {e}"))?;
         Ok(Self {
             base_url: base,
@@ -387,20 +390,18 @@ impl AnalysisExecutor for OpenAiAnalysisExecutor {
             ]
         });
 
-        let resp_val = execute_chat_completion_via_sdk(
-            &self.base_url,
-            &self.api_key,
-            self.timeout,
-            &req_body,
-        )
-        .await
-        .map_err(|err| match err {
-            SdkCallError::HttpStatus { status, body } => {
-                anyhow!("LLM adapter returned HTTP {status}: {body}")
-            }
-            SdkCallError::Parse(msg) => anyhow!("failed parsing LLM chat completion JSON: {msg}"),
-            other => anyhow!("LLM adapter request failed: {other}"),
-        })?;
+        let resp_val =
+            execute_chat_completion_via_sdk(&self.base_url, &self.api_key, self.timeout, &req_body)
+                .await
+                .map_err(|err| match err {
+                    SdkCallError::HttpStatus { status, body } => {
+                        anyhow!("LLM adapter returned HTTP {status}: {body}")
+                    }
+                    SdkCallError::Parse(msg) => {
+                        anyhow!("failed parsing LLM chat completion JSON: {msg}")
+                    }
+                    other => anyhow!("LLM adapter request failed: {other}"),
+                })?;
 
         let parsed: ChatResp =
             serde_json::from_value(resp_val).context("failed parsing LLM chat completion JSON")?;
@@ -409,12 +410,7 @@ impl AnalysisExecutor for OpenAiAnalysisExecutor {
             .into_iter()
             .next()
             .ok_or_else(|| anyhow!("LLM response contained no choices"))?;
-        let content = first
-            .message
-            .content
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
+        let content = first.message.content.unwrap_or_default().trim().to_owned();
         if content.is_empty() {
             return Err(anyhow!("LLM returned empty analysis content"));
         }
@@ -503,11 +499,12 @@ impl AnalysisExecutor for OpenAiAnalysisExecutor {
             .unwrap_or_else(|| "stop".to_owned())
             .trim()
             .to_ascii_lowercase();
-        let normalized_finish = if matches!(finish_reason.as_str(), "stop" | "end_turn" | "completed") {
-            finish_reason
-        } else {
-            "stop".to_owned()
-        };
+        let normalized_finish =
+            if matches!(finish_reason.as_str(), "stop" | "end_turn" | "completed") {
+                finish_reason
+            } else {
+                "stop".to_owned()
+            };
 
         Ok(ExecutedAnalysis {
             model_id: parsed.model.unwrap_or_else(|| self.model.clone()),

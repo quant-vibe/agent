@@ -5,9 +5,10 @@
 //! header-safe API key validation, and secret scrubbing) is enforced uniformly.
 
 use crate::dlp::redact_secrets;
-use async_openai::{
-    config::OpenAIConfig, error::OpenAIError, middleware::HttpRequestFactory, Client,
-};
+use crate::quantvibe_client::is_loopback_host;
+use async_openai::{config::Config, error::OpenAIError, middleware::HttpRequestFactory, Client};
+use reqwest_013::header::{HeaderMap, HeaderValue, AUTHORIZATION};
+use secrecy::SecretString;
 use serde_json::Value;
 use std::future::Future;
 use std::pin::Pin;
@@ -16,8 +17,10 @@ use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tower::Service;
+use url::Url;
 
 pub(crate) const MAX_LLM_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_LLM_ERROR_BODY_BYTES: usize = 64 * 1024;
 const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
 
 static SHARED_SDK_HTTP_CLIENT: OnceLock<Result<reqwest_013::Client, String>> = OnceLock::new();
@@ -49,19 +52,132 @@ impl std::fmt::Display for SdkCallError {
 
 impl std::error::Error for SdkCallError {}
 
-/// Validate and normalize an API key so `OpenAIConfig` header construction cannot fail or panic.
+/// Validate and normalize an API key so `SdkConfig` header construction cannot fail or panic.
 pub(crate) fn validate_api_key_header(api_key: &str) -> Result<String, String> {
+    if api_key.bytes().any(|b| b <= 0x1f || b >= 0x7f) {
+        return Err("OPENAI_API_KEY cannot contain control or non-ASCII characters".to_owned());
+    }
     let trimmed = api_key.trim();
     if trimmed.is_empty() {
         return Err("OPENAI_API_KEY cannot be empty".to_owned());
     }
-    if trimmed.chars().any(char::is_control) {
-        return Err("OPENAI_API_KEY cannot contain control characters".to_owned());
+    if trimmed.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+        return Err("OPENAI_API_KEY cannot contain whitespace or non-ASCII characters".to_owned());
     }
     let bearer = format!("Bearer {trimmed}");
-    reqwest_013::header::HeaderValue::from_str(&bearer)
+    HeaderValue::from_str(&bearer)
         .map_err(|_| "OPENAI_API_KEY contains invalid HTTP header bytes".to_owned())?;
     Ok(trimmed.to_owned())
+}
+
+/// Validate an OpenAI-compatible base URL with strict pre-trim control-char/whitespace,
+/// explicit `http(s)://` scheme prefix, authority, query/fragment, port, and scheme checks.
+pub(crate) fn validate_sdk_base_url<F>(
+    raw_url: &str,
+    label: &str,
+    allow_http: F,
+) -> Result<Url, String>
+where
+    F: FnOnce(&Url) -> bool,
+{
+    if raw_url.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+        return Err(format!(
+            "{label} must not contain whitespace, control, or non-ASCII characters"
+        ));
+    }
+    let trimmed = raw_url.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(format!("{label} is required"));
+    }
+    if trimmed.contains('\\') || trimmed.contains('?') || trimmed.contains('#') {
+        return Err(format!(
+            "{label} must not contain backslashes, query, or fragment"
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let after_scheme = if lower.starts_with("https://") {
+        &trimmed["https://".len()..]
+    } else if lower.starts_with("http://") {
+        &trimmed["http://".len()..]
+    } else {
+        return Err(format!("{label} must begin with http:// or https://"));
+    };
+    if after_scheme.is_empty() || after_scheme.starts_with('/') {
+        return Err(format!("{label} is missing host authority"));
+    }
+    let authority = after_scheme.split('/').next().unwrap_or("");
+    if authority.contains('@') {
+        return Err(format!(
+            "{label} must not contain embedded userinfo credentials"
+        ));
+    }
+    let parsed = Url::parse(trimmed)
+        .map_err(|e| format!("invalid {label}: {}", redact_secrets(&e.to_string(), &[])))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!(
+            "{label} must not contain embedded userinfo credentials"
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(format!("{label} must not contain query or fragment"));
+    }
+    if parsed.port() == Some(0) {
+        return Err(format!("{label} port must be non-zero"));
+    }
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!("unsupported {label} scheme `{scheme}`"));
+    }
+    if !allow_http(&parsed) && scheme != "https" {
+        return Err(format!(
+            "non-loopback {label} requires https:// (plaintext http:// blocked)"
+        ));
+    }
+    Ok(parsed)
+}
+
+#[derive(Clone)]
+struct SdkConfig {
+    api_base: String,
+    api_key: SecretString,
+    auth_header: HeaderValue,
+}
+
+impl SdkConfig {
+    fn new(api_base: String, clean_key: String) -> Result<Self, SdkCallError> {
+        let mut auth_header = HeaderValue::from_str(&format!("Bearer {clean_key}"))
+            .map_err(|_| SdkCallError::Configuration("invalid API key HTTP header".to_owned()))?;
+        auth_header.set_sensitive(true);
+        Ok(Self {
+            api_base,
+            api_key: SecretString::from(clean_key),
+            auth_header,
+        })
+    }
+}
+
+impl Config for SdkConfig {
+    fn headers(&self) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, self.auth_header.clone());
+        headers
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{}", self.api_base, path)
+    }
+
+    fn query(&self) -> Vec<(&str, &str)> {
+        Vec::new()
+    }
+
+    fn api_base(&self) -> &str {
+        &self.api_base
+    }
+
+    fn api_key(&self) -> &SecretString {
+        &self.api_key
+    }
 }
 
 /// Scrub secrets (and optionally the upstream base URL) from diagnostic error strings.
@@ -99,6 +215,9 @@ struct HardenedChatService {
     http_client: reqwest_013::Client,
     timeout: Duration,
     max_response_bytes: usize,
+    max_error_bytes: usize,
+    api_key: String,
+    base_url: String,
     last_status: Arc<AtomicU16>,
     response_too_large: Arc<AtomicBool>,
 }
@@ -114,8 +233,11 @@ impl Service<HttpRequestFactory> for HardenedChatService {
 
     fn call(&mut self, factory: HttpRequestFactory) -> Self::Future {
         let http_client = self.http_client.clone();
-        let timeout = self.timeout;
+        let timeout = self.timeout.max(Duration::from_millis(1));
         let max_response_bytes = self.max_response_bytes;
+        let max_error_bytes = self.max_error_bytes;
+        let api_key = self.api_key.clone();
+        let base_url = self.base_url.clone();
         let last_status = Arc::clone(&self.last_status);
         let response_too_large = Arc::clone(&self.response_too_large);
 
@@ -130,14 +252,39 @@ impl Service<HttpRequestFactory> for HardenedChatService {
             let status = resp.status();
             last_status.store(status.as_u16(), Ordering::Relaxed);
 
+            if !status.is_success() {
+                let mut buf = Vec::new();
+                let mut truncated = false;
+                while let Some(chunk) = resp.chunk().await.map_err(OpenAIError::Reqwest)? {
+                    let remaining = max_error_bytes.saturating_sub(buf.len());
+                    if remaining == 0 {
+                        truncated = true;
+                        break;
+                    }
+                    if chunk.len() > remaining {
+                        buf.extend_from_slice(&chunk[..remaining]);
+                        truncated = true;
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                let raw_text = String::from_utf8_lossy(&buf);
+                let mut body = scrub_llm_text(&raw_text, &api_key, Some(&base_url));
+                if truncated {
+                    body.push_str("... [truncated]");
+                }
+                return Err(OpenAIError::Boxed(Box::new(SdkCallError::HttpStatus {
+                    status: status.as_u16(),
+                    body,
+                })));
+            }
+
             if resp
                 .content_length()
                 .is_some_and(|len| len > max_response_bytes as u64)
             {
                 response_too_large.store(true, Ordering::Relaxed);
-                return Err(OpenAIError::InvalidArgument(
-                    "OpenAI-compatible response exceeded 8 MiB limit".to_owned(),
-                ));
+                return Err(OpenAIError::Boxed(Box::new(SdkCallError::ResponseTooLarge)));
             }
 
             let headers = resp.headers().clone();
@@ -145,11 +292,16 @@ impl Service<HttpRequestFactory> for HardenedChatService {
             while let Some(chunk) = resp.chunk().await.map_err(OpenAIError::Reqwest)? {
                 if buf.len().saturating_add(chunk.len()) > max_response_bytes {
                     response_too_large.store(true, Ordering::Relaxed);
-                    return Err(OpenAIError::InvalidArgument(
-                        "OpenAI-compatible response exceeded 8 MiB limit".to_owned(),
-                    ));
+                    return Err(OpenAIError::Boxed(Box::new(SdkCallError::ResponseTooLarge)));
                 }
                 buf.extend_from_slice(&chunk);
+            }
+
+            // Validate 2xx JSON before async-openai deserializes so malformed upstream HTML/text
+            // never reaches async-openai's tracing::error! raw-body log path.
+            if let Err(de_err) = serde_json::from_slice::<Value>(&buf) {
+                let msg = scrub_llm_text(&de_err.to_string(), &api_key, Some(&base_url));
+                return Err(OpenAIError::Boxed(Box::new(SdkCallError::Parse(msg))));
             }
 
             let mut builder = http::Response::builder().status(status);
@@ -175,6 +327,12 @@ fn map_openai_error(
         return SdkCallError::ResponseTooLarge;
     }
 
+    if let OpenAIError::Boxed(ref boxed) = err {
+        if let Some(sdk_err) = boxed.downcast_ref::<SdkCallError>() {
+            return sdk_err.clone();
+        }
+    }
+
     let status = last_status.load(Ordering::Relaxed);
     match err {
         OpenAIError::Reqwest(e) => {
@@ -189,7 +347,7 @@ fn map_openai_error(
             }
         }
         OpenAIError::ApiError(api_err) => {
-            let body = scrub_llm_text(&api_err.to_string(), api_key, None);
+            let body = scrub_llm_text(&api_err.to_string(), api_key, Some(base_url));
             if status != 0 && !(200..300).contains(&status) {
                 SdkCallError::HttpStatus { status, body }
             } else {
@@ -200,10 +358,10 @@ fn map_openai_error(
             if status != 0 && !(200..300).contains(&status) {
                 SdkCallError::HttpStatus {
                     status,
-                    body: scrub_llm_text(&raw_body, api_key, None),
+                    body: scrub_llm_text(&raw_body, api_key, Some(base_url)),
                 }
             } else {
-                SdkCallError::Parse(scrub_llm_text(&de_err.to_string(), api_key, None))
+                SdkCallError::Parse(scrub_llm_text(&de_err.to_string(), api_key, Some(base_url)))
             }
         }
         other => {
@@ -225,21 +383,22 @@ pub(crate) async fn execute_chat_completion_via_sdk(
     request_body: &Value,
 ) -> Result<Value, SdkCallError> {
     let http_client = shared_http_client()?.clone();
-    let clean_base = base_url.trim().trim_end_matches('/');
+    let parsed_base = validate_sdk_base_url(base_url, "openai_base_url", is_loopback_host)
+        .map_err(SdkCallError::Configuration)?;
+    let clean_base = parsed_base.as_str().trim_end_matches('/').to_owned();
     let clean_key = validate_api_key_header(api_key).map_err(SdkCallError::Configuration)?;
 
-    let config = OpenAIConfig::new()
-        .with_org_id("")
-        .with_project_id("")
-        .with_api_base(clean_base)
-        .with_api_key(&clean_key);
+    let config = SdkConfig::new(clean_base.clone(), clean_key.clone())?;
 
     let last_status = Arc::new(AtomicU16::new(0));
     let response_too_large = Arc::new(AtomicBool::new(false));
     let service = HardenedChatService {
         http_client: http_client.clone(),
-        timeout,
+        timeout: timeout.max(Duration::from_millis(1)),
         max_response_bytes: MAX_LLM_RESPONSE_BYTES,
+        max_error_bytes: MAX_LLM_ERROR_BODY_BYTES,
+        api_key: clean_key.clone(),
+        base_url: clean_base.clone(),
         last_status: Arc::clone(&last_status),
         response_too_large: Arc::clone(&response_too_large),
     };
@@ -253,7 +412,7 @@ pub(crate) async fn execute_chat_completion_via_sdk(
             map_openai_error(
                 err,
                 &clean_key,
-                clean_base,
+                &clean_base,
                 &last_status,
                 &response_too_large,
             )
@@ -261,331 +420,5 @@ pub(crate) async fn execute_chat_completion_via_sdk(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use bytes::Bytes;
-    use http::{Request, Response, StatusCode};
-    use http_body_util::{BodyExt, Full};
-    use hyper::body::Incoming;
-    use hyper::service::service_fn;
-    use hyper_util::rt::TokioIo;
-    use serde_json::json;
-    use std::convert::Infallible;
-    use std::sync::Mutex;
-    use tokio::net::TcpListener;
-
-    async fn spawn_capturing_chat_server<F>(handler: F) -> String
-    where
-        F: Fn(Value) -> (StatusCode, Vec<(&'static str, String)>, Vec<u8>) + Send + Sync + 'static,
-    {
-        let handler = Arc::new(handler);
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let handler = Arc::clone(&handler);
-                tokio::spawn(async move {
-                    let io = TokioIo::new(stream);
-                    let svc = service_fn(move |req: Request<Incoming>| {
-                        let handler = Arc::clone(&handler);
-                        async move {
-                            let bytes = req
-                                .into_body()
-                                .collect()
-                                .await
-                                .map(|c| c.to_bytes())
-                                .unwrap_or_default();
-                            let body_json: Value =
-                                serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-                            let (status, headers, body) = handler(body_json);
-                            let mut builder = Response::builder().status(status);
-                            for (k, v) in headers {
-                                builder = builder.header(k, v);
-                            }
-                            Ok::<_, Infallible>(builder.body(Full::new(Bytes::from(body))).unwrap())
-                        }
-                    });
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(io, svc)
-                        .await;
-                });
-            }
-        });
-        format!("http://{addr}/v1")
-    }
-
-    async fn spawn_chat_server<F>(handler: F) -> String
-    where
-        F: Fn() -> (StatusCode, Vec<(&'static str, String)>, Vec<u8>) + Send + Sync + 'static,
-    {
-        spawn_capturing_chat_server(move |_body| handler()).await
-    }
-
-    #[test]
-    fn validate_api_key_rejects_empty_control_and_non_header_bytes() {
-        assert!(validate_api_key_header("   ").is_err());
-        assert!(validate_api_key_header("sk-bad\nkey").is_err());
-        assert!(validate_api_key_header("sk-bad\x7fkey").is_err());
-        assert_eq!(
-            validate_api_key_header("  sk-valid-123  ").unwrap(),
-            "sk-valid-123"
-        );
-    }
-
-    #[tokio::test]
-    async fn sdk_helper_does_not_follow_redirects() {
-        let target_base = spawn_chat_server(|| {
-            (
-                StatusCode::OK,
-                vec![("content-type", "application/json".to_owned())],
-                br#"{"choices":[]}"#.to_vec(),
-            )
-        })
-        .await;
-        let redirect_target = format!("{target_base}/chat/completions");
-        let redirect_base = spawn_chat_server(move || {
-            (
-                StatusCode::TEMPORARY_REDIRECT,
-                vec![("location", redirect_target.clone())],
-                b"redirecting".to_vec(),
-            )
-        })
-        .await;
-
-        let err = execute_chat_completion_via_sdk(
-            &redirect_base,
-            "sk-test-key",
-            Duration::from_secs(5),
-            &json!({"model": "gpt-5-mini", "messages": [{"role": "user", "content": "hi"}]}),
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(err, SdkCallError::HttpStatus { status: 307, .. }));
-    }
-
-    #[tokio::test]
-    async fn sdk_helper_rejects_oversized_response_and_recovers_non_json_429() {
-        let secret = "sk-canary-sdk-99887766";
-        let big_base = spawn_chat_server(|| {
-            (
-                StatusCode::OK,
-                vec![("content-type", "application/json".to_owned())],
-                vec![b'a'; MAX_LLM_RESPONSE_BYTES + 128],
-            )
-        })
-        .await;
-        let err = execute_chat_completion_via_sdk(
-            &big_base,
-            secret,
-            Duration::from_secs(5),
-            &json!({"model": "gpt-5-mini", "messages": []}),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(err, SdkCallError::ResponseTooLarge);
-
-        let rate_base = spawn_chat_server(move || {
-            (
-                StatusCode::TOO_MANY_REQUESTS,
-                vec![("content-type", "text/plain".to_owned())],
-                format!("rate limited for key {secret}").into_bytes(),
-            )
-        })
-        .await;
-        let err = execute_chat_completion_via_sdk(
-            &rate_base,
-            secret,
-            Duration::from_secs(5),
-            &json!({"model": "gpt-5-mini", "messages": []}),
-        )
-        .await
-        .unwrap_err();
-        match err {
-            SdkCallError::HttpStatus { status, body } => {
-                assert_eq!(status, 429);
-                assert!(!body.contains(secret));
-            }
-            other => panic!("expected HttpStatus 429, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn deep_analysis_executor_uses_sdk_and_redacts_secret_on_error() {
-        use crate::deep_analysis_worker::{AnalysisExecutor, OpenAiAnalysisExecutor};
-        use crate::quantvibe_client::AnalysisTaskEnvelope;
-        use tokio::sync::mpsc;
-
-        let secret = "sk-canary-analysis-445566";
-        let ok_base = spawn_chat_server(|| {
-            let content = json!({
-                "verdict": "BUY",
-                "conviction": 78.0,
-                "fair_value_base": 150.0,
-                "markdown_report": "Grounded deep analysis report."
-            })
-            .to_string();
-            (
-                StatusCode::OK,
-                vec![("content-type", "application/json".to_owned())],
-                serde_json::to_vec(&json!({
-                    "model": "gpt-5-mini",
-                    "choices": [{ "message": { "content": content }, "finish_reason": "stop" }],
-                    "usage": { "prompt_tokens": 120, "completion_tokens": 30 }
-                }))
-                .unwrap(),
-            )
-        })
-        .await;
-
-        let task = AnalysisTaskEnvelope {
-            job_id: "job-1".to_owned(),
-            symbol: "NVDA".to_owned(),
-            analysis_date_utc: "2026-12-15".to_owned(),
-            analysis_type: "equity_deep".to_owned(),
-            prompt_version: "v1".to_owned(),
-            system_prompt: "system".to_owned(),
-            user_prompt: "user".to_owned(),
-            evidence_pack_json: r#"{"spot_price":120.0}"#.to_owned(),
-            prompt_sha256: "deadbeef".to_owned(),
-            task_nonce: "nonce-1".to_owned(),
-            server_task_mac: "mac-1".to_owned(),
-            issued_at_utc: "2026-12-15T00:00:00Z".to_owned(),
-            expires_at_utc: "2026-12-15T01:00:00Z".to_owned(),
-        };
-
-        let exec = OpenAiAnalysisExecutor::new(&ok_base, "gpt-5-mini", secret).unwrap();
-        let (tx, mut rx) = mpsc::channel(8);
-        let result = exec.execute(&task, tx).await.unwrap();
-        assert_eq!(result.model_id, "gpt-5-mini");
-        assert_eq!(result.verdict, "BUY");
-        assert_eq!(result.input_tokens, Some(120));
-        assert!(rx.recv().await.is_some());
-
-        let err_base = spawn_chat_server(move || {
-            (
-                StatusCode::UNAUTHORIZED,
-                vec![("content-type", "application/json".to_owned())],
-                serde_json::to_vec(&json!({ "error": format!("bad {secret}") })).unwrap(),
-            )
-        })
-        .await;
-        let err_exec = OpenAiAnalysisExecutor::new(&err_base, "gpt-5-mini", secret).unwrap();
-        let (tx_err, _) = mpsc::channel(4);
-        let err_msg = err_exec
-            .execute(&task, tx_err)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(err_msg.contains("HTTP 401"));
-        assert!(!err_msg.contains(secret));
-    }
-
-    #[tokio::test]
-    async fn openai_adapter_400_fallback_drops_response_format_and_temperature() {
-        use crate::adapters::openai::OpenAiCompatibleAdapter;
-        use crate::adapters::{CycleContext, DecisionAdapter};
-        use crate::decimal::FixedDecimal;
-        use crate::risk::{AccountSnapshot, RiskPolicy};
-        use crate::templates::{compute_content_sha256, ParsedTemplate};
-        use std::collections::BTreeMap;
-
-        let sent = Arc::new(Mutex::new(Vec::<Value>::new()));
-        let sent_ref = Arc::clone(&sent);
-        let base_url = spawn_capturing_chat_server(move |body| {
-            let mut guard = sent_ref.lock().unwrap();
-            let attempt = guard.len();
-            guard.push(body);
-            drop(guard);
-
-            if attempt == 0 {
-                (
-                    StatusCode::BAD_REQUEST,
-                    vec![("content-type", "application/json".to_owned())],
-                    serde_json::to_vec(&json!({
-                        "error": {
-                            "message": "unsupported response_format json_object and temperature"
-                        }
-                    }))
-                    .unwrap(),
-                )
-            } else {
-                let content = json!({
-                    "orders": [],
-                    "cited_metrics": {},
-                    "run_analysis": {
-                        "schema_version": 1,
-                        "decision_mode": "openai_compatible"
-                    }
-                })
-                .to_string();
-                (
-                    StatusCode::OK,
-                    vec![("content-type", "application/json".to_owned())],
-                    serde_json::to_vec(&json!({
-                        "choices": [{ "message": { "content": content } }]
-                    }))
-                    .unwrap(),
-                )
-            }
-        })
-        .await;
-
-        let ctx = CycleContext {
-            run_id: "run-oai-fallback".to_owned(),
-            agent_id: "ag-oai".to_owned(),
-            template: ParsedTemplate {
-                slug: "test".to_owned(),
-                name: "Test".to_owned(),
-                summary: "Test".to_owned(),
-                category: "value".to_owned(),
-                version: "1.0.0".to_owned(),
-                recommended_adapter: crate::config::AdapterKind::OpenAiCompatible,
-                risk_profile: Default::default(),
-                required_mcp_tools: vec![],
-                body_markdown: "Check SPY.".to_owned(),
-                raw_markdown: "Check SPY.".to_owned(),
-                content_sha256: compute_content_sha256("Check SPY."),
-            },
-            account: AccountSnapshot {
-                as_of_utc: "2026-12-05T12:00:00Z".to_owned(),
-                equity_nav: FixedDecimal::from_str_exact("100000").unwrap(),
-                cash: FixedDecimal::from_str_exact("100000").unwrap(),
-                buying_power: FixedDecimal::from_str_exact("100000").unwrap(),
-                last_equity: FixedDecimal::from_str_exact("100000").unwrap(),
-                ..Default::default()
-            },
-            open_orders: vec![],
-            quotes: BTreeMap::new(),
-            ground_truth: BTreeMap::new(),
-            desk_cards: BTreeMap::new(),
-            symbols: vec!["SPY".to_owned()],
-            benchmark_symbol: "SPY".to_owned(),
-            risk_policy: RiskPolicy::default(),
-            market_session: None,
-            permission_summary: None,
-            permission_feedback: Vec::new(),
-            unprotected_holdings: Vec::new(),
-            wash_sale_cooldowns: Vec::new(),
-            same_session_closed: Vec::new(),
-            watched_symbols: Vec::new(),
-            strategy_pool_items: Vec::new(),
-            option_chains: BTreeMap::new(),
-            market_cycle: None,
-            effective_regime_guidance: None,
-        };
-
-        let adapter = OpenAiCompatibleAdapter::new(&base_url, "gpt-4.1", "sk-test").unwrap();
-        let decision = adapter.decide(&ctx).await.unwrap();
-        assert_eq!(decision.run_analysis.decision_mode, "openai_compatible");
-
-        let guard = sent.lock().unwrap();
-        assert_eq!(guard.len(), 2);
-        assert!(guard[0].get("response_format").is_some());
-        assert!(guard[0].get("temperature").is_some());
-        assert!(guard[1].get("response_format").is_none());
-        assert!(guard[1].get("temperature").is_none());
-    }
-}
+#[path = "openai_sdk_tests.rs"]
+mod tests;
