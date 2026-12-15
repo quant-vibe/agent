@@ -4,9 +4,10 @@ use crate::adapters::{
     daily_drawdown_prompt_banner, decision_output_contract_prompt,
     effective_buy_funds_prompt_banner, hydrated_options_prompt_banner,
     invested_capital_cap_prompt_banner, parse_adapter_decision_json,
-    same_session_churn_cooldown_prompt_banner, unprotected_holdings_prompt_banner,
-    wash_sale_cooldown_prompt_banner, watched_symbols_with_strategy_pool_prompt_banner,
-    AdapterDecision, AdapterError, CycleContext, DecisionAdapter,
+    same_session_churn_cooldown_prompt_banner, sanitize_trajectory_detail,
+    unprotected_holdings_prompt_banner, wash_sale_cooldown_prompt_banner,
+    watched_symbols_with_strategy_pool_prompt_banner, AdapterDecision, AdapterError, CycleContext,
+    DecisionAdapter, TrajectoryEvent, MAX_TRAJECTORY_EVENTS,
 };
 use crate::dlp::{redact_secrets, scan_text, DlpScanMode};
 use crate::quantvibe_client::assert_no_broker_headers;
@@ -19,9 +20,10 @@ use agent_swarm_proto::{rpc_paths, task_request_to_pb};
 use async_trait::async_trait;
 use prost::Message;
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use url::Url;
 
@@ -30,6 +32,8 @@ pub const DEFAULT_CODEX_SWARM_ENDPOINT: &str = "http://agent-codex:7778";
 pub const DEFAULT_ACP_SWARM_ENDPOINT: &str = "http://agent-acp:7777";
 const DEFAULT_SWARM_TIMEOUT_SECS: u64 = 180;
 const DEFAULT_POLL_INTERVAL_MS: u64 = 250;
+const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
+const SSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum SwarmHarness {
@@ -1093,13 +1097,28 @@ impl DecisionAdapter for AgentSwarmAdapter {
                     .await?
                 }
             };
-        let task_result = self
+        let extra_owned: Vec<String> = self
+            .extra_secrets_with(quantvibe_api_key.as_deref())
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let sse_collector = self.spawn_sse_trajectory_collector(&submitted.task_id, extra_owned);
+
+        let task_result_res = self
             .await_task_completion(
                 &submitted.task_id,
                 submitted.result,
                 quantvibe_api_key.as_deref(),
             )
-            .await?;
+            .await;
+        let task_result = match task_result_res {
+            Ok(res) => res,
+            Err(err) => {
+                sse_collector.abort();
+                return Err(err);
+            }
+        };
+        let trajectory = sse_collector.drain().await;
         let session_id = task_result.session_id.clone();
 
         let status =
@@ -1120,6 +1139,8 @@ impl DecisionAdapter for AgentSwarmAdapter {
                     decision.tool_calls_count = task_result.tool_calls_count;
                     decision.tool_names = task_result.tool_names;
                     decision.web_searches_count = task_result.web_searches_count;
+                    decision.task_id = Some(submitted.task_id.clone());
+                    decision.trajectory = trajectory;
                     Ok(decision)
                 }
                 Err(AdapterError::Parse(msg)) => {
@@ -1146,6 +1167,297 @@ impl DecisionAdapter for AgentSwarmAdapter {
 
         self.best_effort_close_session(&session_id).await;
         parsed_result
+    }
+}
+
+struct SseTrajectoryCollector {
+    events: Arc<Mutex<BTreeMap<u64, TrajectoryEvent>>>,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl SseTrajectoryCollector {
+    fn abort(mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+
+    async fn drain(mut self) -> Vec<TrajectoryEvent> {
+        if let Some(handle) = self.handle.take() {
+            let mut handle = handle;
+            if tokio::time::timeout(SSE_DRAIN_TIMEOUT, &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+            }
+        }
+        let guard = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        guard.values().cloned().collect()
+    }
+}
+
+impl Drop for SseTrajectoryCollector {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+fn percent_encode_path_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn parse_sse_swarm_event_json(
+    data: &str,
+    extra_secrets: &[&str],
+) -> Option<(TrajectoryEvent, bool)> {
+    let trimmed = data.trim();
+    if trimmed.is_empty() || trimmed == "[DONE]" {
+        return None;
+    }
+    let val: Value = serde_json::from_str(trimmed).ok()?;
+    let seq = val.get("seq").and_then(Value::as_u64)?;
+    let kind = val.get("type").and_then(Value::as_str)?.trim();
+
+    let clean = |raw: &str| -> String {
+        sanitize_trajectory_detail(raw, extra_secrets).unwrap_or_else(|| "unknown".to_string())
+    };
+    let str_field = |k: &str| val.get(k).and_then(Value::as_str).map(str::trim);
+
+    let (name, status, detail, is_terminal) = match kind {
+        "agent_message_chunk" | "agent_thought_chunk" | "heartbeat" | "log" | "usage_update" => {
+            return None;
+        }
+        "queued" => (
+            "queue".to_string(),
+            "queued".to_string(),
+            val.get("position")
+                .and_then(Value::as_u64)
+                .map(|p| format!("position={p}")),
+            false,
+        ),
+        "routed" => {
+            let harness = str_field("harness").unwrap_or("harness");
+            let slot_id = str_field("slot_id").unwrap_or("slot");
+            let tier = str_field("tier").unwrap_or("unknown");
+            let policy = str_field("policy").unwrap_or("default");
+            (
+                clean(harness),
+                "routed".to_string(),
+                sanitize_trajectory_detail(
+                    &format!("slot={slot_id} tier={tier} policy={policy}"),
+                    extra_secrets,
+                ),
+                false,
+            )
+        }
+        "session_started" => {
+            let sid = str_field("session_id").unwrap_or("session");
+            let reused = val.get("reused").and_then(Value::as_bool).unwrap_or(false);
+            (
+                clean(sid),
+                if reused { "reused" } else { "started" }.to_string(),
+                None,
+                false,
+            )
+        }
+        "tool_call" => {
+            let title = str_field("title").unwrap_or("tool_call");
+            let status = str_field("status").unwrap_or("unknown");
+            let id = str_field("id").unwrap_or("");
+            (
+                clean(title),
+                clean(status),
+                sanitize_trajectory_detail(id, extra_secrets),
+                false,
+            )
+        }
+        "permission_decision" => {
+            let tool = str_field("tool").unwrap_or("tool");
+            let decision = str_field("decision").unwrap_or("unknown");
+            (clean(tool), clean(decision), None, false)
+        }
+        "quota_rotated" => {
+            let from_slot = str_field("from_slot").unwrap_or("unknown");
+            let to_slot = str_field("to_slot").unwrap_or("unknown");
+            let reason = str_field("reason").unwrap_or("");
+            (
+                clean(to_slot),
+                "rotated".to_string(),
+                sanitize_trajectory_detail(
+                    &format!("{from_slot}->{to_slot}: {reason}"),
+                    extra_secrets,
+                ),
+                false,
+            )
+        }
+        "harness_fallback" => {
+            let from = str_field("from").unwrap_or("unknown");
+            let to = str_field("to").unwrap_or("unknown");
+            let reason = str_field("reason").unwrap_or("");
+            (
+                clean(to),
+                "fallback".to_string(),
+                sanitize_trajectory_detail(&format!("{from}->{to}: {reason}"), extra_secrets),
+                false,
+            )
+        }
+        "capsule_imported" => {
+            let report = val.get("report").map(|r| r.to_string()).unwrap_or_default();
+            (
+                "capsule".to_string(),
+                "imported".to_string(),
+                sanitize_trajectory_detail(&report, extra_secrets),
+                false,
+            )
+        }
+        "finished" => {
+            let status = str_field("status")
+                .unwrap_or("finished")
+                .to_ascii_lowercase();
+            let err = str_field("error").and_then(|e| sanitize_trajectory_detail(e, extra_secrets));
+            ("task".to_string(), clean(&status), err, true)
+        }
+        _ => return None,
+    };
+
+    Some((
+        TrajectoryEvent {
+            seq,
+            kind: kind.to_string(),
+            name,
+            status,
+            detail,
+        },
+        is_terminal,
+    ))
+}
+
+impl AgentSwarmAdapter {
+    fn spawn_sse_trajectory_collector(
+        &self,
+        task_id: &str,
+        extra_owned: Vec<String>,
+    ) -> SseTrajectoryCollector {
+        let events = Arc::new(Mutex::new(BTreeMap::new()));
+        if task_id.trim().is_empty() {
+            return SseTrajectoryCollector {
+                events,
+                handle: None,
+            };
+        }
+
+        let headers = match self.build_rpc_headers() {
+            Ok(mut h) => {
+                h.remove(CONTENT_TYPE);
+                h.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+                h
+            }
+            Err(_) => {
+                return SseTrajectoryCollector {
+                    events,
+                    handle: None,
+                };
+            }
+        };
+        let url = format!(
+            "{}/v1/tasks/{}/events?after_seq=0",
+            self.endpoint.trim_end_matches('/'),
+            percent_encode_path_segment(task_id)
+        );
+        let client = self.http.clone();
+        let events_ref = Arc::clone(&events);
+
+        let handle = tokio::spawn(async move {
+            let Ok(req) = client.get(&url).headers(headers).build() else {
+                return;
+            };
+            if assert_no_broker_headers(req.headers()).is_err() {
+                return;
+            }
+            let Ok(mut resp) = client.execute(req).await else {
+                return;
+            };
+            if !resp.status().is_success() {
+                return;
+            }
+            let extra_refs: Vec<&str> = extra_owned.iter().map(String::as_str).collect();
+            let mut line_buf: Vec<u8> = Vec::new();
+            let mut oversized = false;
+            let mut event_data_lines: Vec<String> = Vec::new();
+            let mut done = false;
+
+            while !done {
+                let chunk = match resp.chunk().await {
+                    Ok(Some(c)) => c,
+                    _ => break,
+                };
+                for &b in chunk.as_ref() {
+                    if b == b'\n' {
+                        let line_bytes = std::mem::take(&mut line_buf);
+                        let was_oversized = std::mem::take(&mut oversized);
+                        if was_oversized {
+                            event_data_lines.clear();
+                            continue;
+                        }
+                        let line = String::from_utf8_lossy(&line_bytes);
+                        let trimmed = line.trim_end_matches('\r');
+                        if trimmed.is_empty() {
+                            if !event_data_lines.is_empty() {
+                                let payload = event_data_lines.join("\n");
+                                event_data_lines.clear();
+                                if let Some((ev, terminal)) =
+                                    parse_sse_swarm_event_json(&payload, &extra_refs)
+                                {
+                                    let mut guard =
+                                        events_ref.lock().unwrap_or_else(|e| e.into_inner());
+                                    if guard.len() < MAX_TRAJECTORY_EVENTS {
+                                        guard.insert(ev.seq, ev);
+                                    }
+                                    if terminal {
+                                        done = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        } else if let Some(rest) = trimmed.strip_prefix("data:") {
+                            event_data_lines.push(rest.trim_start().to_string());
+                        }
+                    } else if !oversized {
+                        if line_buf.len() < MAX_SSE_LINE_BYTES {
+                            line_buf.push(b);
+                        } else {
+                            oversized = true;
+                            line_buf.clear();
+                        }
+                    }
+                }
+            }
+            if !done && !event_data_lines.is_empty() && !oversized {
+                let payload = event_data_lines.join("\n");
+                if let Some((ev, _)) = parse_sse_swarm_event_json(&payload, &extra_refs) {
+                    let mut guard = events_ref.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.len() < MAX_TRAJECTORY_EVENTS {
+                        guard.insert(ev.seq, ev);
+                    }
+                }
+            }
+        });
+
+        SseTrajectoryCollector {
+            events,
+            handle: Some(handle),
+        }
     }
 }
 
@@ -2083,5 +2395,171 @@ mod tests {
         let with_tools_no_req = build_swarm_prompt_with_tools(&ctx, "agent_swarm", true).unwrap();
         assert!(!with_tools_no_req.contains("Required MCP tools configured"));
         assert!(with_tools_no_req.contains("FINRA 5210"));
+    }
+
+    #[tokio::test]
+    async fn agent_swarm_streams_sse_trajectory_survives_600_chunks_and_redacts_secrets() {
+        let decision_json = json!({
+            "orders": [],
+            "run_analysis": {
+                "schema_version": 1,
+                "decision_mode": "agent_swarm",
+                "executive_summary": "Verified trajectory."
+            },
+            "cited_metrics": {},
+            "ground_truth_snapshot_id": "gt-sse-1"
+        })
+        .to_string();
+        let secret_token = "example-sse-test-token-not-secret";
+
+        let mut sse_body = String::new();
+        sse_body.push_str(&format!(
+            "id: 1\nevent: queued\ndata: {}\n\n",
+            json!({"seq": 1, "task_id": "tsk_sse_1", "ts_ms": 1, "type": "queued", "position": 0})
+        ));
+        sse_body.push_str(&format!(
+            "id: 2\nevent: routed\ndata: {}\n\n",
+            json!({"seq": 2, "task_id": "tsk_sse_1", "ts_ms": 2, "type": "routed", "slot_id": "slot-0", "harness": "acp_v1", "tier": "gvisor", "policy": "shared"})
+        ));
+        sse_body.push_str(&format!(
+            "id: 3\nevent: session_started\ndata: {}\n\n",
+            json!({"seq": 3, "task_id": "tsk_sse_1", "ts_ms": 3, "type": "session_started", "session_id": "ses_sse_1", "reused": false})
+        ));
+        let mut seq = 4u64;
+        for i in 0..310 {
+            sse_body.push_str(&format!(
+                "id: {seq}\nevent: agent_thought_chunk\ndata: {}\n\n",
+                json!({"seq": seq, "task_id": "tsk_sse_1", "ts_ms": seq, "type": "agent_thought_chunk", "text": format!("thought-{i}")})
+            ));
+            seq += 1;
+        }
+        sse_body.push_str(&format!(
+            "id: {seq}\nevent: tool_call\ndata: {}\n\n",
+            json!({"seq": seq, "task_id": "tsk_sse_1", "ts_ms": seq, "type": "tool_call", "id": format!("call-{secret_token}"), "title": "ping_canary_quote", "status": "completed"})
+        ));
+        let tool_seq = seq;
+        seq += 1;
+        sse_body.push_str(&format!(
+            "id: {seq}\nevent: permission_decision\ndata: {}\n\n",
+            json!({"seq": seq, "task_id": "tsk_sse_1", "ts_ms": seq, "type": "permission_decision", "tool": "ping_canary_quote", "decision": "allow_once"})
+        ));
+        let perm_seq = seq;
+        seq += 1;
+        for i in 0..310 {
+            sse_body.push_str(&format!(
+                "id: {seq}\nevent: agent_message_chunk\ndata: {}\n\n",
+                json!({"seq": seq, "task_id": "tsk_sse_1", "ts_ms": seq, "type": "agent_message_chunk", "text": format!("delta-{i}")})
+            ));
+            seq += 1;
+        }
+        sse_body.push_str(&format!(
+            "id: {seq}\nevent: heartbeat\ndata: {}\n\n",
+            json!({"seq": seq, "task_id": "tsk_sse_1", "ts_ms": seq, "type": "heartbeat"})
+        ));
+        seq += 1;
+        sse_body.push_str(&format!(
+            "id: {seq}\nevent: log\ndata: {}\n\n",
+            json!({"seq": seq, "task_id": "tsk_sse_1", "ts_ms": seq, "type": "log", "level": "info", "message": "verbose log"})
+        ));
+        seq += 1;
+        sse_body.push_str(&format!(
+            "id: {seq}\nevent: finished\ndata: {}\n\n",
+            json!({"seq": seq, "task_id": "tsk_sse_1", "ts_ms": seq, "type": "finished", "status": "Completed", "error": format!("none-{secret_token}")})
+        ));
+        let fin_seq = seq;
+
+        let addr = spawn_test_pb_server(move |path, headers, _body| {
+            if path == rpc_paths::SUBMIT_TASK {
+                let resp = pb::SubmitTaskResponse {
+                    task_id: "tsk_sse_1".into(),
+                    events_url: "/v1/tasks/tsk_sse_1/events".into(),
+                    status_url: "/v1/tasks/tsk_sse_1".into(),
+                    result: None,
+                };
+                (200, PROTOBUF_CONTENT_TYPE, resp.encode_to_vec())
+            } else if path == "/v1/tasks/tsk_sse_1/events" {
+                assert_eq!(
+                    headers.get("accept").map(String::as_str),
+                    Some("text/event-stream")
+                );
+                (200, "text/event-stream", sse_body.as_bytes().to_vec())
+            } else if path == rpc_paths::GET_TASK {
+                let resp = pb::TaskStatusResponse {
+                    task_id: "tsk_sse_1".into(),
+                    state: pb::TaskState::Completed as i32,
+                    result: Some(pb::TaskResult {
+                        task_id: "tsk_sse_1".into(),
+                        session_id: "ses_sse_1".into(),
+                        slot_id: "slot-0".into(),
+                        harness: Some(pb::Harness {
+                            kind: pb::HarnessKind::AcpV1 as i32,
+                            custom_name: String::new(),
+                        }),
+                        tier: pb::SandboxTier::Gvisor as i32,
+                        status: pb::TaskStatus::Completed as i32,
+                        output: decision_json.clone(),
+                        error: None,
+                        fence: 1,
+                        usage: None,
+                        auth_slot: None,
+                        loss_report: None,
+                        last_event_seq: fin_seq,
+                        tool_calls_count: 1,
+                        tool_names: vec!["ping_canary_quote".to_string()],
+                        web_searches_count: 0,
+                    }),
+                    error: None,
+                };
+                (200, PROTOBUF_CONTENT_TYPE, resp.encode_to_vec())
+            } else if path == rpc_paths::CLOSE_SESSION {
+                (
+                    200,
+                    PROTOBUF_CONTENT_TYPE,
+                    pb::CloseSessionResponse { closed: true }.encode_to_vec(),
+                )
+            } else {
+                (404, "text/plain", b"not found".to_vec())
+            }
+        })
+        .await;
+
+        let ctx = minimal_cycle_context();
+        let adapter = AgentSwarmAdapter::new(
+            SwarmAdapterMode::Acp,
+            format!("http://{addr}"),
+            SwarmHarness::Acp,
+            None,
+            None,
+        )
+        .unwrap()
+        .with_env_overrides(vec![(
+            "QUANTVIBE_API_KEY".to_string(),
+            secret_token.to_string(),
+        )])
+        .with_poll_interval(Duration::from_millis(5));
+
+        let decision = adapter.decide(&ctx).await.unwrap();
+        assert_eq!(decision.task_id.as_deref(), Some("tsk_sse_1"));
+        let seqs: Vec<u64> = decision.trajectory.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![1, 2, 3, tool_seq, perm_seq, fin_seq]);
+        let kinds: Vec<&str> = decision
+            .trajectory
+            .iter()
+            .map(|e| e.kind.as_str())
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "queued",
+                "routed",
+                "session_started",
+                "tool_call",
+                "permission_decision",
+                "finished"
+            ]
+        );
+        let serialized_traj = serde_json::to_string(&decision.trajectory).unwrap();
+        assert!(!serialized_traj.contains(secret_token));
+        assert!(serialized_traj.contains("[REDACTED]"));
     }
 }

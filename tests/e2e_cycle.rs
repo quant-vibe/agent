@@ -956,6 +956,8 @@ impl DecisionAdapter for LeakySecretAdapter {
             tool_calls_count: 0,
             tool_names: Vec::new(),
             web_searches_count: 0,
+            task_id: None,
+            trajectory: Vec::new(),
         })
     }
 
@@ -1035,6 +1037,8 @@ impl DecisionAdapter for UngroundedAdapter {
             tool_calls_count: 0,
             tool_names: Vec::new(),
             web_searches_count: 0,
+            task_id: None,
+            trajectory: Vec::new(),
         })
     }
 
@@ -2017,6 +2021,8 @@ async fn alpaca_broker_mock_http_handles_filled_pending_rejected_occ_options_and
                 tool_calls_count: 0,
                 tool_names: Vec::new(),
                 web_searches_count: 0,
+                task_id: None,
+                trajectory: Vec::new(),
             })
         }
 
@@ -2110,6 +2116,8 @@ async fn dlp_blocks_secret_hidden_in_cited_metrics_before_any_post_or_broker_fil
                 tool_calls_count: 0,
                 tool_names: Vec::new(),
                 web_searches_count: 0,
+                task_id: None,
+                trajectory: Vec::new(),
             })
         }
 
@@ -2172,10 +2180,10 @@ if [ -z "${{QUANTVIBE_API_BASE_URL:-}}" ]; then
 fi
 # Consume stdin prompt
 cat >/dev/null
-# Emit noisy prose with braces around valid decision JSON
+# Emit real codex exec --json NDJSON output wrapping noisy prose + decision JSON
 cat <<'EOF'
-Thinking about {{symbol: NVDA}} setup...
-{{"orders":[{{"symbol":"NVDA","asset_type":"EQUITY","side":"BUY","order_type":"LIMIT","quantity":2,"limit_price":125.0,"order_class":"bracket","take_profit_price":150.0,"stop_loss_price":112.0,"time_in_force":"gtc","rationale":"Codex stub order."}}],"cited_metrics":{{"spot_price":125.0}},"ground_truth_snapshot_id":"gt-nvda-001"}}
+{{"type":"item.completed","item":{{"id":"msg_1","type":"agent_message","text":"Thinking about {{symbol: NVDA}} setup...\n{{\"orders\":[{{\"symbol\":\"NVDA\",\"asset_type\":\"EQUITY\",\"side\":\"BUY\",\"order_type\":\"LIMIT\",\"quantity\":2,\"limit_price\":125.0,\"order_class\":\"bracket\",\"take_profit_price\":150.0,\"stop_loss_price\":112.0,\"time_in_force\":\"gtc\",\"rationale\":\"Codex stub order.\"}}],\"cited_metrics\":{{\"spot_price\":125.0}},\"ground_truth_snapshot_id\":\"gt-nvda-001\"}}"}}}}
+{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tokens":20}}}}
 EOF
 "#,
         args_log.display()
@@ -2227,6 +2235,8 @@ EOF
     assert!(recorded_args.contains("--sandbox"));
     assert!(recorded_args.contains("read-only"));
     assert!(recorded_args.contains("--skip-git-repo-check"));
+    assert!(recorded_args.contains("--ephemeral"));
+    assert!(recorded_args.contains("--json"));
     assert!(recorded_args.contains("mcp_servers.quantvibe.command="));
     assert!(recorded_args.contains(r#"mcp_servers.quantvibe.args=["mcp-serve"]"#));
 
@@ -2633,6 +2643,8 @@ async fn telemetry_cited_metrics_strips_accounting_fields_and_fetches_traded_sym
                 tool_calls_count: 0,
                 tool_names: Vec::new(),
                 web_searches_count: 0,
+                task_id: None,
+                trajectory: Vec::new(),
             })
         }
 
@@ -3007,6 +3019,8 @@ async fn bug2_regression_reconcile_open_orders_cancels_conflicting_40310000_and_
                 tool_calls_count: 0,
                 tool_names: Vec::new(),
                 web_searches_count: 0,
+                task_id: None,
+                trajectory: Vec::new(),
             })
         }
 
@@ -3135,6 +3149,8 @@ async fn bug2_regression_reconcile_open_orders_cancels_conflicting_40310000_and_
                 tool_calls_count: 0,
                 tool_names: Vec::new(),
                 web_searches_count: 0,
+                task_id: None,
+                trajectory: Vec::new(),
             })
         }
 
@@ -3241,6 +3257,8 @@ async fn bug3_regression_delayed_alpaca_fills_sync_idempotently_with_zero_secret
                 tool_calls_count: 0,
                 tool_names: Vec::new(),
                 web_searches_count: 0,
+                task_id: None,
+                trajectory: Vec::new(),
             })
         }
 
@@ -3445,6 +3463,8 @@ async fn p0_1_foreign_manual_stop_loss_is_never_cancelled_and_conflicts_fail_clo
                 tool_calls_count: 0,
                 tool_names: Vec::new(),
                 web_searches_count: 0,
+                task_id: None,
+                trajectory: Vec::new(),
             })
         }
         fn name(&self) -> &'static str {
@@ -3547,6 +3567,8 @@ async fn p0_2_cancel_vs_fill_race_204_422_and_503_poll_all_fail_closed() {
                 tool_calls_count: 0,
                 tool_names: Vec::new(),
                 web_searches_count: 0,
+                task_id: None,
+                trajectory: Vec::new(),
             })
         }
         fn name(&self) -> &'static str {
@@ -3744,6 +3766,8 @@ async fn p0_6_dexter_blocks_empty_unknown_expired_and_nan_cited_metrics_e2e() {
                 tool_calls_count: 0,
                 tool_names: Vec::new(),
                 web_searches_count: 0,
+                task_id: None,
+                trajectory: Vec::new(),
             })
         }
         fn name(&self) -> &'static str {
@@ -3916,6 +3940,8 @@ async fn p0_9_p0_10_p0_11_live_account_health_clock_asset_preflight_and_kill_swi
                 tool_calls_count: 0,
                 tool_names: Vec::new(),
                 web_searches_count: 0,
+                task_id: None,
+                trajectory: Vec::new(),
             })
         }
         fn name(&self) -> &'static str {
@@ -4455,6 +4481,8 @@ async fn p1_1_p1_4_p1_5_p1_7_partial_fill_canceled_fill_dlp_40char_template_clam
                 tool_calls_count: 0,
                 tool_names: Vec::new(),
                 web_searches_count: 0,
+                task_id: None,
+                trajectory: Vec::new(),
             })
         }
         fn name(&self) -> &'static str {
@@ -4575,6 +4603,8 @@ async fn turbo_mode_off_limited_full_auto_demote_expiry_and_deny_e2e() {
                 tool_calls_count: 0,
                 tool_names: Vec::new(),
                 web_searches_count: 0,
+                task_id: None,
+                trajectory: Vec::new(),
             })
         }
         fn name(&self) -> &'static str {
@@ -4982,6 +5012,8 @@ async fn permission_feedback_bounded_adaptation_anti_smurfing_and_anti_convictio
                 tool_calls_count: 0,
                 tool_names: Vec::new(),
                 web_searches_count: 0,
+                task_id: None,
+                trajectory: Vec::new(),
             })
         }
         fn name(&self) -> &'static str {
@@ -5061,6 +5093,8 @@ async fn permission_feedback_bounded_adaptation_anti_smurfing_and_anti_convictio
                 tool_calls_count: 0,
                 tool_names: Vec::new(),
                 web_searches_count: 0,
+                task_id: None,
+                trajectory: Vec::new(),
             })
         }
         fn name(&self) -> &'static str {
@@ -5136,6 +5170,8 @@ async fn permission_feedback_bounded_adaptation_anti_smurfing_and_anti_convictio
                 tool_calls_count: 0,
                 tool_names: Vec::new(),
                 web_searches_count: 0,
+                task_id: None,
+                trajectory: Vec::new(),
             })
         }
         fn name(&self) -> &'static str {
@@ -5224,6 +5260,8 @@ async fn permission_feedback_bounded_adaptation_anti_smurfing_and_anti_convictio
                 tool_calls_count: 0,
                 tool_names: Vec::new(),
                 web_searches_count: 0,
+                task_id: None,
+                trajectory: Vec::new(),
             })
         }
         fn name(&self) -> &'static str {

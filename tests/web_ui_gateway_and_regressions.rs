@@ -448,6 +448,8 @@ async fn brk_b_full_stack_canonicalization_alpaca_dexter_risk_engine_never_regre
             tool_calls_count: 0,
             tool_names: Vec::new(),
             web_searches_count: 0,
+            task_id: None,
+            trajectory: Vec::new(),
         },
     };
 
@@ -1001,6 +1003,8 @@ async fn alpaca_legacy_ids_and_chronological_realized_pnl_sync_while_excluding_m
             tool_calls_count: 0,
             tool_names: Vec::new(),
             web_searches_count: 0,
+            task_id: None,
+            trajectory: Vec::new(),
         },
     };
 
@@ -2321,6 +2325,8 @@ async fn two_layer_engine_enforces_common_layer_and_additive_broker_validation()
             tool_calls_count: 0,
             tool_names: Vec::new(),
             web_searches_count: 0,
+            task_id: None,
+            trajectory: Vec::new(),
         },
     };
 
@@ -2829,6 +2835,8 @@ async fn trade_gateway_multi_cycle_delayed_fill_preserves_ai_rationale_e2e() {
                 tool_calls_count: 0,
                 tool_names: Vec::new(),
                 web_searches_count: 0,
+                task_id: None,
+                trajectory: Vec::new(),
             })
         }
     }

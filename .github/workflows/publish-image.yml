@@ -34,11 +34,16 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Run unit and mock-server integration tests
+      - name: Run unit and integration tests
         run: cargo test --locked -j 4
 
-      - name: Run Clippy with warnings denied
-        run: cargo clippy --all-targets --locked -j 4 -- -D warnings
+      - name: Compile live-harness-e2e feature target and run offline canary probes
+        run: |
+          cargo test --locked --features live-harness-e2e --no-run -j 4
+          cargo test --locked --features live-harness-e2e --test live_harness_tools_e2e canary_ -j 4
+
+      - name: Run Clippy with warnings denied across all targets and features
+        run: cargo clippy --all-targets --all-features --locked -j 4 -- -D warnings
 
       - name: Repository isolation, secret hygiene, and confidentiality check
         run: |
