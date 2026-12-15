@@ -1450,6 +1450,7 @@ struct MockAlpacaState {
     open_orders: Vec<Value>,
     closed_orders: Vec<Value>,
     clock_open: Option<bool>,
+    clock_timestamp: Option<String>,
     assets: BTreeMap<String, Value>,
     enforce_held_for_orders: bool,
     reject_cancel_for_id: Option<String>,
@@ -1564,7 +1565,10 @@ fn route_mock_alpaca(
 
     if req.method == "GET" && path_only == "/v2/clock" {
         let is_open = state.clock_open.unwrap_or(true);
-        let now = Utc::now().to_rfc3339();
+        let now = state
+            .clock_timestamp
+            .clone()
+            .unwrap_or_else(|| Utc::now().to_rfc3339());
         return (
             200,
             "OK",
@@ -3892,16 +3896,20 @@ async fn p0_9_p0_10_p0_11_live_account_health_clock_asset_preflight_and_kill_swi
         Err(BrokerError::AccountUnhealthy(_))
     ));
 
-    // 2. Closed /v2/clock blocks opening BUY before any POST /v2/orders
+    // 2. Closed /v2/clock blocks opening BUY before any POST /v2/orders.
+    //    Pin `clock_timestamp` on `/v2/clock` because `AlpacaBroker::get_market_clock` derives
+    //    `session_phase` from `raw.timestamp`, which takes precedence over `now_override`.
+    // 2a. After-hours (`is_open=false`, Tue 17:00 EST) + `allow_extended_hours=false` -> `MARKET_CLOSED`.
+    let closed_acct = json!({
+        "account_number": "PA222222", "status": "ACTIVE",
+        "equity": "50000.00", "cash": "50000.00", "buying_power": "50000.00", "last_equity": "50000.00"
+    });
+    let after_hours_utc = chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 12, 8, 22, 0, 0).unwrap();
     let closed_srv = MockAlpacaServer::start_with_state(MockAlpacaState {
-        account: Some(json!({
-            "account_number": "PA222222",
-            "status": "ACTIVE",
-            "equity": "50000.00", "cash": "50000.00",
-            "buying_power": "50000.00", "last_equity": "50000.00"
-        })),
+        account: Some(closed_acct.clone()),
         positions: Some(vec![]),
         clock_open: Some(false),
+        clock_timestamp: Some(after_hours_utc.to_rfc3339()),
         ..Default::default()
     })
     .await;
@@ -3971,7 +3979,7 @@ async fn p0_9_p0_10_p0_11_live_account_health_clock_asset_preflight_and_kill_swi
             dry_run: false,
             no_telemetry: true,
             allow_live: false,
-            now_override: Some(chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 12, 8, 15, 0, 0).unwrap()),
+            now_override: Some(after_hours_utc),
         },
     )
     .await
@@ -3982,6 +3990,22 @@ async fn p0_9_p0_10_p0_11_live_account_health_clock_asset_preflight_and_kill_swi
         .recorded()
         .iter()
         .any(|r| r.method == "POST" && r.path == "/v2/orders"));
+
+    // 2b. Unscheduled RTH halt (`is_open=false`, Tue 10:00 EST -> `Closed`) skips adapter stand-pat.
+    let rth_halt_utc = chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 12, 8, 15, 0, 0).unwrap();
+    let halt_srv = MockAlpacaServer::start_with_state(MockAlpacaState {
+        account: Some(closed_acct), positions: Some(vec![]),
+        clock_open: Some(false), clock_timestamp: Some(rth_halt_utc.to_rfc3339()), ..Default::default()
+    }).await;
+    let halt_broker = AlpacaBroker::new_with_base_url(
+        "PKMOCKKEY1234567890".into(), "MOCK_ALPACA_SECRET_999".into(), halt_srv.base_url(), false,
+    ).unwrap();
+    let s_halt = run_once_cycle(&cfg, &client, &halt_broker, &ClosedClockProposeAdapter, CycleOptions {
+        dry_run: false, no_telemetry: true, allow_live: false, now_override: Some(rth_halt_utc),
+    }).await.unwrap();
+    assert_eq!((s_halt.orders_proposed, s_halt.orders_approved), (0, 0));
+    assert!(s_halt.orders_rejected.is_empty());
+    assert!(!halt_srv.recorded().iter().any(|r| r.method == "POST" && r.path == "/v2/orders"));
 
     // 3. Non-tradable /v2/assets/NVDA blocks before POST /v2/orders
     let mut untradable_assets = BTreeMap::new();

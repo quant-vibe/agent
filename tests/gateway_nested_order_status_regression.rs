@@ -76,10 +76,17 @@ impl LoopbackGatewayServer {
                         200 => "OK",
                         404 => "Not Found",
                         405 => "Method Not Allowed",
+                        429 => "Too Many Requests",
+                        503 => "Service Unavailable",
                         _ => "Error",
                     };
+                    let retry_hdr = if matches!(status, 429 | 503) {
+                        "Retry-After: 0\r\n"
+                    } else {
+                        ""
+                    };
                     let resp_head = format!(
-                        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\n{retry_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
                     );
                     let _ = stream.write_all(resp_head.as_bytes()).await;
@@ -328,4 +335,56 @@ async fn get_order_status_fallback_finds_nested_bracket_legs_json() {
     assert_eq!(filled.status, "filled");
     assert_eq!(filled.filled_quantity, fd("4"));
     assert_eq!(filled.filled_avg_price, Some(fd("62.50")));
+}
+
+#[tokio::test]
+async fn get_order_status_does_not_fallback_on_429_or_503() {
+    let gw = LoopbackGatewayServer::start(|method, target| match (method, target) {
+        ("GET", "/v1/orders/rate-limited-leg") => (
+            429,
+            "application/json",
+            br#"{"detail":"rate limited"}"#.to_vec(),
+        ),
+        ("GET", "/v1/orders/unavailable-leg") => (
+            503,
+            "application/json",
+            br#"{"detail":"upstream unavailable"}"#.to_vec(),
+        ),
+        other => panic!("unexpected fallback or request on transient error: {other:?}"),
+    })
+    .await;
+
+    let broker = TradeGatewayBroker::new(
+        gw.base_url(),
+        Some("example-gateway-token-canary-03".to_string()),
+        ExecutionEnv::Paper,
+        true,
+        false,
+        false,
+    )
+    .unwrap();
+
+    let err_429 = broker
+        .get_order_status("rate-limited-leg")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_429, BrokerError::HttpStatus { status: 429, .. }),
+        "expected 429 HttpStatus, got {err_429:?}"
+    );
+
+    let err_503 = broker
+        .get_order_status("unavailable-leg")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_503, BrokerError::HttpStatus { status: 503, .. }),
+        "expected 503 HttpStatus, got {err_503:?}"
+    );
+
+    assert!(
+        gw.paths().iter().all(|p| !p.starts_with("/v1/orders?")),
+        "429/503 must fail closed without falling back to list orders: {:?}",
+        gw.paths()
+    );
 }
