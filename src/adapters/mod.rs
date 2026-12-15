@@ -4,6 +4,7 @@ pub mod deterministic;
 pub mod mcp_config;
 pub mod mcp_external;
 pub mod openai;
+pub(crate) mod openai_sdk;
 
 use crate::broker::OpenOrder;
 use crate::decimal::FixedDecimal;

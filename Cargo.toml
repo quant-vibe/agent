@@ -24,6 +24,7 @@ agent-swarm-proto = { git = "https://github.com/omnisolo-llc/agent-swarm", tag =
 agent-swarm-room = { git = "https://github.com/omnisolo-llc/agent-swarm", tag = "v0.5.1" }
 alpaca-markets = { git = "https://github.com/quant-vibe/alpaca.git", tag = "v0.2.0" }
 anyhow = "1"
+async-openai = { version = "0.41.3", default-features = false, features = ["rustls", "chat-completion", "byot", "middleware"] }
 async-trait = "0.1"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
@@ -39,6 +40,8 @@ omni-policy = { git = "https://github.com/omnisolo-llc/omni-policy", tag = "v0.1
 prost = "0.14"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", "gzip"] }
+reqwest_013 = { package = "reqwest", version = "0.13", default-features = false, features = ["rustls", "json"] }
+secrecy = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -46,6 +49,7 @@ subtle = "2"
 tempfile = "3"
 thiserror = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "time", "signal", "process", "sync"] }
+tower = { version = "0.5", default-features = false }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 url = "2"

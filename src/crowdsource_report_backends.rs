@@ -1,20 +1,18 @@
 //! Wire payloads and independent ticker research backends for Layer 2 crowdsourcing.
 
-use crate::crowdsource_report::build_http_client;
+use crate::adapters::openai_sdk::{
+    execute_chat_completion_via_sdk, validate_api_key_header, validate_sdk_base_url, SdkCallError,
+};
 use crate::crowdsource_report::guard::is_test_loopback_http;
 use crate::crowdsource_report::{AttestationEnvelope, Layer2TickerReportResult};
-use crate::dlp::redact_secrets;
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use prost::Message;
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
-use reqwest::Client;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
-use url::Url;
 
 mod json_string_or_value {
     use super::*;
@@ -535,7 +533,7 @@ pub struct OpenAiVanillaBackend {
     base_url: String,
     model: String,
     api_key: String,
-    http: Client,
+    timeout: Duration,
 }
 
 impl OpenAiVanillaBackend {
@@ -544,27 +542,22 @@ impl OpenAiVanillaBackend {
         model: impl Into<String>,
         api_key: impl Into<String>,
     ) -> Result<Self> {
-        let base_url = base_url.into().trim().trim_end_matches('/').to_owned();
+        let raw_base = base_url.into();
+        let parsed = validate_sdk_base_url(&raw_base, "provider_base_url", is_test_loopback_http)
+            .map_err(|msg| anyhow!(msg))?;
+        let base_url = parsed.as_str().trim_end_matches('/').to_owned();
         let model = model.into().trim().to_owned();
-        let api_key = api_key.into().trim().to_owned();
-        let parsed = Url::parse(&base_url).context("invalid provider_base_url")?;
-        if !parsed.username().is_empty() || parsed.password().is_some() {
-            bail!("provider_base_url must not contain embedded credentials");
-        }
-        if parsed.scheme() != "https" && !is_test_loopback_http(&parsed) {
-            bail!("OpenAiVanillaBackend requires https:// provider_base_url");
-        }
+        let raw_key = api_key.into();
         if model.is_empty() {
             bail!("model_id must not be empty");
         }
-        if api_key.is_empty() {
-            bail!("provider API key must not be empty");
-        }
+        let api_key = validate_api_key_header(&raw_key)
+            .map_err(|_| anyhow!("provider API key must not be empty or invalid"))?;
         Ok(Self {
             base_url,
             model,
             api_key,
-            http: build_http_client(Duration::from_secs(120))?,
+            timeout: Duration::from_secs(120),
         })
     }
 }
@@ -581,40 +574,24 @@ impl TickerResearchBackend for OpenAiVanillaBackend {
                 { "role": "user", "content": input.ground_truth_pack_json }
             ]
         });
-        let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        let mut auth = HeaderValue::from_str(&format!("Bearer {}", self.api_key))
-            .context("invalid provider Authorization header")?;
-        auth.set_sensitive(true);
-        headers.insert(AUTHORIZATION, auth);
-
-        let url = format!("{}/chat/completions", self.base_url);
-        let resp = self
-            .http
-            .post(&url)
-            .headers(headers)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| anyhow!("vanilla LLM request failed: {}", e.without_url()))?;
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            bail!(
-                "vanilla LLM returned HTTP {}: {}",
-                status.as_u16(),
-                redact_secrets(&body, &[&self.api_key])
-            );
-        }
-        let parsed: Value = serde_json::from_str(&body).context("invalid LLM JSON response")?;
+        let parsed =
+            execute_chat_completion_via_sdk(&self.base_url, &self.api_key, self.timeout, &payload)
+                .await
+                .map_err(|err| match err {
+                    SdkCallError::HttpStatus { status, body } => {
+                        anyhow!("vanilla LLM returned HTTP {status}: {body}")
+                    }
+                    SdkCallError::Parse(msg) => anyhow!("invalid LLM JSON response: {msg}"),
+                    other => anyhow!("vanilla LLM request failed: {other}"),
+                })?;
         let content = parsed
             .pointer("/choices/0/message/content")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| anyhow!("vanilla LLM returned empty message content"))?;
-        let mut out: TickerResearchOutput =
-            serde_json::from_str(content).context("vanilla LLM content is not valid report JSON")?;
+        let mut out: TickerResearchOutput = serde_json::from_str(content)
+            .context("vanilla LLM content is not valid report JSON")?;
         out.stance = normalize_stance(&out.stance);
         out.confidence = if out.confidence.is_finite() {
             out.confidence.clamp(0.0, 1.0)
@@ -672,7 +649,10 @@ impl TickerResearchBackend for DeterministicPackBackend {
             .enumerate()
             .map(|(idx, (k, v))| KeyClaim {
                 claim_id: format!("gt_{}", idx + 1),
-                statement: format!("{} reports {} = {:.4} in Ground-Truth Pack.", input.symbol, k, v),
+                statement: format!(
+                    "{} reports {} = {:.4} in Ground-Truth Pack.",
+                    input.symbol, k, v
+                ),
                 metric_key: Some(k.clone()),
                 claimed_value: Some(*v),
                 source_url: sources.first().map(|s| s.url.clone()),

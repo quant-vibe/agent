@@ -9,7 +9,7 @@
 //!   `{state_dir}/reports/{cadence}/`.
 
 #[path = "crowdsource_report_backends.rs"]
-mod backends;
+pub(crate) mod backends;
 #[path = "crowdsource_report_cli.rs"]
 mod cli;
 #[path = "crowdsource_report_consensus.rs"]
@@ -25,9 +25,9 @@ pub use backends::{
     GroundingAudit, GroundingMismatch, KeyClaim, OpenAiVanillaBackend, PeerFactCheckItem,
     PeerSubmission, PendingConsensusInvitation, PendingJoinOutcome, ReportKeyClaim, ReportSource,
     RoundDiscrepancy, RoundStatusResponse, SubmissionDiscrepancy, TickerClaimRequest,
-    TickerClaimResponse, TickerContributeRequest, TickerFactCheckRequest,
-    TickerIntelligenceReport, TickerReportLookupResponse, TickerResearchBackend,
-    TickerResearchInput, TickerResearchOutput, TickerSubmissionRequest,
+    TickerClaimResponse, TickerContributeRequest, TickerFactCheckRequest, TickerIntelligenceReport,
+    TickerReportLookupResponse, TickerResearchBackend, TickerResearchInput, TickerResearchOutput,
+    TickerSubmissionRequest,
 };
 pub use cli::{encode_report_yaml, handle_report, list_local_reports, ReportArgs};
 pub use consensus::fact_check_discrepancies;
@@ -46,17 +46,19 @@ pub use local::{
 
 use backends::{extract_ground_truth_metrics, normalize_stance, PendingInvitationsResponse};
 use consensus::{merge_consensus_report, post_room_discussion_turns};
-pub(crate) use guard::{build_http_client, validate_api_base, validate_cadence, validate_report_date};
 use guard::{
     assert_no_secret_leak, bounded_poll_delay, encode_path_segment, is_valid_sha256_hex,
     poll_round_until, send_api_json, send_api_raw, validate_symbol, wait_for_cached_report,
 };
+pub(crate) use guard::{
+    build_http_client, validate_api_base, validate_cadence, validate_report_date,
+};
 
 use crate::config::UploadPolicy;
-use crate::dlp::redact_secrets;
-use chrono::{DateTime, Utc};
 use crate::deep_analysis_worker::sha256_hex;
+use crate::dlp::redact_secrets;
 use anyhow::{anyhow, bail, Context, Result};
+use chrono::{DateTime, Utc};
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -218,7 +220,10 @@ pub async fn lookup_cached_ticker_report(
         .append_pair("cadence", cad)
         .append_pair("date", report_date)
         .finish();
-    let url = format!("{base}/api/v1/reports/tickers/{}?{query}", encode_path_segment(&sym));
+    let url = format!(
+        "{base}/api/v1/reports/tickers/{}?{query}",
+        encode_path_segment(&sym)
+    );
     let http = build_http_client(Duration::from_secs(30))?;
     send_api_json::<(), _>(&http, Method::GET, &url, api_key, None).await
 }
@@ -254,7 +259,8 @@ pub async fn run_ticker_crowdsource_layer2(
 
     // Step 1: cache-first lookup (and bounded wait when in_flight and room is full).
     for attempt in 0..=config.max_cache_wait_attempts {
-        let (status, raw) = send_api_raw::<()>(&http, Method::GET, &lookup_url, &config.api_key, None).await?;
+        let (status, raw) =
+            send_api_raw::<()>(&http, Method::GET, &lookup_url, &config.api_key, None).await?;
         if status == StatusCode::NOT_FOUND {
             break;
         }
@@ -276,7 +282,9 @@ pub async fn run_ticker_crowdsource_layer2(
             if lookup.status.eq_ignore_ascii_case("in_flight") && lookup.can_join_consensus {
                 break;
             }
-            if attempt >= config.max_cache_wait_attempts || started.elapsed() >= config.round_timeout {
+            if attempt >= config.max_cache_wait_attempts
+                || started.elapsed() >= config.round_timeout
+            {
                 bail!("timed out waiting for in-flight ticker report for {sym}");
             }
             let wait = bounded_poll_delay(lookup.retry_after_secs, config.max_wait_per_poll);
@@ -303,8 +311,14 @@ pub async fn run_ticker_crowdsource_layer2(
         cadence: cad.to_owned(),
         report_date: report_date.to_owned(),
     };
-    let (claim_status, claim_raw) =
-        send_api_raw(&http, Method::POST, &claim_url, &config.api_key, Some(&claim_body)).await?;
+    let (claim_status, claim_raw) = send_api_raw(
+        &http,
+        Method::POST,
+        &claim_url,
+        &config.api_key,
+        Some(&claim_body),
+    )
+    .await?;
     if claim_status == StatusCode::CONFLICT {
         let report = wait_for_cached_report(&http, &lookup_url, config, started, &sym).await?;
         return Ok(cache_hit_result(report));
@@ -404,8 +418,14 @@ pub async fn run_ticker_crowdsource_layer2(
     };
     assert_no_secret_leak(&submission, "ticker submission")?;
     let submit_url = format!("{base}/api/v1/reports/tickers/{sym_seg}/submissions");
-    let (sub_status, sub_raw) =
-        send_api_raw(&http, Method::POST, &submit_url, &config.api_key, Some(&submission)).await?;
+    let (sub_status, sub_raw) = send_api_raw(
+        &http,
+        Method::POST,
+        &submit_url,
+        &config.api_key,
+        Some(&submission),
+    )
+    .await?;
     if !sub_status.is_success() {
         bail!(
             "submit ticker report returned HTTP {}: {}",
@@ -537,9 +557,14 @@ pub async fn run_ticker_crowdsource_layer2(
             );
             assert_no_secret_leak(&merged, "consensus report")?;
             let contrib_url = format!("{base}/api/v1/reports/tickers/{sym_seg}/contribute");
-            let (c_status, c_raw) =
-                send_api_raw(&http, Method::POST, &contrib_url, &config.api_key, Some(&merged))
-                    .await?;
+            let (c_status, c_raw) = send_api_raw(
+                &http,
+                Method::POST,
+                &contrib_url,
+                &config.api_key,
+                Some(&merged),
+            )
+            .await?;
             if c_status == StatusCode::CONFLICT {
                 let report =
                     wait_for_cached_report(&http, &lookup_url, config, started, &sym).await?;
@@ -643,9 +668,15 @@ pub async fn poll_and_join_pending_consensus_rounds(
         .filter(|i| i.initiator_agent_id.as_deref().map(str::trim) != Some(agent_id))
         .take(config.max_pending_invitations.max(1))
     {
-        let res = run_ticker_crowdsource_layer2(config, &inv.symbol, &inv.cadence, &inv.report_date, backend)
-            .await
-            .map_err(|e| redact_secrets(&format!("{e:#}"), &[&config.api_key]));
+        let res = run_ticker_crowdsource_layer2(
+            config,
+            &inv.symbol,
+            &inv.cadence,
+            &inv.report_date,
+            backend,
+        )
+        .await
+        .map_err(|e| redact_secrets(&format!("{e:#}"), &[&config.api_key]));
         outcomes.push(PendingJoinOutcome {
             symbol: inv.symbol,
             cadence: inv.cadence,
@@ -706,7 +737,10 @@ impl fmt::Debug for TickerCrowdsourceConfig {
             .field("vanilla_crowdsource", &self.vanilla_crowdsource)
             .field("agent_id", &self.launch_spec.agent_id)
             .field("agent_room_url", &self.agent_room_url)
-            .field("agent_room_api_key", &self.agent_room_api_key.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "agent_room_api_key",
+                &self.agent_room_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("agent_room_id", &self.agent_room_id)
             .field("tlsn_prover_url", &self.tlsn_prover_url)
             .finish()
@@ -714,7 +748,12 @@ impl fmt::Debug for TickerCrowdsourceConfig {
 }
 
 fn first_non_empty<'a>(candidates: &[Option<&'a str>]) -> Option<&'a str> {
-    candidates.iter().copied().flatten().map(str::trim).find(|s| !s.is_empty())
+    candidates
+        .iter()
+        .copied()
+        .flatten()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
 }
 
 fn ct_eq_str(a: &str, b: &str) -> bool {
