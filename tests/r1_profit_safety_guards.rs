@@ -112,6 +112,8 @@ fn bracket_buy(cid: &str, sym: &str, qty: &str, limit: &str, tp: &str, sl: &str)
         take_profit_price: Some(fd(tp)),
         stop_loss_price: Some(fd(sl)),
         stop_loss_limit_price: None,
+        invalidation_reason: None,
+        reduce_only: false,
         rationale: "R1 test bracket".into(),
     }
 }
@@ -305,6 +307,8 @@ fn oco_sibling_dedup_prevents_phantom_short_and_call_encumbrance() {
         take_profit_price: None,
         stop_loss_price: None,
         stop_loss_limit_price: None,
+        invalidation_reason: None,
+        reduce_only: false,
         rationale: "Close AAPL".into(),
     };
     let eval = evaluate_order_batch_with_context(&policy, &snap, &spots, vec![sell_eq], &ctx);
@@ -368,6 +372,8 @@ fn buy_gross_leverage_stale_quote_future_skew_and_option_level_enforced() {
         take_profit_price: None,
         stop_loss_price: None,
         stop_loss_limit_price: None,
+        invalidation_reason: None,
+        reduce_only: false,
         rationale: "lev".into(),
     };
     assert_eq!(
@@ -450,6 +456,8 @@ fn buy_gross_leverage_stale_quote_future_skew_and_option_level_enforced() {
         take_profit_price: Some(fd("8")),
         stop_loss_price: None,
         stop_loss_limit_price: None,
+        invalidation_reason: None,
+        reduce_only: false,
         rationale: "L1".into(),
     };
     assert_eq!(
@@ -627,6 +635,8 @@ fn alpaca_oco_parent_none_and_oco_seen_max_prevent_phantom_invested_inflation() 
         take_profit_price: Some(fd("60")),
         stop_loss_price: Some(fd("45")),
         stop_loss_limit_price: None,
+        invalidation_reason: None,
+        reduce_only: false,
         rationale: "Buy NVDA inside cap".into(),
     };
 
@@ -736,6 +746,8 @@ fn risk_overrides_and_policy_fail_closed_on_zero_negative_and_nan() {
         take_profit_price: Some(fd("120")),
         stop_loss_price: Some(fd("95")),
         stop_loss_limit_price: None,
+        invalidation_reason: None,
+        reduce_only: false,
         rationale: "test".into(),
     };
 

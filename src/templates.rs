@@ -64,6 +64,8 @@ pub struct TemplateRiskProfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_reward_risk_ratio: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_discretionary_close_rr: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_trade_risk_pct_nav: Option<f64>,
     #[serde(default = "default_true_risk")]
     pub allow_extended_hours: bool,
@@ -94,6 +96,7 @@ impl Default for TemplateRiskProfile {
             allow_stop_market_orders: false,
             max_limit_collar_pct: 0.05,
             min_reward_risk_ratio: None,
+            min_discretionary_close_rr: None,
             max_trade_risk_pct_nav: None,
             allow_extended_hours: true,
             require_bracket_on_entry: true,
@@ -493,6 +496,13 @@ pub fn parse_template_markdown(raw: &str) -> Result<ParsedTemplate, TemplateErro
                         }
                         "min_reward_risk_ratio" => {
                             risk_profile.min_reward_risk_ratio = if is_null {
+                                None
+                            } else {
+                                Some(parse_yaml_f64(key, &val)?)
+                            };
+                        }
+                        "min_discretionary_close_rr" => {
+                            risk_profile.min_discretionary_close_rr = if is_null {
                                 None
                             } else {
                                 Some(parse_yaml_f64(key, &val)?)

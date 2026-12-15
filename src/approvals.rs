@@ -235,6 +235,13 @@ pub fn compute_intent_sha256(
                 .unwrap_or_default(),
         ));
     }
+    if order.invalidation_reason.is_some() || order.reduce_only {
+        canonical.push_str(&format!(
+            "|{}|{}",
+            order.invalidation_reason.as_deref().unwrap_or(""),
+            order.reduce_only,
+        ));
+    }
     let mut h = Sha256::new();
     h.update(canonical.as_bytes());
     hex::encode(h.finalize())
@@ -1505,6 +1512,8 @@ mod tests {
             take_profit_price: Some(fd("150")),
             stop_loss_price: Some(fd("112")),
             stop_loss_limit_price: None,
+            invalidation_reason: None,
+            reduce_only: false,
             rationale: "large live order".into(),
         }
     }

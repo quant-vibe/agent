@@ -85,6 +85,8 @@ fn make_eq_buy(cid: &str, sym: &str, qty: &str, px: &str) -> OrderIntent {
         take_profit_price: None,
         stop_loss_price: None,
         stop_loss_limit_price: None,
+        invalidation_reason: None,
+        reduce_only: false,
         rationale: format!("test buy {sym}"),
     }
 }
@@ -109,6 +111,8 @@ fn make_eq_sell(cid: &str, sym: &str, qty: &str, px: &str, intent: Option<Positi
         take_profit_price: None,
         stop_loss_price: None,
         stop_loss_limit_price: None,
+        invalidation_reason: None,
+        reduce_only: false,
         rationale: format!("test sell {sym}"),
     }
 }
@@ -148,6 +152,8 @@ fn make_opt_order(
             && intent != Some(PositionIntentKind::BuyToClose))
         .then(|| fd("0.50")),
         stop_loss_limit_price: None,
+        invalidation_reason: None,
+        reduce_only: false,
         rationale: format!("test option {occ}"),
     }
 }
@@ -1318,6 +1324,8 @@ async fn market_cycle_fetch_ground_truth_503_blocking_and_template_version_pinni
             take_profit_price: None,
             stop_loss_price: None,
             stop_loss_limit_price: None,
+            invalidation_reason: None,
+            reduce_only: false,
             rationale: "seed".into(),
         };
         broker.submit_order(&seed_buy, Some(fd(px))).await.unwrap();

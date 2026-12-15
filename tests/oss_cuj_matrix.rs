@@ -429,6 +429,8 @@ async fn cedar_upload_targets_retries_tlsn_and_state_locks_fail_closed() {
         take_profit_price: None,
         stop_loss_price: None,
         stop_loss_limit_price: None,
+        invalidation_reason: None,
+        reduce_only: false,
         rationale: "unpriced market check".to_string(),
     };
     assert!(authorize_broker_order(&cfg, &mkt, None, false, false, true).is_err());

@@ -1466,6 +1466,14 @@ struct RawOrderIntent {
     extended_hours: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_opt_string_lossy")]
     time_in_force: Option<String>,
+    #[serde(
+        default,
+        alias = "thesis_invalidation",
+        deserialize_with = "deserialize_opt_string_lossy"
+    )]
+    invalidation_reason: Option<String>,
+    #[serde(default)]
+    reduce_only: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_opt_string_lossy")]
     rationale: Option<String>,
 }
@@ -1719,6 +1727,11 @@ pub fn parse_adapter_decision_json(
             take_profit_price,
             stop_loss_price,
             stop_loss_limit_price,
+            invalidation_reason: raw_order
+                .invalidation_reason
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            reduce_only: raw_order.reduce_only.unwrap_or(false),
             rationale: raw_order.rationale.unwrap_or_default(),
         });
     }

@@ -19,6 +19,8 @@ use thiserror::Error;
 
 pub const DEFAULT_TEMPLATE_SLUG: &str = "system-long-term-player";
 pub const DEFAULT_INTERVAL_SECONDS: u64 = 900;
+pub const DEFAULT_CLOSED_INTERVAL_SECONDS: u64 = 1800;
+pub const DEFAULT_WEEKEND_INTERVAL_SECONDS: u64 = 3600;
 pub const DEFAULT_API_BASE_URL: &str = "https://api.quantvibe.app";
 pub const DEFAULT_MCP_BASE_URL: &str = "https://mcp.quantvibe.app";
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
@@ -34,6 +36,14 @@ pub const DEFAULT_AGENT_ROOM_DEADLINE_SECS: u64 = 120;
 
 fn default_exit_monitor_interval_secs() -> u64 {
     DEFAULT_EXIT_MONITOR_INTERVAL_SECS
+}
+
+fn default_closed_interval_seconds() -> u64 {
+    DEFAULT_CLOSED_INTERVAL_SECONDS
+}
+
+fn default_weekend_interval_seconds() -> u64 {
+    DEFAULT_WEEKEND_INTERVAL_SECONDS
 }
 
 fn default_agent_room_deadline_secs() -> u64 {
@@ -274,6 +284,8 @@ pub struct RiskOverrides {
     #[serde(default)]
     pub min_reward_risk_ratio: Option<f64>,
     #[serde(default)]
+    pub min_discretionary_close_rr: Option<f64>,
+    #[serde(default)]
     pub max_trade_risk_pct_nav: Option<f64>,
     pub max_order_notional_usd: Option<f64>,
     pub max_daily_drawdown_pct: Option<f64>,
@@ -327,6 +339,12 @@ pub struct AgentConfig {
     pub template_version: Option<String>,
     pub adapter: AdapterKind,
     pub interval_seconds: u64,
+    /// Optional daemon cycle interval outside 04:00–20:00 ET / holidays (`0` = disabled, uses `interval_seconds`).
+    #[serde(default = "default_closed_interval_seconds")]
+    pub closed_interval_seconds: u64,
+    /// Optional daemon cycle interval on Sat/Sun closed sessions (`0` = disabled, falls back to `closed_interval_seconds` / `interval_seconds`).
+    #[serde(default = "default_weekend_interval_seconds")]
+    pub weekend_interval_seconds: u64,
     pub execution_env: ExecutionEnv,
     pub api_base_url: String,
     pub mcp_base_url: String,
@@ -454,6 +472,8 @@ impl fmt::Debug for AgentConfig {
             .field("template_version", &self.template_version)
             .field("adapter", &self.adapter)
             .field("interval_seconds", &self.interval_seconds)
+            .field("closed_interval_seconds", &self.closed_interval_seconds)
+            .field("weekend_interval_seconds", &self.weekend_interval_seconds)
             .field("execution_env", &self.execution_env)
             .field("api_base_url", &self.api_base_url)
             .field("mcp_base_url", &self.mcp_base_url)
@@ -542,6 +562,8 @@ impl Default for AgentConfig {
             template_version: None,
             adapter: AdapterKind::OpenAiCompatible,
             interval_seconds: DEFAULT_INTERVAL_SECONDS,
+            closed_interval_seconds: DEFAULT_CLOSED_INTERVAL_SECONDS,
+            weekend_interval_seconds: DEFAULT_WEEKEND_INTERVAL_SECONDS,
             execution_env: ExecutionEnv::Paper,
             api_base_url: DEFAULT_API_BASE_URL.to_string(),
             mcp_base_url: DEFAULT_MCP_BASE_URL.to_string(),
@@ -676,6 +698,8 @@ impl AgentConfig {
                     })?;
                 }
                 "interval_seconds" => cfg.interval_seconds = value.expect_u64(&key)?,
+                "closed_interval_seconds" => cfg.closed_interval_seconds = value.expect_u64(&key)?,
+                "weekend_interval_seconds" => cfg.weekend_interval_seconds = value.expect_u64(&key)?,
                 "execution_env" => {
                     let raw_val = value.expect_scalar_string(&key)?;
                     cfg.execution_env = ExecutionEnv::parse(&raw_val).map_err(|reason| {
@@ -862,6 +886,12 @@ impl AgentConfig {
                 }
                 "max_limit_collar_pct" => {
                     cfg.risk_overrides.max_limit_collar_pct = Some(value.expect_f64(&key)?);
+                }
+                "min_reward_risk_ratio" => {
+                    cfg.risk_overrides.min_reward_risk_ratio = Some(value.expect_f64(&key)?);
+                }
+                "min_discretionary_close_rr" => {
+                    cfg.risk_overrides.min_discretionary_close_rr = Some(value.expect_f64(&key)?);
                 }
                 "max_order_notional_usd" => {
                     cfg.risk_overrides.max_order_notional_usd = Some(value.expect_f64(&key)?);
@@ -1072,6 +1102,22 @@ impl AgentConfig {
                 value: v,
                 reason: e.to_string(),
             })?;
+        }
+        if let Some(v) = non_empty_env(env, "QUANTVIBE_CLOSED_INTERVAL_SECONDS") {
+            self.closed_interval_seconds =
+                v.parse::<u64>().map_err(|e| ConfigError::InvalidField {
+                    field: "QUANTVIBE_CLOSED_INTERVAL_SECONDS".to_string(),
+                    value: v,
+                    reason: e.to_string(),
+                })?;
+        }
+        if let Some(v) = non_empty_env(env, "QUANTVIBE_WEEKEND_INTERVAL_SECONDS") {
+            self.weekend_interval_seconds =
+                v.parse::<u64>().map_err(|e| ConfigError::InvalidField {
+                    field: "QUANTVIBE_WEEKEND_INTERVAL_SECONDS".to_string(),
+                    value: v,
+                    reason: e.to_string(),
+                })?;
         }
         if let Some(v) = non_empty_env(env, "QUANTVIBE_EXECUTION_ENV") {
             self.execution_env =
@@ -1580,6 +1626,13 @@ impl AgentConfig {
             if !rr.is_finite() || rr <= 0.0 || rr > 20.0 {
                 return Err(ConfigError::Validation(format!(
                     "min_reward_risk_ratio must be within (0.0, 20.0], got {rr}"
+                )));
+            }
+        }
+        if let Some(d_rr) = self.risk_overrides.min_discretionary_close_rr {
+            if !d_rr.is_finite() || !(0.0..=20.0).contains(&d_rr) {
+                return Err(ConfigError::Validation(format!(
+                    "min_discretionary_close_rr must be within [0.0, 20.0], got {d_rr}"
                 )));
             }
         }

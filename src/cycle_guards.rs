@@ -4,13 +4,21 @@
 
 use crate::adapters::{AdapterDecision, OrderAdjustment};
 use crate::broker::OpenOrder;
+use crate::config::AgentConfig;
 use crate::decimal::FixedDecimal;
-use crate::permission::MarketSession;
-use crate::risk::{OrderIntent, OrderSide, OrderType, PositionIntentKind, PositionSnapshot};
-use crate::state::AgentRuntimeState;
+use crate::permission::{
+    infer_us_market_session_with_mode, is_xnys_trading_day, MarketSession, ScheduleMode,
+};
+use crate::risk::{
+    AccountSnapshot, OrderIntent, OrderSide, OrderType, PositionIntentKind, PositionSnapshot,
+};
+use crate::state::{AgentRuntimeState, PendingExitPlan};
 use crate::symbols::symbols_equal;
 use crate::wire::AutoTradeRunAnalysisProto;
+use chrono::{DateTime, Datelike, Days, NaiveTime, TimeZone, Utc, Weekday};
+use chrono_tz::America::New_York;
 use std::collections::{BTreeMap, HashSet};
+use std::time::Duration;
 
 /// Returns `true` when LLM cycle polling should be skipped because equities/options
 /// cannot trade in the active session and off-hours paper orders are disabled.
@@ -354,6 +362,290 @@ pub fn replace_request_is_empty(req: &crate::broker::ReplaceOrderRequest) -> boo
         && req.trail.is_none()
         && req.time_in_force.is_none()
         && req.client_order_id.is_none()
+}
+
+/// Deterministic micro-profit `sell_to_close` / closing payoff guard.
+///
+/// When `min_discretionary_close_rr > 0` and an existing position has an active resting
+/// stop-loss (`1R = |entry - sl| > 0`) AND strictly positive unrealized profit below
+/// `min_discretionary_close_rr * R`, rejects a discretionary close unless the order supplies a
+/// non-empty `invalidation_reason` or `reduce_only: true` (or is a stop/bracket/kill-switch/
+/// forced cap exit or non-positive unrealized PnL cut).
+#[allow(clippy::too_many_arguments)]
+pub fn validate_discretionary_close_payoff(
+    order: &OrderIntent,
+    snapshot: &AccountSnapshot,
+    spot_price: Option<FixedDecimal>,
+    open_orders: &[OpenOrder],
+    pending_exit_plans: &BTreeMap<String, PendingExitPlan>,
+    min_discretionary_close_rr: FixedDecimal,
+    kill_switch_active: bool,
+    force_exit_to_target: bool,
+) -> Result<(), String> {
+    if !min_discretionary_close_rr.is_positive()
+        || kill_switch_active
+        || force_exit_to_target
+        || order.reduce_only
+    {
+        return Ok(());
+    }
+    if order
+        .invalidation_reason
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return Ok(());
+    }
+    if matches!(order.order_type, OrderType::Stop | OrderType::StopLimit)
+        || matches!(
+            order.order_class,
+            Some(
+                crate::risk::OrderClass::Bracket
+                    | crate::risk::OrderClass::Oco
+                    | crate::risk::OrderClass::Oto
+            )
+        )
+    {
+        return Ok(());
+    }
+
+    let Some(pos) = snapshot
+        .positions
+        .iter()
+        .find(|p| symbols_equal(&p.symbol, &order.symbol) && !p.quantity.is_zero())
+    else {
+        return Ok(());
+    };
+
+    let is_short = pos.quantity.is_negative();
+    let abs_qty = pos.quantity.abs().unwrap_or(FixedDecimal::ZERO);
+    let is_closing = match order.side {
+        OrderSide::Sell => {
+            !is_short
+                && order.quantity <= abs_qty
+                && order.position_intent != Some(PositionIntentKind::SellToOpen)
+        }
+        OrderSide::Buy => {
+            is_short
+                && order.quantity <= abs_qty
+                && order.position_intent != Some(PositionIntentKind::BuyToOpen)
+        }
+    };
+    if !is_closing {
+        return Ok(());
+    }
+
+    if pos.unrealized_pnl.is_negative() {
+        return Ok(());
+    }
+
+    let close_side = if is_short {
+        OrderSide::Buy
+    } else {
+        OrderSide::Sell
+    };
+    let active_plan = pending_exit_plans
+        .values()
+        .filter(|p| symbols_equal(&p.symbol, &order.symbol) && !p.status.is_terminal())
+        .max_by(|a, b| a.updated_at_utc.cmp(&b.updated_at_utc));
+
+    let active_sl = open_orders
+        .iter()
+        .filter(|o| {
+            symbols_equal(&o.symbol, &order.symbol)
+                && o.side == close_side
+                && (matches!(o.order_type, OrderType::Stop | OrderType::StopLimit)
+                    || o.stop_price.is_some())
+        })
+        .find_map(|o| o.stop_price.filter(|p| p.is_positive()))
+        .or_else(|| active_plan.and_then(|p| p.stop_loss_price.filter(|s| s.is_positive())));
+
+    let Some(sl) = active_sl else {
+        return Ok(());
+    };
+
+    let Some(entry) = pos
+        .avg_cost
+        .is_positive()
+        .then_some(pos.avg_cost)
+        .or_else(|| active_plan.and_then(|p| p.entry_price.filter(|e| e.is_positive())))
+    else {
+        return Ok(());
+    };
+
+    let one_r = if is_short {
+        sl.checked_sub(entry).ok()
+    } else {
+        entry.checked_sub(sl).ok()
+    }
+    .filter(|r| r.is_positive());
+    let Some(one_r) = one_r else {
+        return Ok(());
+    };
+
+    let exit_px = order
+        .limit_price
+        .or(spot_price)
+        .unwrap_or(pos.mark_price);
+    if !exit_px.is_positive() {
+        return Ok(());
+    }
+
+    // If mark price already shows a loss (even when unrealized_pnl was left 0 in synthetic
+    // snapshots), never block an invalidation cut.
+    if pos.unrealized_pnl.is_zero() && pos.mark_price.is_positive() {
+        let mark_gain = if is_short {
+            entry.checked_sub(pos.mark_price).ok()
+        } else {
+            pos.mark_price.checked_sub(entry).ok()
+        };
+        if mark_gain.is_some_and(|g| !g.is_positive()) {
+            return Ok(());
+        }
+    }
+
+    let profit_per_unit = if is_short {
+        entry.checked_sub(exit_px).ok()
+    } else {
+        exit_px.checked_sub(entry).ok()
+    };
+    let Some(profit_per_unit) = profit_per_unit.filter(|g| g.is_positive()) else {
+        return Ok(());
+    };
+
+    if let Ok(realized_rr) = FixedDecimal::pct_ratio(profit_per_unit, one_r) {
+        if realized_rr < min_discretionary_close_rr {
+            return Err(format!(
+                "discretionary close on {} blocked: unrealized profit {profit_per_unit} ({realized_rr}R vs active stop {sl}, 1R={one_r}) is below min_discretionary_close_rr {min_discretionary_close_rr}; supply invalidation_reason or reduce_only=true to override",
+                order.symbol
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn is_tradeable_session_for_cycle(session: MarketSession, allow_extended_hours: bool) -> bool {
+    session.can_trade_equities() && (allow_extended_hours || session == MarketSession::Regular)
+}
+
+/// Computes the next US tradeable session open strictly after `now_utc` for `schedule_mode`.
+///
+/// Targets `09:30 ET` on trading days when `!allow_extended_hours`, `04:00 ET` in `Legacy16h`,
+/// and additionally overnight opens (`21:00 ET` for `Hours23_5`, `20:00 ET` for `Ats24_5` on
+/// days preceding a trading day, including Sunday evenings) when extended hours are allowed.
+pub fn next_session_open_utc(
+    now_utc: DateTime<Utc>,
+    schedule_mode: ScheduleMode,
+    allow_extended_hours: bool,
+) -> Option<DateTime<Utc>> {
+    let et = now_utc.with_timezone(&New_York);
+    for offset in 0..=10u64 {
+        let day = et.date_naive().checked_add_days(Days::new(offset))?;
+        let mut candidate_times = Vec::new();
+        if !allow_extended_hours {
+            if is_xnys_trading_day(day) {
+                candidate_times.push(NaiveTime::from_hms_opt(9, 30, 0)?);
+            }
+        } else {
+            if is_xnys_trading_day(day) {
+                candidate_times.push(NaiveTime::from_hms_opt(4, 0, 0)?);
+            }
+            if day.succ_opt().is_some_and(is_xnys_trading_day) {
+                match schedule_mode {
+                    ScheduleMode::Hours23_5 => {
+                        candidate_times.push(NaiveTime::from_hms_opt(21, 0, 0)?);
+                    }
+                    ScheduleMode::Ats24_5 => {
+                        candidate_times.push(NaiveTime::from_hms_opt(20, 0, 0)?);
+                    }
+                    ScheduleMode::Legacy16h => {}
+                }
+            }
+        }
+        candidate_times.sort_unstable();
+        for open_time in candidate_times {
+            let local_dt = day.and_time(open_time);
+            let open_et = New_York.from_local_datetime(&local_dt).earliest()?;
+            let open_utc = open_et.with_timezone(&Utc);
+            if open_utc > now_utc {
+                let open_session =
+                    infer_us_market_session_with_mode(open_utc, None, schedule_mode);
+                if is_tradeable_session_for_cycle(open_session, allow_extended_hours) {
+                    return Some(open_utc);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Pure session-aware cycle sleep duration calculation.
+///
+/// - During tradeable equity sessions under `schedule_mode` (`session.can_trade_equities()` and
+///   either `allow_extended_hours` or `MarketSession::Regular`), returns `interval_seconds.max(10)`.
+/// - Outside tradeable sessions (`MaintenanceBreak`, `Closed`, or non-RTH when
+///   `!allow_extended_hours`), applies `weekend_interval_seconds` on closed Sat/Sun sessions or
+///   `closed_interval_seconds` on breaks/holidays/legacy off-hours (`0` = disabled), and clamps
+///   the sleep at `next_session_open_utc` (`>= 1s`, zero tight spin loop).
+pub fn compute_session_aware_sleep_duration_at(
+    interval_seconds: u64,
+    closed_interval_seconds: u64,
+    weekend_interval_seconds: u64,
+    schedule_mode: ScheduleMode,
+    allow_extended_hours: bool,
+    now_utc: DateTime<Utc>,
+) -> Duration {
+    let base_secs = interval_seconds.max(10);
+    let session = infer_us_market_session_with_mode(now_utc, None, schedule_mode);
+    if is_tradeable_session_for_cycle(session, allow_extended_hours) {
+        return Duration::from_secs(base_secs);
+    }
+
+    let et = now_utc.with_timezone(&New_York);
+    let is_weekend =
+        session == MarketSession::Closed && matches!(et.weekday(), Weekday::Sat | Weekday::Sun);
+    let raw_secs = if is_weekend {
+        if weekend_interval_seconds > 0 {
+            weekend_interval_seconds
+        } else if closed_interval_seconds > 0 {
+            closed_interval_seconds
+        } else {
+            interval_seconds
+        }
+    } else if closed_interval_seconds > 0 {
+        closed_interval_seconds
+    } else {
+        interval_seconds
+    };
+
+    let mut sleep_secs = raw_secs.max(10);
+    if sleep_secs > base_secs {
+        if let Some(next_open) =
+            next_session_open_utc(now_utc, schedule_mode, allow_extended_hours)
+        {
+            let diff_ms = (next_open - now_utc).num_milliseconds().max(1) as u64;
+            let until_open = diff_ms.div_ceil(1000).max(1);
+            sleep_secs = sleep_secs.min(until_open);
+        }
+    }
+    Duration::from_secs(sleep_secs)
+}
+
+/// Resolves session-aware daemon sleep duration from an `AgentConfig` at `now_utc`.
+pub fn compute_session_aware_sleep_duration(
+    cfg: &AgentConfig,
+    now_utc: DateTime<Utc>,
+) -> Duration {
+    let allow_ext = cfg.risk_overrides.allow_extended_hours.unwrap_or(true);
+    compute_session_aware_sleep_duration_at(
+        cfg.interval_seconds,
+        cfg.closed_interval_seconds,
+        cfg.weekend_interval_seconds,
+        cfg.effective_schedule_mode(),
+        allow_ext,
+        now_utc,
+    )
 }
 
 #[cfg(test)]

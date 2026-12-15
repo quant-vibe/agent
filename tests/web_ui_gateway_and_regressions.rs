@@ -429,6 +429,8 @@ async fn brk_b_full_stack_canonicalization_alpaca_dexter_risk_engine_never_regre
                 take_profit_price: Some(fd("535.00")),
                 stop_loss_price: Some(fd("450.00")),
                 stop_loss_limit_price: None,
+                invalidation_reason: None,
+                reduce_only: false,
                 rationale: "Long-term Berkshire B entry".into(),
             }],
             run_analysis: AutoTradeRunAnalysisProto {
@@ -1430,6 +1432,8 @@ async fn trade_gateway_protobuf_end_to_end_and_brk_b_formatting() {
         take_profit_price: None,
         stop_loss_price: None,
         stop_loss_limit_price: None,
+        invalidation_reason: None,
+        reduce_only: false,
         rationale: "gateway proto buy".into(),
     };
     broker.validate_order_for_broker(&order, &snap).unwrap();
@@ -1606,6 +1610,8 @@ fn two_layer_broker_validation_catches_broker_specific_violations_additively() {
         take_profit_price: None,
         stop_loss_price: None,
         stop_loss_limit_price: None,
+        invalidation_reason: None,
+        reduce_only: false,
         rationale: "bad alpaca combo".into(),
     };
     assert!(alpaca
@@ -1678,6 +1684,8 @@ async fn web_ui_write_only_secrets_zero_leak_csrf_csp_and_strategy_control() {
                 take_profit_price: None,
                 stop_loss_price: None,
                 stop_loss_limit_price: None,
+                invalidation_reason: None,
+                reduce_only: false,
                 rationale: "pending review".into(),
             },
             fd("485"),
@@ -2306,6 +2314,8 @@ async fn two_layer_engine_enforces_common_layer_and_additive_broker_validation()
                 take_profit_price: Some(fd("450")),
                 stop_loss_price: Some(fd("375")),
                 stop_loss_limit_price: None,
+                invalidation_reason: None,
+                reduce_only: false,
                 rationale: "test broker layer".into(),
             }],
             run_analysis: AutoTradeRunAnalysisProto {
@@ -2391,6 +2401,8 @@ fn brk_b_permission_policy_restrictions_cannot_be_bypassed_by_dash_dot_alias() {
         take_profit_price: None,
         stop_loss_price: None,
         stop_loss_limit_price: None,
+        invalidation_reason: None,
+        reduce_only: false,
         rationale: "perm check".into(),
     };
     let brk_verdict = evaluate_permission(
@@ -3053,6 +3065,8 @@ async fn trade_gateway_multi_cycle_delayed_fill_preserves_ai_rationale_e2e() {
         take_profit_price: Some(fd("540")),
         stop_loss_price: Some(fd("450")),
         stop_loss_limit_price: None,
+        invalidation_reason: None,
+        reduce_only: false,
         rationale: "Gateway Protobuf BRK-B compounder entry at 25% MOS.".into(),
     };
     let adapter_c1 = GatewayScriptedAdapter {

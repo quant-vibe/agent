@@ -1091,6 +1091,8 @@ async fn handle_get_state(ctl: Arc<UiControlState>) -> Response<Full<Bytes>> {
         "alpaca_paper": cfg.alpaca_paper,
         "confirm_live_trading": cfg.confirm_live_trading,
         "interval_seconds": cfg.interval_seconds,
+        "closed_interval_seconds": cfg.closed_interval_seconds,
+        "weekend_interval_seconds": cfg.weekend_interval_seconds,
         "symbols": cfg.symbols,
         "benchmark_symbol": cfg.benchmark_symbol,
         "api_base_url": cfg.api_base_url,
@@ -2192,6 +2194,24 @@ async fn handle_update_config(
             );
         }
         ov.interval_seconds = Some(interval);
+    }
+    if let Some(closed_interval) = obj.get("closed_interval_seconds").and_then(Value::as_u64) {
+        if closed_interval > 86_400 {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "closed_interval_seconds must be <= 86400",
+            );
+        }
+        ov.closed_interval_seconds = Some(closed_interval);
+    }
+    if let Some(weekend_interval) = obj.get("weekend_interval_seconds").and_then(Value::as_u64) {
+        if weekend_interval > 86_400 {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "weekend_interval_seconds must be <= 86400",
+            );
+        }
+        ov.weekend_interval_seconds = Some(weekend_interval);
     }
     if let Some(syms) = obj.get("symbols").and_then(Value::as_array) {
         let mut clean = Vec::new();

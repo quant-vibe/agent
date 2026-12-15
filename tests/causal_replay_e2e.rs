@@ -793,7 +793,7 @@ fn replay_causal_t_plus_1_open_fill_limit_miss_stop_tp_and_option_unscored() {
         expiration: None, position_intent: Some(PositionIntentKind::BuyToOpen), extended_hours: false,
         time_in_force: Some("gtc".into()), order_class: Some(OrderClass::Bracket),
         take_profit_price: Some(fd(tp)), stop_loss_price: Some(fd(sl)),
-        stop_loss_limit_price: None, rationale: "test".into(),
+        stop_loss_limit_price: None, invalidation_reason: None, reduce_only: false, rationale: "test".into(),
     };
 
     let miss = score_accepted_order_causally(&buy_order("101.0", "95.0", "110.0"), "2026-06-01", &bars, 5);

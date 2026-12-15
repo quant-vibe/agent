@@ -110,6 +110,8 @@ fn make_bracket_buy(cid: &str, sym: &str, qty: &str, lim: &str, tp: &str, sl: &s
         take_profit_price: Some(fd(tp)),
         stop_loss_price: Some(fd(sl)),
         stop_loss_limit_price: None,
+        invalidation_reason: None,
+        reduce_only: false,
         rationale: "wash-sale test buy".into(),
     }
 }
@@ -134,6 +136,8 @@ fn make_long_call(cid: &str, occ: &str, qty: &str, lim: &str, tp: &str) -> Order
         take_profit_price: Some(fd(tp)),
         stop_loss_price: None,
         stop_loss_limit_price: None,
+        invalidation_reason: None,
+        reduce_only: false,
         rationale: "wash-sale test call".into(),
     }
 }
@@ -258,6 +262,8 @@ fn opposite_side_wash_trade_cross_guard_rejects_crossing_orders_always_on() {
         take_profit_price: None,
         stop_loss_price: None,
         stop_loss_limit_price: None,
+        invalidation_reason: None,
+        reduce_only: false,
         rationale: "closing sell crossing resting buy".into(),
     };
     let res_sell_cross =
@@ -344,6 +350,8 @@ fn irs_30_day_wash_sale_policy_block_warn_off_call_equivalence_profit_exempt_and
         take_profit_price: None,
         stop_loss_price: None,
         stop_loss_limit_price: None,
+        invalidation_reason: None,
+        reduce_only: false,
         rationale: "risk-reducing close".into(),
     };
 
@@ -1300,6 +1308,8 @@ async fn real_two_binary_e2e_gateway_and_agent_callbacks_replace_cross_guard_and
         take_profit_price: None,
         stop_loss_price: None,
         stop_loss_limit_price: None,
+        invalidation_reason: None,
+        reduce_only: false,
         rationale: "buy amd".into(),
     };
     broker
@@ -1326,6 +1336,8 @@ async fn real_two_binary_e2e_gateway_and_agent_callbacks_replace_cross_guard_and
         take_profit_price: None,
         stop_loss_price: None,
         stop_loss_limit_price: None,
+        invalidation_reason: None,
+        reduce_only: false,
         rationale: "close amd at loss".into(),
     };
     broker

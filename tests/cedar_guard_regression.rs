@@ -29,6 +29,8 @@ fn sample_intent(symbol: &str, qty: i64, limit: i64) -> OrderIntent {
         take_profit_price: None,
         stop_loss_price: None,
         stop_loss_limit_price: None,
+        invalidation_reason: None,
+        reduce_only: false,
         rationale: "regression test".to_string(),
     }
 }

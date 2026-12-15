@@ -33,6 +33,14 @@ pub struct DexterReport {
     pub missing_keys: Vec<String>,
 }
 
+impl DexterReport {
+    /// Returns `None` when no verifiable metrics were checked (`checked_count == 0`) rather
+    /// than reporting a vacuous `1.0` score, and `Some(grounding_score)` otherwise.
+    pub fn effective_grounding_score(&self) -> Option<f64> {
+        (self.checked_count > 0).then_some(self.grounding_score)
+    }
+}
+
 /// Computes percentage relative error between `cited` and `truth`.
 /// If `|truth| < 1e-12`, returns `0.0` iff `|cited| < 1e-12`, else `100.0`.
 pub fn relative_error_pct(cited: f64, truth: f64) -> f64 {
@@ -294,7 +302,7 @@ pub fn verify_grounding(
     }
 
     let grounding_score = if checked_count == 0 {
-        1.0
+        0.0
     } else {
         (passed_count as f64) / (checked_count as f64)
     };
@@ -600,10 +608,8 @@ pub fn verify_execution_grounding(
     }
 
     report.passed = report.mismatches.is_empty() && report.checked_count > 0;
-    report.grounding_score = if !report.passed && report.checked_count == 0 {
+    report.grounding_score = if report.checked_count == 0 {
         0.0
-    } else if report.checked_count == 0 {
-        1.0
     } else {
         (report.passed_count as f64) / ((report.checked_count + report.mismatches.len().saturating_sub(report.checked_count.saturating_sub(report.passed_count))) as f64)
     };

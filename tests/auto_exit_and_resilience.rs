@@ -491,6 +491,8 @@ async fn scenario_1_option_buy_with_target_price_arms_sell_to_close_via_monitor_
         take_profit_price: Some(fd("6.50")),
         stop_loss_price: Some(fd("2.40")),
         stop_loss_limit_price: None,
+        invalidation_reason: None,
+        reduce_only: false,
         rationale: "Short-term alpha call with explicit target exit".to_string(),
     };
 
@@ -873,6 +875,8 @@ async fn scenario_5_cancel_before_close_tp_filled_during_cancel_aborts_with_zero
         take_profit_price: None,
         stop_loss_price: None,
         stop_loss_limit_price: None,
+        invalidation_reason: None,
+        reduce_only: false,
         rationale: "Early close".into(),
     };
     let adapter = ScriptedAdapter {

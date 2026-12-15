@@ -3067,6 +3067,8 @@ pub fn build_permission_prompt_summary(
         take_profit_price: None,
         stop_loss_price: None,
         stop_loss_limit_price: None,
+        invalidation_reason: None,
+        reduce_only: false,
         rationale: String::new(),
     };
     let dummy_input = OrderPermissionInput {
@@ -4524,6 +4526,8 @@ mod tests {
             take_profit_price: None,
             stop_loss_price: None,
             stop_loss_limit_price: None,
+            invalidation_reason: None,
+            reduce_only: false,
             rationale: "test".into(),
         }
     }

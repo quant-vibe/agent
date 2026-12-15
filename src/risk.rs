@@ -276,7 +276,18 @@ pub struct OrderIntent {
     /// Optional broker-native stop-loss limit price (omitting uses a gap-safe stop leg).
     #[serde(default)]
     pub stop_loss_limit_price: Option<FixedDecimal>,
+    /// Optional thesis invalidation / catalyst justification allowing discretionary early closes
+    /// below `min_discretionary_close_rr * R`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalidation_reason: Option<String>,
+    /// Explicit risk-reduction / cap-trim flag (never blocked by the micro-profit close guard).
+    #[serde(default, skip_serializing_if = "is_false_bool")]
+    pub reduce_only: bool,
     pub rationale: String,
+}
+
+fn is_false_bool(v: &bool) -> bool {
+    !*v
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -355,6 +366,11 @@ pub struct RiskPolicy {
     /// Minimum required reward-to-risk ratio on bracketed opening entries and exit adjustments (default `0.50`).
     #[serde(default = "default_min_reward_risk_ratio")]
     pub min_reward_risk_ratio: FixedDecimal,
+    /// Minimum realized profit in units of `1R = |entry - stop_loss|` required before allowing a
+    /// discretionary `sell_to_close` without an explicit `invalidation_reason` or `reduce_only`
+    /// flag (`0.50` default; `0` = disabled).
+    #[serde(default = "default_min_discretionary_close_rr")]
+    pub min_discretionary_close_rr: FixedDecimal,
     /// Optional maximum single-trade stop-out risk as a fraction of equity NAV (`notional * stop_dist_pct <= cap * equity_nav`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_trade_risk_pct_nav: Option<FixedDecimal>,
@@ -365,6 +381,10 @@ fn default_max_option_spread_pct() -> FixedDecimal {
 }
 
 fn default_min_reward_risk_ratio() -> FixedDecimal {
+    FixedDecimal::from_str_exact("0.50").unwrap()
+}
+
+fn default_min_discretionary_close_rr() -> FixedDecimal {
     FixedDecimal::from_str_exact("0.50").unwrap()
 }
 
@@ -408,6 +428,7 @@ impl Default for RiskPolicy {
             block_entries_on_ground_truth_unavailable: None,
             regime_policy: RegimePolicy::default(),
             min_reward_risk_ratio: default_min_reward_risk_ratio(),
+            min_discretionary_close_rr: default_min_discretionary_close_rr(),
             max_trade_risk_pct_nav: None,
         }
     }
@@ -510,6 +531,20 @@ impl RiskPolicy {
             }
             None => default_min_reward_risk_ratio(),
         };
+        let min_discretionary_close_rr = match ov
+            .min_discretionary_close_rr
+            .or(tpl.min_discretionary_close_rr)
+        {
+            Some(v) => {
+                if !v.is_finite() || !(0.0..=20.0).contains(&v) {
+                    return Err(DecimalError::InvalidFormat(format!(
+                        "min_discretionary_close_rr must be within [0.0, 20.0], got {v}"
+                    )));
+                }
+                FixedDecimal::from_f64_checked(v)?
+            }
+            None => default_min_discretionary_close_rr(),
+        };
         let max_trade_risk_pct_nav = match ov.max_trade_risk_pct_nav.or(tpl.max_trade_risk_pct_nav)
         {
             Some(v) => {
@@ -573,6 +608,7 @@ impl RiskPolicy {
             block_entries_on_ground_truth_unavailable,
             regime_policy,
             min_reward_risk_ratio,
+            min_discretionary_close_rr,
             max_trade_risk_pct_nav,
         })
     }
@@ -5086,6 +5122,8 @@ mod tests {
             take_profit_price: Some(tp),
             stop_loss_price: Some(sl),
             stop_loss_limit_price: None,
+            invalidation_reason: None,
+            reduce_only: false,
             rationale: "test".into(),
         }
     }
@@ -5229,6 +5267,8 @@ mod tests {
             take_profit_price: Some(fd("20")),
             stop_loss_price: None,
             stop_loss_limit_price: None,
+            invalidation_reason: None,
+            reduce_only: false,
             rationale: "defined risk call".into(),
         };
 
@@ -5361,6 +5401,8 @@ mod tests {
             take_profit_price: None,
             stop_loss_price: None,
             stop_loss_limit_price: None,
+            invalidation_reason: None,
+            reduce_only: false,
             rationale: "short put".into(),
         };
 
@@ -5405,6 +5447,8 @@ mod tests {
             take_profit_price: None,
             stop_loss_price: None,
             stop_loss_limit_price: None,
+            invalidation_reason: None,
+            reduce_only: false,
             rationale: "short call".into(),
         };
         let e_naked = evaluate_order_batch_with_context(
@@ -5903,6 +5947,8 @@ mod tests {
             take_profit_price: Some(fd("7.50")),
             stop_loss_price: None,
             stop_loss_limit_price: None,
+            invalidation_reason: None,
+            reduce_only: false,
             rationale: "Option during overnight".into(),
         };
 
@@ -6167,6 +6213,8 @@ mod tests {
             take_profit_price: Some(fd(tp)),
             stop_loss_price: Some(fd(sl)),
             stop_loss_limit_price: None,
+            invalidation_reason: None,
+            reduce_only: false,
             rationale: "test option".into(),
         };
 
@@ -6874,6 +6922,8 @@ mod tests {
             take_profit_price: None,
             stop_loss_price: None,
             stop_loss_limit_price: None,
+            invalidation_reason: None,
+            reduce_only: false,
             rationale: "exit 0-DTE zero-bid option".into(),
         };
         let exit_policy = RiskPolicy {

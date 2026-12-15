@@ -656,6 +656,8 @@ fn sample_order(sym: &str, side: OrderSide, qty: &str, limit: &str) -> OrderInte
         take_profit_price: tp,
         stop_loss_price: sl,
         stop_loss_limit_price: None,
+        invalidation_reason: None,
+        reduce_only: false,
         rationale: "regression test order".into(),
     }
 }

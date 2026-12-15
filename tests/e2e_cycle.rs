@@ -1025,6 +1025,8 @@ impl DecisionAdapter for UngroundedAdapter {
                 take_profit_price: Some(FixedDecimal::from_str_exact("150.00").unwrap()),
                 stop_loss_price: Some(FixedDecimal::from_str_exact("112.50").unwrap()),
                 stop_loss_limit_price: None,
+                invalidation_reason: None,
+                reduce_only: false,
                 rationale: "hallucinated spot price".into(),
             }],
             run_analysis: AutoTradeRunAnalysisProto {
@@ -1951,6 +1953,8 @@ async fn alpaca_broker_mock_http_handles_filled_pending_rejected_occ_options_and
         take_profit_price: Some(FixedDecimal::from_str_exact("114.00").unwrap()),
         stop_loss_price: Some(FixedDecimal::from_str_exact("85.50").unwrap()),
         stop_loss_limit_price: None,
+        invalidation_reason: None,
+        reduce_only: false,
         rationale: "resting passive limit".into(),
     };
     let sub_pending = broker
@@ -2010,6 +2014,8 @@ async fn alpaca_broker_mock_http_handles_filled_pending_rejected_occ_options_and
                 take_profit_price: Some(FixedDecimal::from_str_exact("150.00").unwrap()),
                 stop_loss_price: Some(FixedDecimal::from_str_exact("112.50").unwrap()),
                 stop_loss_limit_price: None,
+                invalidation_reason: None,
+                reduce_only: false,
                 rationale: "mixed batch test".into(),
             };
             let mut cited = BTreeMap::new();
@@ -2112,6 +2118,8 @@ async fn dlp_blocks_secret_hidden_in_cited_metrics_before_any_post_or_broker_fil
                     take_profit_price: Some(FixedDecimal::from_str_exact("150.00").unwrap()),
                     stop_loss_price: Some(FixedDecimal::from_str_exact("112.50").unwrap()),
                     stop_loss_limit_price: None,
+                    invalidation_reason: None,
+                    reduce_only: false,
                     rationale: "clean rationale".into(),
                 }],
                 run_analysis: AutoTradeRunAnalysisProto {
@@ -2641,6 +2649,8 @@ async fn telemetry_cited_metrics_strips_accounting_fields_and_fetches_traded_sym
                     take_profit_price: Some(FixedDecimal::from_str_exact("150.00").unwrap()),
                     stop_loss_price: Some(FixedDecimal::from_str_exact("112.00").unwrap()),
                     stop_loss_limit_price: None,
+                    invalidation_reason: None,
+                    reduce_only: false,
                     rationale: "Tactical semiconductor momentum.".to_string(),
                 }],
                 run_analysis: AutoTradeRunAnalysisProto {
@@ -2994,6 +3004,8 @@ async fn bug2_regression_reconcile_open_orders_cancels_conflicting_40310000_and_
                         take_profit_price: None,
                         stop_loss_price: None,
                         stop_loss_limit_price: None,
+                        invalidation_reason: None,
+                        reduce_only: false,
                         rationale: "Reprice resting SHY sell closer to bid.".into(),
                     },
                     // 2. Identical resting order on SOXL (BUY 200 @ 125.00) -> MUST be skipped!
@@ -3016,6 +3028,8 @@ async fn bug2_regression_reconcile_open_orders_cancels_conflicting_40310000_and_
                         take_profit_price: None,
                         stop_loss_price: None,
                         stop_loss_limit_price: None,
+                        invalidation_reason: None,
+                        reduce_only: false,
                         rationale: "Cover SOXL short at identical limit.".into(),
                     },
                 ],
@@ -3147,6 +3161,8 @@ async fn bug2_regression_reconcile_open_orders_cancels_conflicting_40310000_and_
                     take_profit_price: Some(FixedDecimal::from_str_exact("90.00").unwrap()),
                     stop_loss_price: Some(FixedDecimal::from_str_exact("76.00").unwrap()),
                     stop_loss_limit_price: None,
+                    invalidation_reason: None,
+                    reduce_only: false,
                     rationale: "Flip SHY order side to BUY.".into(),
                 }],
                 run_analysis: AutoTradeRunAnalysisProto {
@@ -3461,6 +3477,8 @@ async fn p0_1_foreign_manual_stop_loss_is_never_cancelled_and_conflicts_fail_clo
                     take_profit_price: None,
                     stop_loss_price: None,
                     stop_loss_limit_price: None,
+                    invalidation_reason: None,
+                    reduce_only: false,
                     rationale: "trim AAPL".into(),
                 }],
                 run_analysis: AutoTradeRunAnalysisProto {
@@ -3566,6 +3584,8 @@ async fn p0_2_cancel_vs_fill_race_204_422_and_503_poll_all_fail_closed() {
                     take_profit_price: Some(FixedDecimal::from_str_exact("149.40").unwrap()),
                     stop_loss_price: Some(FixedDecimal::from_str_exact("112.05").unwrap()),
                     stop_loss_limit_price: None,
+                    invalidation_reason: None,
+                    reduce_only: false,
                     rationale: "reprice resting NVDA buy".into(),
                 }],
                 run_analysis: AutoTradeRunAnalysisProto {
@@ -3768,6 +3788,8 @@ async fn p0_6_dexter_blocks_empty_unknown_expired_and_nan_cited_metrics_e2e() {
                     take_profit_price: Some(FixedDecimal::from_str_exact("150.00").unwrap()),
                     stop_loss_price: Some(FixedDecimal::from_str_exact("112.50").unwrap()),
                     stop_loss_limit_price: None,
+                    invalidation_reason: None,
+                    reduce_only: false,
                     rationale: "test".into(),
                 }],
                 run_analysis: AutoTradeRunAnalysisProto {
@@ -3950,6 +3972,8 @@ async fn p0_9_p0_10_p0_11_live_account_health_clock_asset_preflight_and_kill_swi
                     take_profit_price: Some(FixedDecimal::from_str_exact("120.00").unwrap()),
                     stop_loss_price: Some(FixedDecimal::from_str_exact("90.00").unwrap()),
                     stop_loss_limit_price: None,
+                    invalidation_reason: None,
+                    reduce_only: false,
                     rationale: "Closed-clock Stage A preflight test.".to_string(),
                 }],
                 run_analysis: AutoTradeRunAnalysisProto {
@@ -4446,6 +4470,8 @@ async fn p1_1_p1_4_p1_5_p1_7_partial_fill_canceled_fill_dlp_40char_template_clam
         take_profit_price: Some(FixedDecimal::from_str_exact("150.00").unwrap()),
         stop_loss_price: Some(FixedDecimal::from_str_exact("112.50").unwrap()),
         stop_loss_limit_price: None,
+        invalidation_reason: None,
+        reduce_only: false,
         rationale: "partial test".into(),
     };
     let sub_part = broker.submit_order(&partial_order, None).await.unwrap();
@@ -4625,6 +4651,8 @@ async fn turbo_mode_off_limited_full_auto_demote_expiry_and_deny_e2e() {
                     take_profit_price: Some(FixedDecimal::from_str_exact("150.00").unwrap()),
                     stop_loss_price: Some(FixedDecimal::from_str_exact("112.50").unwrap()),
                     stop_loss_limit_price: None,
+                    invalidation_reason: None,
+                    reduce_only: false,
                     rationale: "Turbo test entry".into(),
                 }],
                 run_analysis: AutoTradeRunAnalysisProto {
@@ -4989,6 +5017,8 @@ async fn permission_feedback_bounded_adaptation_anti_smurfing_and_anti_convictio
                     take_profit_price: None,
                     stop_loss_price: None,
                     stop_loss_limit_price: None,
+                    invalidation_reason: None,
+                    reduce_only: false,
                     rationale: "Initial proposal".into(),
                 }
             } else {
@@ -5032,6 +5062,8 @@ async fn permission_feedback_bounded_adaptation_anti_smurfing_and_anti_convictio
                     take_profit_price: Some(FixedDecimal::from_str_exact("150.00").unwrap()),
                     stop_loss_price: Some(FixedDecimal::from_str_exact("112.50").unwrap()),
                     stop_loss_limit_price: None,
+                    invalidation_reason: None,
+                    reduce_only: false,
                     rationale: "Adapted within human $2,500 LIMIT cap".into(),
                 }
             };
@@ -5117,6 +5149,8 @@ async fn permission_feedback_bounded_adaptation_anti_smurfing_and_anti_convictio
                     take_profit_price: Some(FixedDecimal::from_str_exact("150.00").unwrap()),
                     stop_loss_price: Some(FixedDecimal::from_str_exact("112.50").unwrap()),
                     stop_loss_limit_price: None,
+                    invalidation_reason: None,
+                    reduce_only: false,
                     rationale: "Smurfing split order #2".into(),
                 }],
                 run_analysis: AutoTradeRunAnalysisProto {
@@ -5194,6 +5228,8 @@ async fn permission_feedback_bounded_adaptation_anti_smurfing_and_anti_convictio
                     take_profit_price: Some(FixedDecimal::from_str_exact("150.00").unwrap()),
                     stop_loss_price: Some(FixedDecimal::from_str_exact("112.50").unwrap()),
                     stop_loss_limit_price: None,
+                    invalidation_reason: None,
+                    reduce_only: false,
                     rationale: "Conviction gaming attempt".into(),
                 }],
                 run_analysis: AutoTradeRunAnalysisProto {
@@ -5284,6 +5320,8 @@ async fn permission_feedback_bounded_adaptation_anti_smurfing_and_anti_convictio
                     take_profit_price: Some(FixedDecimal::from_str_exact("150.00").unwrap()),
                     stop_loss_price: Some(FixedDecimal::from_str_exact("112.50").unwrap()),
                     stop_loss_limit_price: None,
+                    invalidation_reason: None,
+                    reduce_only: false,
                     rationale: "Biotech entry".into(),
                 }],
                 run_analysis: AutoTradeRunAnalysisProto {

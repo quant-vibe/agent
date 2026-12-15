@@ -573,6 +573,8 @@ impl DecisionAdapter for DeterministicAdapter {
                                                 take_profit_price: tp_px,
                                                 stop_loss_price: sl_px,
                                                 stop_loss_limit_price: None,
+                                                invalidation_reason: None,
+                                                reduce_only: false,
                                                 rationale: decision_reason.clone(),
                                             });
                                         } else {
@@ -665,6 +667,8 @@ impl DecisionAdapter for DeterministicAdapter {
                                         take_profit_price: None,
                                         stop_loss_price: None,
                                         stop_loss_limit_price: None,
+                                        invalidation_reason: None,
+                                        reduce_only: false,
                                         rationale: decision_reason.clone(),
                                     });
                                 } else {
