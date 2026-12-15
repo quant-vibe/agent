@@ -653,10 +653,16 @@ async fn replay_codex_adapter_strips_mcp_and_quantvibe_env_and_forwards_openai_b
         "run_analysis": { "summary": "Codex stand pat.", "regime": "bear_trend", "market_outlook": "neutral",
             "reviewed_investments": [], "key_metrics": [], "thinking_process": [] }
     });
+    let ndjson_line = json!({
+        "type": "item.completed",
+        "item": { "id": "msg_1", "type": "agent_message", "text": decision.to_string() }
+    });
+    let turn_line = json!({ "type": "turn.completed", "usage": { "input_tokens": 10, "output_tokens": 10 } });
     let script = format!(
-        "#!/bin/sh\n{{\n  echo \"ARGS:$*\"\n  echo \"OPENAI_BASE_URL=${{OPENAI_BASE_URL:-}}\"\n  echo \"OPENAI_API_KEY=${{OPENAI_API_KEY:-}}\"\n  echo \"QUANTVIBE_API_BASE_URL=${{QUANTVIBE_API_BASE_URL:-}}\"\n  echo \"QUANTVIBE_MCP_BASE_URL=${{QUANTVIBE_MCP_BASE_URL:-}}\"\n  echo \"QUANTVIBE_API_KEY=${{QUANTVIBE_API_KEY:-}}\"\n}} > \"{}\"\ncat >/dev/null\nprintf '%s\\n' '{}'\n",
+        "#!/bin/sh\n{{\n  echo \"ARGS:$*\"\n  echo \"OPENAI_BASE_URL=${{OPENAI_BASE_URL:-}}\"\n  echo \"OPENAI_API_KEY=${{OPENAI_API_KEY:-}}\"\n  echo \"QUANTVIBE_API_BASE_URL=${{QUANTVIBE_API_BASE_URL:-}}\"\n  echo \"QUANTVIBE_MCP_BASE_URL=${{QUANTVIBE_MCP_BASE_URL:-}}\"\n  echo \"QUANTVIBE_API_KEY=${{QUANTVIBE_API_KEY:-}}\"\n}} > \"{}\"\ncat >/dev/null\nprintf '%s\\n%s\\n' '{}' '{}'\n",
         capture_path.display(),
-        decision
+        ndjson_line,
+        turn_line
     );
     fs::write(&fake_codex, script).unwrap();
     fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755)).unwrap();

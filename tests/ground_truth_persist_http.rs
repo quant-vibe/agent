@@ -326,6 +326,8 @@ impl DecisionAdapter for CitedStandPatAdapter {
             tool_calls_count: 0,
             tool_names: Vec::new(),
             web_searches_count: 0,
+            task_id: None,
+            trajectory: Vec::new(),
         })
     }
     fn name(&self) -> &'static str {

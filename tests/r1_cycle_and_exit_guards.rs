@@ -576,6 +576,8 @@ impl DecisionAdapter for CountingAdapter {
             tool_calls_count: 0,
             tool_names: vec![],
             web_searches_count: 0,
+            task_id: None,
+            trajectory: Vec::new(),
         })
     }
 

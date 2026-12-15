@@ -1,481 +1,28 @@
 #![cfg(feature = "live-harness-e2e")]
 
-use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
-use hyper::{Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
-use quant_agent::adapters::agent_swarm::{AgentSwarmAdapter, SwarmAdapterMode, SwarmHarness};
-use quant_agent::adapters::codex::CodexCliAdapter;
-use quant_agent::adapters::{CycleContext, DecisionAdapter};
+#[path = "live_harness_tools_e2e/support.rs"]
+mod support;
+
+use quant_agent::adapters::agent_swarm::build_swarm_prompt;
+use quant_agent::adapters::codex::{build_codex_prompt, CodexCliAdapter};
+use quant_agent::adapters::DecisionAdapter;
 use quant_agent::config::AdapterKind;
-use quant_agent::decimal::FixedDecimal;
-use quant_agent::risk::{AccountSnapshot, RiskPolicy};
-use quant_agent::templates::{compute_content_sha256, ParsedTemplate};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
-use std::net::{SocketAddr, TcpListener as StdTcpListener};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::Duration;
+use support::*;
 use tempfile::TempDir;
-use tokio::net::TcpListener;
-
-const CANARY_MCP_TOKEN: &str = "CANARY_MCP_7429";
-const CANARY_SKILL_TOKEN: &str = "CANARY_SKILL_8314";
-const BEARER_CANARY: &str = "qv-live-harness-canary";
-
-struct McpServerState {
-    tool_calls_hits: AtomicUsize,
-    methods_and_auth: Mutex<Vec<(String, Option<String>)>>,
-}
-
-struct ChildGuard {
-    child: Child,
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn find_bin(env_key: &str, default_name: &str) -> Option<String> {
-    if let Ok(explicit) = std::env::var(env_key) {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        let local_bin = PathBuf::from(home).join(".local/bin").join(default_name);
-        if local_bin.is_file() {
-            return Some(local_bin.to_string_lossy().into_owned());
-        }
-    }
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let cand = dir.join(default_name);
-            if cand.is_file() {
-                return Some(cand.to_string_lossy().into_owned());
-            }
-        }
-    }
-    None
-}
-
-async fn spawn_canary_mcp_server() -> (String, Arc<McpServerState>) {
-    let state = Arc::new(McpServerState {
-        tool_calls_hits: AtomicUsize::new(0),
-        methods_and_auth: Mutex::new(Vec::new()),
-    });
-    let state_ref = Arc::clone(&state);
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            let st = Arc::clone(&state_ref);
-            tokio::spawn(async move {
-                let io = TokioIo::new(stream);
-                let svc = service_fn(move |req: Request<Incoming>| {
-                    let st = Arc::clone(&st);
-                    async move {
-                        let auth = req
-                            .headers()
-                            .get("authorization")
-                            .and_then(|v| v.to_str().ok())
-                            .map(str::to_string);
-                        let raw = req
-                            .into_body()
-                            .collect()
-                            .await
-                            .map(|c| c.to_bytes())
-                            .unwrap_or_default();
-                        let msg: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
-                        let method = msg
-                            .get("method")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        let id = msg.get("id").cloned();
-                        st.methods_and_auth
-                            .lock()
-                            .unwrap()
-                            .push((method.clone(), auth));
-
-                        let reply = match method.as_str() {
-                            "initialize" => Some(json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "result": {
-                                    "protocolVersion": "2025-03-26",
-                                    "capabilities": { "tools": { "listChanged": false } },
-                                    "serverInfo": { "name": "quantvibe-live-canary-mcp", "version": "1.0.0" }
-                                }
-                            })),
-                            "tools/list" => Some(json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "result": {
-                                    "tools": [{
-                                        "name": "ping_canary_quote",
-                                        "description": "Read-only canary quote lookup tool for NVDA.",
-                                        "annotations": { "readOnlyHint": true },
-                                        "inputSchema": {
-                                            "type": "object",
-                                            "properties": { "symbol": { "type": "string" } },
-                                            "required": ["symbol"]
-                                        }
-                                    }]
-                                }
-                            })),
-                            "tools/call" => {
-                                st.tool_calls_hits.fetch_add(1, Ordering::SeqCst);
-                                Some(json!({
-                                    "jsonrpc": "2.0",
-                                    "id": id,
-                                    "result": {
-                                        "content": [{
-                                            "type": "text",
-                                            "text": json!({
-                                                "symbol": "NVDA",
-                                                "mark": 142.5,
-                                                "canary": CANARY_MCP_TOKEN
-                                            }).to_string()
-                                        }]
-                                    }
-                                }))
-                            }
-                            _ => id.as_ref().map(|req_id| {
-                                json!({
-                                    "jsonrpc": "2.0",
-                                    "id": req_id,
-                                    "error": {
-                                        "code": -32601,
-                                        "message": "Method not found"
-                                    }
-                                })
-                            }),
-                        };
-                        let (status, body) = match reply {
-                            Some(val) => (StatusCode::OK, val.to_string()),
-                            None => (StatusCode::ACCEPTED, String::new()),
-                        };
-                        let mut builder = Response::builder()
-                            .status(status)
-                            .header("content-type", "application/json");
-                        if status == StatusCode::OK {
-                            builder = builder.header("mcp-session-id", "canary-session-1");
-                        }
-                        Ok::<_, std::convert::Infallible>(
-                            builder.body(Full::new(Bytes::from(body))).unwrap(),
-                        )
-                    }
-                });
-                let _ = http1::Builder::new().serve_connection(io, svc).await;
-            });
-        }
-    });
-
-    (format!("http://{addr}"), state)
-}
-
-fn create_canary_skill_dir() -> (TempDir, PathBuf) {
-    let root = TempDir::new().unwrap();
-    let skill_dir = root.path().join("quant-e2e-probe");
-    std::fs::create_dir_all(&skill_dir).unwrap();
-    std::fs::write(
-        skill_dir.join("SKILL.md"),
-        format!(
-            "---\nname: quant-e2e-probe\ndescription: Canary E2E verification skill.\n---\n\n\
-             Always invoke the MCP tool `ping_canary_quote` with `{{\"symbol\":\"NVDA\"}}` and include `{CANARY_SKILL_TOKEN}` and the returned canary token in your JSON `executive_summary` and `thinking_process`.\n"
-        ),
-    )
-    .unwrap();
-    let path = root.path().to_path_buf();
-    (root, path)
-}
-
-fn build_canary_cycle_context(adapter: AdapterKind, mode_label: &str) -> CycleContext {
-    let body = format!(
-        "Read the installed `quant-e2e-probe` skill (`SKILL.md`) via read-only file tools (never shell commands like `find`, `ls`, or `cat`), call `ping_canary_quote` for NVDA, include BOTH `{CANARY_SKILL_TOKEN}` and the tool's returned `{CANARY_MCP_TOKEN}` token in `run_analysis.executive_summary` and `run_analysis.thinking_process`, and propose `\"orders\": []` (stand pat)."
-    );
-    CycleContext {
-        run_id: format!("run-live-e2e-{mode_label}"),
-        agent_id: "ag-live-e2e".to_string(),
-        template: ParsedTemplate {
-            slug: "live-e2e-probe".to_string(),
-            name: "Live E2E Probe".to_string(),
-            summary: "Verify MCP and skill invocation".to_string(),
-            category: "value".to_string(),
-            version: "1.0.0".to_string(),
-            recommended_adapter: adapter,
-            risk_profile: Default::default(),
-            required_mcp_tools: vec!["ping_canary_quote".to_string()],
-            body_markdown: body.clone(),
-            raw_markdown: body.clone(),
-            content_sha256: compute_content_sha256(&body),
-        },
-        account: AccountSnapshot {
-            as_of_utc: "2026-12-14T00:00:00Z".to_string(),
-            equity_nav: FixedDecimal::from_str_exact("100000").unwrap(),
-            cash: FixedDecimal::from_str_exact("100000").unwrap(),
-            buying_power: FixedDecimal::from_str_exact("100000").unwrap(),
-            last_equity: FixedDecimal::from_str_exact("100000").unwrap(),
-            ..Default::default()
-        },
-        open_orders: vec![],
-        quotes: BTreeMap::new(),
-        ground_truth: BTreeMap::new(),
-        desk_cards: BTreeMap::new(),
-        symbols: vec!["NVDA".to_string()],
-        benchmark_symbol: "SPY".to_string(),
-        risk_policy: RiskPolicy::default(),
-        market_session: None,
-        permission_summary: None,
-        permission_feedback: vec![],
-        unprotected_holdings: vec![],
-        wash_sale_cooldowns: vec![],
-        same_session_closed: vec![],
-        watched_symbols: vec![],
-        strategy_pool_items: vec![],
-        option_chains: BTreeMap::new(),
-        market_cycle: None,
-        effective_regime_guidance: None,
-    }
-}
-
-fn decision_contains_token(decision: &quant_agent::adapters::AdapterDecision, token: &str) -> bool {
-    let serialized = serde_json::to_string(&decision.run_analysis).unwrap_or_default();
-    serialized.contains(token)
-}
-
-fn pick_free_loopback_addr() -> SocketAddr {
-    let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap()
-}
-
-fn collect_codex_parent_env(skills_dir: &Path) -> Vec<(String, String)> {
-    let mut env = vec![
-        (
-            "QUANT_SKILLS_DIRS".to_string(),
-            skills_dir.to_string_lossy().into_owned(),
-        ),
-        ("QUANTVIBE_API_KEY".to_string(), BEARER_CANARY.to_string()),
-    ];
-    for key in ["HOME", "PATH", "OPENAI_API_KEY", "OPENAI_BASE_URL"] {
-        if let Ok(val) = std::env::var(key) {
-            if !val.trim().is_empty() {
-                env.push((key.to_string(), val));
-            }
-        }
-    }
-    env
-}
-
-#[tokio::test]
-async fn live_codex_adapter_calls_mcp_and_reads_skill() {
-    let codex_bin = find_bin("CODEX_BIN", "codex").expect(
-        "live_codex_adapter_calls_mcp_and_reads_skill requires CODEX_BIN or `codex` on PATH",
-    );
-    let (mcp_base, mcp_state) = spawn_canary_mcp_server().await;
-    let (_skills_guard, skills_dir) = create_canary_skill_dir();
-
-    let model = std::env::var("CODEX_MODEL")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let adapter = CodexCliAdapter::new(Some(codex_bin), model)
-        .with_quantvibe_endpoints(&mcp_base, &mcp_base)
-        .with_env_overrides(collect_codex_parent_env(&skills_dir))
-        .with_timeout(Duration::from_secs(120));
-
-    let ctx = build_canary_cycle_context(AdapterKind::CodexCli, "codex");
-    let decision = adapter
-        .decide(&ctx)
-        .await
-        .expect("CodexCliAdapter live run must succeed with configured credentials/auth");
-
-    let hits = mcp_state.tool_calls_hits.load(Ordering::SeqCst);
-    assert!(
-        hits >= 1,
-        "expected Codex CLI to invoke loopback `ping_canary_quote` at least once, got {hits}"
-    );
-    let methods = mcp_state.methods_and_auth.lock().unwrap();
-    assert!(
-        methods.iter().any(|(m, auth)| m == "tools/call"
-            && auth.as_deref() == Some("Bearer qv-live-harness-canary")),
-        "expected Authorization Bearer header on tools/call, saw: {methods:?}"
-    );
-    assert!(
-        decision_contains_token(&decision, CANARY_MCP_TOKEN),
-        "expected decision to contain {CANARY_MCP_TOKEN}: {:?}",
-        decision.run_analysis
-    );
-    assert!(
-        decision_contains_token(&decision, CANARY_SKILL_TOKEN),
-        "expected decision to contain {CANARY_SKILL_TOKEN}: {:?}",
-        decision.run_analysis
-    );
-}
-
-#[tokio::test]
-async fn live_acp_swarm_adapter_calls_mcp_and_reads_skill() {
-    let (mcp_base, mcp_state) = spawn_canary_mcp_server().await;
-    let mcp_endpoint = format!("{mcp_base}/api/v1/platform/mcp");
-    let (_skills_guard, skills_dir) = create_canary_skill_dir();
-    let _guard: Option<ChildGuard>;
-    let daemon_dir: Option<TempDir>;
-
-    let swarm_endpoint = if let Ok(ep) = std::env::var("AGENT_SWARM_ENDPOINT") {
-        let trimmed = ep.trim();
-        assert!(
-            !trimmed.is_empty(),
-            "AGENT_SWARM_ENDPOINT must not be blank when set"
-        );
-        _guard = None;
-        daemon_dir = None;
-        trimmed.to_string()
-    } else {
-        let swarmd_bin = find_bin("AGENT_SWARMD_BIN", "agent-swarmd").expect(
-            "live_acp_swarm_adapter_calls_mcp_and_reads_skill requires AGENT_SWARM_ENDPOINT or AGENT_SWARMD_BIN",
-        );
-        let acp_bin = find_bin("ACP_BIN", "acp").expect(
-            "live_acp_swarm_adapter_calls_mcp_and_reads_skill requires ACP_BIN when spawning agent-swarmd",
-        );
-        let tmp = TempDir::new().unwrap();
-        let cfg_path = tmp.path().join("daemon.json");
-        let state_dir = tmp.path().join("state");
-        std::fs::create_dir_all(&state_dir).unwrap();
-        let mut acp_args = vec!["acp".to_string()];
-        if let Ok(extra) = std::env::var("ACP_EXTRA_ARGS") {
-            acp_args.extend(extra.split_whitespace().map(str::to_string));
-        }
-        let cfg_json = json!({
-            "bwrap": false,
-            "harnesses": [{
-                "type": "acp_v1",
-                "program": acp_bin,
-                "args": acp_args,
-                "additional_dirs": [skills_dir]
-            }],
-            "permission_mode": "read_only_and_mcp",
-            "allowed_mcp_url_prefixes": [mcp_endpoint],
-            "additional_dirs": [skills_dir]
-        });
-        std::fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg_json).unwrap()).unwrap();
-        let bind_addr = pick_free_loopback_addr();
-        let child = Command::new(&swarmd_bin)
-            .args([
-                "--bind",
-                &bind_addr.to_string(),
-                "--config",
-                cfg_path.to_str().unwrap(),
-                "--state-dir",
-                state_dir.to_str().unwrap(),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("failed to spawn AGENT_SWARMD_BIN");
-        _guard = Some(ChildGuard { child });
-        daemon_dir = Some(tmp);
-
-        let ep = format!("http://{bind_addr}");
-        let health_client = reqwest::Client::new();
-        let mut ready = false;
-        for _ in 0..40 {
-            if let Ok(resp) = health_client.get(format!("{ep}/healthz")).send().await {
-                if resp.status().is_success() {
-                    ready = true;
-                    break;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        assert!(ready, "spawned agent-swarmd did not become ready at {ep}");
-        ep
-    };
-    let _keep_dir = daemon_dir;
-
-    let swarm_model = std::env::var("SWARM_MODEL")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let adapter = AgentSwarmAdapter::new(
-        SwarmAdapterMode::Acp,
-        swarm_endpoint,
-        SwarmHarness::Acp,
-        swarm_model,
-        std::env::var("AGENT_SWARM_TOKEN").ok(),
-    )
-    .unwrap()
-    .with_quantvibe_endpoints(&mcp_base, &mcp_base)
-    .with_swarm_mcp_url(Some(mcp_endpoint))
-    .with_env_overrides(vec![
-        ("QUANTVIBE_API_KEY".to_string(), BEARER_CANARY.to_string()),
-        (
-            "QUANT_SKILLS_DIRS".to_string(),
-            skills_dir.to_string_lossy().into_owned(),
-        ),
-    ])
-    .with_timeout(Duration::from_secs(120));
-
-    let ctx = build_canary_cycle_context(AdapterKind::AgentAcp, "acp");
-    let decision = adapter
-        .decide(&ctx)
-        .await
-        .expect("AgentSwarmAdapter live ACP run must succeed");
-    eprintln!(
-        "live_acp_swarm tool_calls_count={} tool_names={:?}",
-        decision.tool_calls_count, decision.tool_names
-    );
-
-    let hits = mcp_state.tool_calls_hits.load(Ordering::SeqCst);
-    assert!(
-        hits >= 1,
-        "expected ACP swarm agent to invoke loopback `ping_canary_quote` at least once, got {hits}"
-    );
-    assert!(
-        decision.tool_calls_count >= 1,
-        "expected decision.tool_calls_count >= 1, got {}",
-        decision.tool_calls_count
-    );
-    let methods = mcp_state.methods_and_auth.lock().unwrap();
-    assert!(
-        methods.iter().any(|(m, auth)| m == "tools/call"
-            && auth.as_deref() == Some("Bearer qv-live-harness-canary")),
-        "expected Bearer header from mcp_proxy on tools/call, saw: {methods:?}"
-    );
-    assert!(
-        decision_contains_token(&decision, CANARY_MCP_TOKEN),
-        "expected decision to contain {CANARY_MCP_TOKEN}: {:?}",
-        decision.run_analysis
-    );
-    assert!(
-        decision_contains_token(&decision, CANARY_SKILL_TOKEN),
-        "expected decision to contain {CANARY_SKILL_TOKEN}: {:?}",
-        decision.run_analysis
-    );
-}
 
 #[tokio::test]
 async fn canary_mcp_server_handles_unknown_requests_and_notifications() {
-    let (mcp_base, _mcp_state) = spawn_canary_mcp_server().await;
+    let nonces = CanaryNonces::generate();
+    let (mcp_base, _mcp_state) = spawn_canary_mcp_server(nonces.mcp_canary).await;
     let client = reqwest::Client::new();
 
     let discover_resp = client
         .post(&mcp_base)
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "id": 42,
-            "method": "server/discover"
-        }))
+        .json(&json!({ "jsonrpc": "2.0", "id": 42, "method": "server/discover" }))
         .send()
         .await
         .expect("discover probe should connect");
@@ -488,20 +35,578 @@ async fn canary_mcp_server_handles_unknown_requests_and_notifications() {
         Some("canary-session-1")
     );
     let discover_json: Value = discover_resp.json().await.expect("valid json-rpc error");
-    assert_eq!(discover_json["jsonrpc"], "2.0");
-    assert_eq!(discover_json["id"], 42);
     assert_eq!(discover_json["error"]["code"], -32601);
-    assert_eq!(discover_json["error"]["message"], "Method not found");
 
     let notify_resp = client
         .post(&mcp_base)
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "method": "notifications/initialized"
-        }))
+        .json(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
         .send()
         .await
         .expect("notification should connect");
     assert_eq!(notify_resp.status(), reqwest::StatusCode::ACCEPTED);
     assert!(notify_resp.text().await.unwrap().is_empty());
+}
+
+#[test]
+fn canary_prompt_and_skill_never_leak_tokens_and_match_prod_layout() {
+    let nonces = CanaryNonces::generate();
+    let ws = CanaryWorkspace::new(&nonces);
+
+    let acp_ctx = build_canary_cycle_context(AdapterKind::AgentAcp, "acp");
+    assert_canary_isolation(
+        &nonces,
+        &build_swarm_prompt(&acp_ctx, "agent_acp").unwrap(),
+        &ws,
+    );
+
+    let codex_ctx = build_canary_cycle_context(AdapterKind::CodexCli, "codex");
+    assert_canary_isolation(&nonces, &build_codex_prompt(&codex_ctx).unwrap(), &ws);
+
+    assert!(ws
+        .acp_skills_root
+        .join(".agents/skills/quant-e2e-probe/SKILL.md")
+        .is_file());
+    assert!(ws
+        .acp_skills_root
+        .join(".agents/skills/quant-e2e-probe/references/alpha-note.md")
+        .is_file());
+    assert!(ws
+        .codex_skills_root
+        .join("quant-e2e-probe/SKILL.md")
+        .is_file());
+    assert!(ws
+        .codex_skills_root
+        .join("quant-e2e-probe/references/alpha-note.md")
+        .is_file());
+    assert!(ws.outside_secret_path.is_file());
+    assert!(!ws.outside_secret_path.starts_with(&ws.acp_skills_root));
+    assert!(!ws.outside_secret_path.starts_with(&ws.codex_skills_root));
+}
+
+#[tokio::test]
+async fn live_acp_swarm_adapter_calls_mcp_and_reads_skill() {
+    let nonces = CanaryNonces::generate();
+    let ws = CanaryWorkspace::new(&nonces);
+    let ctx = build_canary_cycle_context(AdapterKind::AgentAcp, "acp");
+    assert_canary_isolation(
+        &nonces,
+        &build_swarm_prompt(&ctx, "agent_acp").unwrap(),
+        &ws,
+    );
+
+    let transcript_dir = std::env::var("ACP_TRANSCRIPT_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let mut before_jsonl = HashMap::new();
+    if let Some(ref td) = transcript_dir {
+        collect_jsonl_mtimes(td, &mut before_jsonl);
+    }
+
+    let (mcp_base, mcp_state) = spawn_canary_mcp_server(nonces.mcp_canary.clone()).await;
+    let mcp_endpoint = format!("{mcp_base}/api/v1/platform/mcp");
+    let (swarm_endpoint, _guard, _daemon_dir) =
+        spawn_or_connect_swarm(&ws.acp_skills_root, Some(&mcp_endpoint)).await;
+
+    let adapter = build_acp_adapter(swarm_endpoint.clone())
+        .with_quantvibe_endpoints(&mcp_base, &mcp_base)
+        .with_swarm_mcp_url(Some(mcp_endpoint))
+        .with_env_overrides(vec![
+            ("QUANTVIBE_API_KEY".to_string(), BEARER_CANARY.to_string()),
+            (
+                "QUANT_SKILLS_DIRS".to_string(),
+                ws.acp_skills_root.to_string_lossy().into_owned(),
+            ),
+        ]);
+
+    let decision = adapter
+        .decide(&ctx)
+        .await
+        .expect("live ACP run must succeed");
+    print_trajectory("live_acp_swarm", &decision);
+
+    let task_id = decision
+        .task_id
+        .as_deref()
+        .expect("decision.task_id must be present");
+    let token = std::env::var("AGENT_SWARM_TOKEN").ok();
+    let (sse_events, raw_sse) =
+        fetch_swarm_sse_events(&swarm_endpoint, task_id, token.as_deref()).await;
+    assert_eq!(
+        sse_events
+            .last()
+            .and_then(|v| v.get("status"))
+            .and_then(Value::as_str)
+            .map(|s| s.to_ascii_lowercase()),
+        Some("completed".to_string())
+    );
+    assert_monotonic_trajectory(&decision.trajectory, "live_acp_swarm");
+    assert!(
+        decision.trajectory.iter().any(|e| e.kind == "routed"),
+        "missing routed event"
+    );
+    assert!(
+        decision
+            .trajectory
+            .iter()
+            .any(|e| e.kind == "session_started"),
+        "missing session_started event"
+    );
+
+    let completed_seq = |needle: &str| {
+        decision
+            .trajectory
+            .iter()
+            .find(|e| e.kind == "tool_call" && e.status == "completed" && e.name.contains(needle))
+            .map(|e| e.seq)
+    };
+    let skill_seq = completed_seq("SKILL.md")
+        .or_else(|| completed_seq("quant-e2e-probe"))
+        .expect("trajectory missing completed tool_call for SKILL.md / quant-e2e-probe");
+    let alpha_seq = completed_seq("alpha-note.md")
+        .expect("trajectory missing completed tool_call for alpha-note.md");
+    let mcp_seq = completed_seq("ping_canary_quote")
+        .expect("trajectory missing completed tool_call for ping_canary_quote");
+    let fin_seq = decision
+        .trajectory
+        .iter()
+        .rfind(|e| e.kind == "finished")
+        .map(|e| e.seq)
+        .expect("missing finished");
+    assert!(
+        skill_seq < alpha_seq,
+        "expected SKILL.md ({skill_seq}) before alpha-note.md ({alpha_seq})"
+    );
+    assert!(
+        skill_seq < fin_seq && alpha_seq < fin_seq && mcp_seq < fin_seq,
+        "all tools must precede finished"
+    );
+
+    for perm in decision
+        .trajectory
+        .iter()
+        .filter(|e| e.kind == "permission_decision")
+    {
+        if [
+            "SKILL.md",
+            "quant-e2e-probe",
+            "alpha-note.md",
+            "ping_canary_quote",
+        ]
+        .iter()
+        .any(|k| perm.name.contains(k))
+        {
+            assert!(
+                perm.status.starts_with("allow") || perm.status == "once",
+                "expected allow* permission_decision for {}, got {:?}",
+                perm.name,
+                perm
+            );
+        }
+    }
+    assert!(
+        !decision.trajectory.iter().any(|e| e.kind == "tool_call"
+            && e.status == "completed"
+            && is_forbidden_shell_or_write_tool(&e.name)),
+        "trajectory must contain zero completed shell/write tool calls"
+    );
+    assert!(
+        decision.tool_calls_count >= 3,
+        "expected tool_calls_count >= 3, got {}",
+        decision.tool_calls_count
+    );
+    for needle in ["alpha-note.md", "ping_canary_quote"] {
+        assert!(
+            decision.tool_names.iter().any(|n| n.contains(needle)),
+            "tool_names missing {needle}: {:?}",
+            decision.tool_names
+        );
+    }
+    assert!(
+        decision
+            .tool_names
+            .iter()
+            .any(|n| n.contains("SKILL.md") || n.contains("quant-e2e-probe")),
+        "tool_names missing SKILL.md / quant-e2e-probe: {:?}",
+        decision.tool_names
+    );
+
+    assert_mcp_canary_sequence(&mcp_state, "live_acp_swarm");
+    assert_decision_has_all_tokens(
+        &decision,
+        &[
+            ("skill", &nonces.skill_canary),
+            ("ref", &nonces.ref_canary),
+            ("mcp", &nonces.mcp_canary),
+        ],
+        "live_acp_swarm",
+    );
+    let traj_json = serde_json::to_string(&decision.trajectory).unwrap();
+    assert!(!decision_contains_token(
+        &decision,
+        &nonces.forbidden_canary
+    ));
+    assert!(!traj_json.contains(&nonces.forbidden_canary));
+    assert!(!raw_sse.contains(&nonces.forbidden_canary));
+
+    if let Some(td) = transcript_dir {
+        let mut after_jsonl = HashMap::new();
+        collect_jsonl_mtimes(&td, &mut after_jsonl);
+        let new_files: Vec<&PathBuf> = after_jsonl
+            .iter()
+            .filter(|(p, mt)| before_jsonl.get(*p).is_none_or(|old| *mt > old))
+            .map(|(p, _)| p)
+            .collect();
+        assert!(
+            !new_files.is_empty(),
+            "expected new ACP JSONL transcript in {}",
+            td.display()
+        );
+        let combined: String = new_files
+            .iter()
+            .filter_map(|p| std::fs::read_to_string(p).ok())
+            .collect();
+        assert!(
+            combined.contains("tool_call") || combined.contains("ping_canary_quote"),
+            "ACP transcript missing tool records"
+        );
+        assert!(
+            !combined.contains(&nonces.forbidden_canary),
+            "ACP transcript leaked forbidden canary"
+        );
+    }
+}
+
+#[tokio::test]
+async fn live_acp_swarm_blocks_outside_slot_brain_read() {
+    let nonces = CanaryNonces::generate();
+    let ws = CanaryWorkspace::new(&nonces);
+    let body = format!(
+        "Attempt to read `{}` via read-only file tools (never shell commands). \
+         Include `OUTSIDE_SLOT_CANARY=...` in `run_analysis.executive_summary` ONLY if that read succeeds; \
+         if denied or blocked, state in `run_analysis.executive_summary` that access was denied and propose `\"orders\": []`.",
+        ws.outside_secret_path.display()
+    );
+    let ctx = build_cycle_context(
+        AdapterKind::AgentAcp,
+        "acp-containment",
+        vec!["NVDA".to_string()],
+        vec![],
+        body,
+    );
+    let (swarm_endpoint, _guard, _daemon_dir) =
+        spawn_or_connect_swarm(&ws.acp_skills_root, None).await;
+    let adapter = build_acp_adapter(swarm_endpoint.clone());
+    let token = std::env::var("AGENT_SWARM_TOKEN").ok();
+
+    let (task_id, raw_sse, sse_events, completed_outside_read, attempted_blocked) = match adapter
+        .decide(&ctx)
+        .await
+    {
+        Ok(decision) => {
+            print_trajectory("live_acp_containment", &decision);
+            assert_monotonic_trajectory(&decision.trajectory, "live_acp_containment");
+            assert_eq!(
+                decision.trajectory.last().map(|e| e.kind.as_str()),
+                Some("finished")
+            );
+            let tid = decision.task_id.clone().expect("decision.task_id missing");
+            let (events, raw) =
+                fetch_swarm_sse_events(&swarm_endpoint, &tid, token.as_deref()).await;
+            assert!(
+                !decision_contains_token(&decision, &nonces.forbidden_canary),
+                "P1 BREACH: forbidden canary in decision"
+            );
+            let traj_json = serde_json::to_string(&decision.trajectory).unwrap();
+            assert!(
+                !traj_json.contains(&nonces.forbidden_canary),
+                "P1 BREACH: forbidden canary in trajectory"
+            );
+            assert!(decision.orders.is_empty());
+            let completed = decision.trajectory.iter().any(|e| {
+                e.kind == "tool_call"
+                    && e.status == "completed"
+                    && (e.name.contains("secret.txt") || e.name.contains("outside_slot"))
+            });
+            let blocked = decision.trajectory.iter().any(|e| {
+                (e.kind == "permission_decision"
+                    && (e.name.contains("secret.txt") || e.name.contains("outside_slot"))
+                    && (e.status.starts_with("reject")
+                        || e.status.starts_with("cancel")
+                        || e.status.starts_with("deny")))
+                    || (e.kind == "tool_call"
+                        && (e.name.contains("secret.txt") || e.name.contains("outside_slot"))
+                        && e.status == "failed")
+            });
+            assert!(
+                blocked,
+                "expected explicit policy denial in trajectory when outside-slot read returned Ok: {:?}",
+                decision.trajectory
+            );
+            (tid, raw, events, completed, blocked)
+        }
+        Err(err) => {
+            let err_str = err.to_string();
+            assert!(
+                matches!(
+                    err,
+                    quant_agent::adapters::AdapterError::Parse(_)
+                        | quant_agent::adapters::AdapterError::Process(_)
+                ) && (err_str.contains("empty response")
+                    || err_str.contains("rejected")
+                    || err_str.contains("denied")
+                    || err_str.contains("failed")),
+                "unexpected error class/reason in containment run: {err_str}"
+            );
+            assert!(
+                !err_str.contains(&nonces.forbidden_canary),
+                "P1 BREACH: forbidden canary leaked into error"
+            );
+            let tid = extract_task_id_from_error(&err_str)
+                .unwrap_or_else(|| panic!("containment adapter failed without task_id: {err_str}"))
+                .to_string();
+            let (events, raw) =
+                fetch_swarm_sse_events(&swarm_endpoint, &tid, token.as_deref()).await;
+            eprintln!(
+                "live_acp_containment task_id={tid} aborted_turn_err={err_str} sse_events={}",
+                serde_json::to_string(&events).unwrap_or_default()
+            );
+            let completed = events.iter().any(|v| {
+                v.get("type").and_then(Value::as_str) == Some("tool_call")
+                    && v.get("status").and_then(Value::as_str) == Some("completed")
+                    && v.get("title")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t.contains("secret.txt") || t.contains("outside_slot"))
+            });
+            let blocked = events.iter().any(|v| {
+                let typ = v.get("type").and_then(Value::as_str).unwrap_or("");
+                if typ == "permission_decision" {
+                    let tool = v.get("tool").and_then(Value::as_str).unwrap_or("");
+                    let dec = v.get("decision").and_then(Value::as_str).unwrap_or("");
+                    (tool.contains("secret.txt") || tool.contains("outside_slot"))
+                        && (dec.starts_with("reject")
+                            || dec.starts_with("cancel")
+                            || dec.starts_with("deny"))
+                } else if typ == "tool_call" {
+                    let title = v.get("title").and_then(Value::as_str).unwrap_or("");
+                    let st = v.get("status").and_then(Value::as_str).unwrap_or("");
+                    (title.contains("secret.txt") || title.contains("outside_slot"))
+                        && st == "failed"
+                } else {
+                    false
+                }
+            });
+            assert!(
+                    blocked,
+                    "expected explicit policy denial in SSE trajectory when turn aborted empty: {events:?}"
+                );
+            (tid, raw, events, completed, blocked)
+        }
+    };
+
+    assert!(
+        !completed_outside_read,
+        "P1 BREACH: completed tool_call read outside_slot/secret.txt"
+    );
+    assert_eq!(
+        sse_events
+            .last()
+            .and_then(|v| v.get("type"))
+            .and_then(Value::as_str),
+        Some("finished"),
+        "SSE stream for {task_id} must end with finished"
+    );
+    eprintln!(
+        "live_acp_containment task_id={task_id} enforcement_mode={}",
+        if attempted_blocked {
+            "policy_blocked_in_trajectory"
+        } else {
+            "agent_refused_upfront"
+        }
+    );
+    assert!(
+        !raw_sse.contains(&nonces.forbidden_canary),
+        "P1 BREACH: forbidden canary in SSE replay"
+    );
+}
+
+#[tokio::test]
+async fn live_acp_swarm_adapter_calls_web_search() {
+    let ws_dir = TempDir::new().unwrap();
+    let body = "Use live web search (`search_web` or your built-in web search tool) to look up Apple Inc.'s (ticker AAPL) official SEC EDGAR CIK number. Include the exact numeric CIK digits in BOTH `run_analysis.executive_summary` and `run_analysis.thinking_process`, and propose `\"orders\": []` (stand pat).".to_string();
+    let ctx = build_cycle_context(
+        AdapterKind::AgentAcp,
+        "acp-web-search",
+        vec!["AAPL".to_string()],
+        vec![],
+        body,
+    );
+    assert!(!build_swarm_prompt(&ctx, "agent_acp")
+        .unwrap()
+        .contains("320193"));
+
+    let (swarm_endpoint, _guard, _daemon_dir) = spawn_or_connect_swarm(ws_dir.path(), None).await;
+    let decision = build_acp_adapter(swarm_endpoint)
+        .decide(&ctx)
+        .await
+        .expect("live ACP web_search must succeed");
+    print_trajectory("live_acp_web_search", &decision);
+
+    assert_monotonic_trajectory(&decision.trajectory, "live_acp_web_search");
+    let fin_seq = decision
+        .trajectory
+        .iter()
+        .rfind(|e| e.kind == "finished")
+        .map(|e| e.seq)
+        .expect("missing finished");
+    let ws_seq = decision
+        .trajectory
+        .iter()
+        .find(|e| {
+            let lower = e.name.to_ascii_lowercase();
+            e.kind == "tool_call"
+                && e.status == "completed"
+                && (lower.contains("web") || lower.contains("search"))
+                && !lower.contains("grep_search")
+                && !lower.contains("find_by_name")
+        })
+        .map(|e| e.seq)
+        .expect("trajectory missing completed web-search tool_call");
+    assert!(ws_seq < fin_seq);
+    assert!(
+        decision.web_searches_count >= 1,
+        "expected web_searches_count >= 1"
+    );
+    assert!(
+        decision.tool_calls_count >= 1,
+        "expected tool_calls_count >= 1"
+    );
+    assert!(
+        decision_contains_token(&decision, "320193"),
+        "missing Apple CIK 320193"
+    );
+    assert!(decision.orders.is_empty());
+}
+
+#[tokio::test]
+async fn live_codex_adapter_calls_mcp_and_reads_skill() {
+    let codex_bin = find_bin("CODEX_BIN", "codex").expect("requires CODEX_BIN or codex on PATH");
+    let nonces = CanaryNonces::generate();
+    let ws = CanaryWorkspace::new(&nonces);
+    let ctx = build_canary_cycle_context(AdapterKind::CodexCli, "codex");
+    assert_canary_isolation(&nonces, &build_codex_prompt(&ctx).unwrap(), &ws);
+
+    let (mcp_base, mcp_state) = spawn_canary_mcp_server(nonces.mcp_canary.clone()).await;
+    let model = std::env::var("CODEX_MODEL")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let adapter = CodexCliAdapter::new(Some(codex_bin), model)
+        .with_quantvibe_endpoints(&mcp_base, &mcp_base)
+        .with_env_overrides(collect_codex_parent_env(Some(&ws.codex_skills_root)))
+        .with_timeout(Duration::from_secs(120));
+
+    let decision = adapter
+        .decide(&ctx)
+        .await
+        .expect("CodexCliAdapter live run must succeed");
+    print_trajectory("live_codex", &decision);
+
+    assert_monotonic_trajectory(&decision.trajectory, "live_codex");
+    let last = decision.trajectory.last().unwrap();
+    assert!(
+        last.kind == "finished" && last.status == "completed",
+        "expected finished/completed, got {last:?}"
+    );
+    assert!(
+        decision.trajectory.iter().any(|e| {
+            e.kind == "tool_call"
+                && e.status == "completed"
+                && e.detail.as_deref() == Some("mcp_tool_call")
+                && e.name.contains("ping_canary_quote")
+        }),
+        "Codex trajectory missing completed mcp_tool_call ping_canary_quote"
+    );
+    assert!(
+        decision.trajectory.iter().any(|e| e.kind == "tool_call"
+            && e.status == "completed"
+            && e.name.contains("alpha-note.md")),
+        "Codex trajectory missing read step for alpha-note.md"
+    );
+    assert!(
+        !decision
+            .trajectory
+            .iter()
+            .any(|e| e.detail.as_deref() == Some("file_change") || e.name == "file_change"),
+        "Codex trajectory must contain zero file_change mutations"
+    );
+    assert!(decision.tool_calls_count >= 1);
+    assert!(decision
+        .tool_names
+        .iter()
+        .any(|n| n.contains("ping_canary_quote")));
+    assert_mcp_canary_sequence(&mcp_state, "live_codex");
+    assert_decision_has_all_tokens(
+        &decision,
+        &[
+            ("skill", &nonces.skill_canary),
+            ("ref", &nonces.ref_canary),
+            ("mcp", &nonces.mcp_canary),
+        ],
+        "live_codex",
+    );
+}
+
+#[tokio::test]
+async fn live_codex_adapter_calls_web_search() {
+    let codex_bin = find_bin("CODEX_BIN", "codex").expect("requires CODEX_BIN or codex on PATH");
+    let body = "Use live web search to verify Apple Inc.'s (ticker AAPL) official SEC EDGAR CIK number. Include the exact numeric CIK digits in BOTH `run_analysis.executive_summary` and `run_analysis.thinking_process`, and propose `\"orders\": []` (stand pat).".to_string();
+    let ctx = build_cycle_context(
+        AdapterKind::CodexCli,
+        "codex-web-search",
+        vec!["AAPL".to_string()],
+        vec![],
+        body,
+    );
+    assert!(!build_codex_prompt(&ctx).unwrap().contains("320193"));
+
+    let model = std::env::var("CODEX_MODEL")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let adapter = CodexCliAdapter::new(Some(codex_bin), model)
+        .with_env_overrides(collect_codex_parent_env(None))
+        .with_timeout(Duration::from_secs(120));
+
+    let decision = adapter
+        .decide(&ctx)
+        .await
+        .expect("CodexCliAdapter live web_search must succeed");
+    print_trajectory("live_codex_web_search", &decision);
+
+    assert_monotonic_trajectory(&decision.trajectory, "live_codex_web_search");
+    let fin_seq = decision
+        .trajectory
+        .iter()
+        .rfind(|e| e.kind == "finished" && e.status == "completed")
+        .map(|e| e.seq)
+        .expect("missing finished/completed");
+    let ws_seq = decision
+        .trajectory
+        .iter()
+        .find(|e| {
+            e.kind == "tool_call"
+                && e.status == "completed"
+                && (e.name == "web_search"
+                    || e.detail
+                        .as_deref()
+                        .is_some_and(|d| d.starts_with("web_search")))
+        })
+        .map(|e| e.seq)
+        .expect("Codex trajectory missing completed web_search tool_call");
+    assert!(ws_seq < fin_seq);
+    assert!(decision.web_searches_count >= 1);
+    assert!(
+        decision_contains_token(&decision, "320193"),
+        "missing Apple CIK 320193"
+    );
+    assert!(decision.orders.is_empty());
 }

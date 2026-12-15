@@ -499,6 +499,43 @@ pub struct OrderAdjustment {
     pub rationale: String,
 }
 
+pub const MAX_TRAJECTORY_EVENTS: usize = 512;
+pub const MAX_TRAJECTORY_DETAIL_BYTES: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrajectoryEvent {
+    pub seq: u64,
+    pub kind: String,
+    pub name: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Truncates a string to at most `max_bytes` on a valid UTF-8 char boundary.
+pub(crate) fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return raw.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    raw[..end].to_string()
+}
+
+/// Sanitizes and bounds a single trajectory detail field using DLP redaction and `MAX_TRAJECTORY_DETAIL_BYTES`.
+pub(crate) fn sanitize_trajectory_detail(raw: &str, extra_secrets: &[&str]) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let redacted = crate::dlp::redact_secrets(trimmed, extra_secrets);
+    let collapsed: String = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    let bounded = truncate_utf8_bytes(collapsed.trim(), MAX_TRAJECTORY_DETAIL_BYTES);
+    (!bounded.is_empty()).then_some(bounded)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdapterDecision {
     pub orders: Vec<OrderIntent>,
@@ -513,6 +550,10 @@ pub struct AdapterDecision {
     pub tool_names: Vec<String>,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub web_searches_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trajectory: Vec<TrajectoryEvent>,
 }
 
 fn is_zero_u32(v: &u32) -> bool {
@@ -1778,12 +1819,25 @@ pub fn parse_adapter_decision_json(
         tool_calls_count: 0,
         tool_names: Vec::new(),
         web_searches_count: 0,
+        task_id: None,
+        trajectory: Vec::new(),
     })
 }
 
 /// Builds extra read-only research, skill, and broker-rule guidance appended ONLY when
 /// `allow_tools == true`, leaving no-tools prompt paths completely untouched.
 pub(crate) fn allow_tools_prompt_appendix(ctx: &CycleContext) -> String {
+    allow_tools_prompt_appendix_with_shell_readonly(ctx, false)
+}
+
+pub(crate) fn allow_tools_prompt_appendix_for_codex(ctx: &CycleContext) -> String {
+    allow_tools_prompt_appendix_with_shell_readonly(ctx, true)
+}
+
+fn allow_tools_prompt_appendix_with_shell_readonly(
+    ctx: &CycleContext,
+    allow_readonly_shell: bool,
+) -> String {
     let required_tools: Vec<&str> = ctx
         .template
         .required_mcp_tools
@@ -1799,10 +1853,15 @@ pub(crate) fn allow_tools_prompt_appendix(ctx: &CycleContext) -> String {
             required_tools.join("`, `")
         )
     };
+    let skill_read_guidance = if allow_readonly_shell {
+        "read relevant skill `SKILL.md` (and referenced files) under `$CODEX_HOME/skills` via read-only file inspection (e.g. `cat`/`sed`, never mutating commands)"
+    } else {
+        "read relevant skill `SKILL.md` files via read-only file-reading tools (never shell commands)"
+    };
     format!(
         "{required_tools_line}\
          \n- News fallback: if `get_latest_news(symbol)` returns `items: []` for a symbol with an active catalyst, earnings event, or notable price move, use `search_web` as a fallback to verify current news.\
-         \n- Skills: if `<skills>` entries are present, read relevant skill `SKILL.md` files via read-only file-reading tools (never shell commands).\
+         \n- Skills: if `<skills>` entries are present, {skill_read_guidance}.\
          \n- Broker opposite-side leg rule: Alpaca rejects new same-symbol `BUY` orders while an opposite-side `SELL STOP` or `SELL STOP_LIMIT` leg is resting (FINRA 5210), so do not propose doomed add-on buys against resting stops."
     )
 }
@@ -2606,7 +2665,11 @@ Note an illustrative trailing example:
 
         // Legacy Block serializes as "warn" and keeps advisory cooldown visible.
         ctx.risk_policy.wash_sale_policy = WashSalePolicy::Block;
-        assert_eq!(visible_wash_sale_cooldowns(ctx.risk_policy.wash_sale_policy, &ctx.wash_sale_cooldowns).len(), 1);
+        assert_eq!(
+            visible_wash_sale_cooldowns(ctx.risk_policy.wash_sale_policy, &ctx.wash_sale_cooldowns)
+                .len(),
+            1
+        );
         let policy_json = serde_json::to_string(&ctx.risk_policy).unwrap();
         assert!(policy_json.contains("\"wash_sale_policy\":\"warn\""));
         assert!(!policy_json.contains("\"wash_sale_policy\":\"block\""));
@@ -2621,7 +2684,8 @@ Note an illustrative trailing example:
         for prompt in [&swarm_block, &codex_block, &openai_sys] {
             assert!(prompt.contains("NEVER panic-sell an intact, bracket-protected position"));
             assert!(prompt.contains("multi-session horizons"));
-            assert!(prompt.contains("Leave existing thesis-intact, bracket-protected holdings untouched"));
+            assert!(prompt
+                .contains("Leave existing thesis-intact, bracket-protected holdings untouched"));
             assert!(prompt.contains("prefer attaching a resting GTC target/stop"));
             assert!(prompt.contains("Do NOT lower resting take-profit limits"));
             assert!(prompt.contains("`held`"));

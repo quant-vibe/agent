@@ -1353,6 +1353,8 @@ async fn market_cycle_fetch_ground_truth_503_blocking_and_template_version_pinni
             tool_calls_count: 0,
             tool_names: Vec::new(),
             web_searches_count: 0,
+            task_id: None,
+            trajectory: Vec::new(),
         },
         captured: Arc::clone(&captured_ok),
     };
@@ -1408,6 +1410,8 @@ async fn market_cycle_fetch_ground_truth_503_blocking_and_template_version_pinni
             tool_calls_count: 0,
             tool_names: Vec::new(),
             web_searches_count: 0,
+            task_id: None,
+            trajectory: Vec::new(),
         },
         captured: Arc::clone(&captured_503),
     };
@@ -1449,6 +1453,8 @@ async fn market_cycle_fetch_ground_truth_503_blocking_and_template_version_pinni
             tool_calls_count: 0,
             tool_names: Vec::new(),
             web_searches_count: 0,
+            task_id: None,
+            trajectory: Vec::new(),
         },
         captured: Arc::new(Mutex::new(None)),
     };

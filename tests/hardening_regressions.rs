@@ -703,6 +703,8 @@ impl DecisionAdapter for FixedOrdersAdapter {
             tool_calls_count: 0,
             tool_names: Vec::new(),
             web_searches_count: 0,
+            task_id: None,
+            trajectory: Vec::new(),
         })
     }
 
@@ -1794,6 +1796,8 @@ async fn p2_retry_unseen_symbol_null_spot_and_persistent_streak_auto_demote() {
                 tool_calls_count: 0,
                 tool_names: Vec::new(),
                 web_searches_count: 0,
+                task_id: None,
+                trajectory: Vec::new(),
             })
         }
         fn name(&self) -> &'static str {
@@ -1946,6 +1950,8 @@ async fn delayed_and_immediate_fills_preserve_ai_rationale_with_brk_b_parity_and
                 tool_calls_count: 0,
                 tool_names: Vec::new(),
                 web_searches_count: 0,
+                task_id: None,
+                trajectory: Vec::new(),
             })
         }
     }
@@ -2220,6 +2226,8 @@ async fn multi_partial_fill_no_telemetry_idempotency_and_stage_b_approval_ration
                 tool_calls_count: 0,
                 tool_names: Vec::new(),
                 web_searches_count: 0,
+                task_id: None,
+                trajectory: Vec::new(),
             })
         }
     }

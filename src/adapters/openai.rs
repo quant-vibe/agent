@@ -603,7 +603,7 @@ mod tests {
         assert!(is_reasoning_model("o3"));
         assert!(is_reasoning_model("o4-mini"));
         assert!(is_reasoning_model("gpt-5.4"));
-        assert!(is_reasoning_model("openai/gpt-6.2-sol"));
+        assert!(is_reasoning_model("openai/gpt-5"));
 
         assert_eq!(resolve_openai_timeout("gpt-4.1"), Duration::from_secs(90));
         assert_eq!(resolve_openai_timeout("gpt-5"), Duration::from_secs(180));

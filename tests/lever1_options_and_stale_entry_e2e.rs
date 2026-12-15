@@ -449,6 +449,8 @@ async fn e2e_discover_50_focus_watchlist_query_params_and_prompt_context() {
             tool_calls_count: 0,
             tool_names: Vec::new(),
             web_searches_count: 0,
+            task_id: None,
+            trajectory: Vec::new(),
         }),
     };
 
@@ -715,6 +717,8 @@ async fn e2e_options_prehydration_prompt_adapters_dexter_grounding_and_graceful_
                 tool_calls_count: 0,
                 tool_names: Vec::new(),
                 web_searches_count: 0,
+                task_id: None,
+                trajectory: Vec::new(),
             }
         }),
     };
@@ -836,6 +840,8 @@ async fn e2e_options_prehydration_prompt_adapters_dexter_grounding_and_graceful_
                 tool_calls_count: 0,
                 tool_names: Vec::new(),
                 web_searches_count: 0,
+                task_id: None,
+                trajectory: Vec::new(),
             }
         }),
     };
@@ -894,6 +900,8 @@ async fn e2e_options_prehydration_prompt_adapters_dexter_grounding_and_graceful_
                 tool_calls_count: 0,
                 tool_names: Vec::new(),
                 web_searches_count: 0,
+                task_id: None,
+                trajectory: Vec::new(),
             }
         }),
     };
@@ -1027,6 +1035,8 @@ async fn e2e_stage_a_buy_funds_cap_surfaces_binding_nmbp_and_enforces_insufficie
                 tool_calls_count: 0,
                 tool_names: Vec::new(),
                 web_searches_count: 0,
+                task_id: None,
+                trajectory: Vec::new(),
             }
         }),
     };
@@ -1102,6 +1112,8 @@ async fn e2e_stage_a_buy_funds_cap_surfaces_binding_nmbp_and_enforces_insufficie
                 tool_calls_count: 0,
                 tool_names: Vec::new(),
                 web_searches_count: 0,
+                task_id: None,
+                trajectory: Vec::new(),
             }
         }),
     };
@@ -1192,6 +1204,8 @@ async fn e2e_options_prehydration_402_records_subscription_warning_and_short_cir
             tool_calls_count: 0,
             tool_names: Vec::new(),
             web_searches_count: 0,
+            task_id: None,
+            trajectory: Vec::new(),
         }),
     };
 
@@ -1469,6 +1483,8 @@ async fn e2e_stale_opening_entry_limit_cleanup_cancels_stale_and_preserves_exits
             tool_calls_count: 0,
             tool_names: Vec::new(),
             web_searches_count: 0,
+            task_id: None,
+            trajectory: Vec::new(),
         }),
     };
 
@@ -1537,6 +1553,8 @@ async fn e2e_stale_opening_entry_limit_cleanup_cancels_stale_and_preserves_exits
                 tool_calls_count: 0,
                 tool_names: Vec::new(),
                 web_searches_count: 0,
+                task_id: None,
+                trajectory: Vec::new(),
             }
         }),
     };
