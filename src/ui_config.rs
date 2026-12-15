@@ -173,6 +173,10 @@ pub struct UiConfigOverrides {
     #[serde(default)]
     pub interval_seconds: Option<u64>,
     #[serde(default)]
+    pub closed_interval_seconds: Option<u64>,
+    #[serde(default)]
+    pub weekend_interval_seconds: Option<u64>,
+    #[serde(default)]
     pub symbols: Option<Vec<String>>,
     #[serde(default)]
     pub benchmark_symbol: Option<String>,
@@ -308,6 +312,12 @@ pub fn apply_ui_overrides(cfg: &mut AgentConfig, ov: &UiConfigOverrides) {
             cfg.interval_seconds = interval;
         }
     }
+    if let Some(closed_interval) = ov.closed_interval_seconds {
+        cfg.closed_interval_seconds = closed_interval;
+    }
+    if let Some(weekend_interval) = ov.weekend_interval_seconds {
+        cfg.weekend_interval_seconds = weekend_interval;
+    }
     if let Some(ref syms) = ov.symbols {
         let mut clean = Vec::new();
         for s in syms {
@@ -422,6 +432,9 @@ fn merge_risk_overrides(dst: &mut RiskOverrides, src: &RiskOverrides) {
     }
     if src.min_reward_risk_ratio.is_some() {
         dst.min_reward_risk_ratio = src.min_reward_risk_ratio;
+    }
+    if src.min_discretionary_close_rr.is_some() {
+        dst.min_discretionary_close_rr = src.min_discretionary_close_rr;
     }
     if src.max_trade_risk_pct_nav.is_some() {
         dst.max_trade_risk_pct_nav = src.max_trade_risk_pct_nav;

@@ -754,6 +754,17 @@ pub fn clamp_remote_risk_profile_with_env(
                 (None, None) => remote.min_reward_risk_ratio.map(|_| 0.50),
             }
         },
+        min_discretionary_close_rr: {
+            let valid_d = remote
+                .min_discretionary_close_rr
+                .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 20.0);
+            match (valid_d, baseline.min_discretionary_close_rr) {
+                (Some(r), Some(b)) => Some(r.max(b)),
+                (Some(r), None) => Some(r),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            }
+        },
         max_trade_risk_pct_nav: {
             let valid_risk = remote
                 .max_trade_risk_pct_nav
@@ -1242,6 +1253,7 @@ struct PipelineRuntime {
     wash_sale_history_unavailable: bool,
     funding_ledger: crate::state::FundingPerformanceLedger,
     cumulative_realized_pnl: FixedDecimal,
+    pending_exit_plans: BTreeMap<String, crate::state::PendingExitPlan>,
     now_override: Option<DateTime<Utc>>,
 }
 
@@ -2515,6 +2527,7 @@ pub async fn run_once_cycle(
         wash_sale_history_unavailable,
         funding_ledger: runtime_state.funding_ledger.clone(),
         cumulative_realized_pnl: runtime_state.cumulative_realized_pnl(),
+        pending_exit_plans: runtime_state.pending_exit_plans.clone(),
         now_override: effective_now_override,
     };
 
@@ -3377,7 +3390,25 @@ pub async fn run_once_cycle(
         filter_cited_metrics(&decision.cited_metrics, &packs_vec)
     };
     telemetry_cited_metrics.retain(|_, v| v.is_finite());
-    if telemetry_cited_metrics.is_empty() && orders_proposed == 0 && !packs_vec.is_empty() {
+    if !dexter_report.missing_keys.is_empty() {
+        let preview: Vec<&str> = dexter_report
+            .missing_keys
+            .iter()
+            .take(16)
+            .map(String::as_str)
+            .collect();
+        tracing::info!(
+            run_id = %run_id,
+            unverified_cited_count = dexter_report.missing_keys.len(),
+            unverified_cited_keys = ?preview,
+            "cited_metrics contained keys absent from local GroundTruthPacks"
+        );
+    }
+    if decision.cited_metrics.is_empty()
+        && telemetry_cited_metrics.is_empty()
+        && orders_proposed == 0
+        && !packs_vec.is_empty()
+    {
         telemetry_cited_metrics = build_stand_pat_baseline_cited_metrics(&packs_vec);
         if !telemetry_cited_metrics.is_empty() {
             dexter_report = verify_grounding(&telemetry_cited_metrics, &packs_vec);
@@ -4242,8 +4273,29 @@ async fn evaluate_decision_pipeline(
         decision.orders.clone(),
         &risk_ctx,
     );
-    let mut approved_orders = risk_eval.approved;
+    let mut approved_orders = Vec::with_capacity(risk_eval.approved.len());
     let mut rejected_orders = risk_eval.rejected;
+    for ord in risk_eval.approved {
+        let spot_px = spot_prices.get(&ord.symbol).copied();
+        if let Err(reason) = crate::cycle_guards::validate_discretionary_close_payoff(
+            &ord,
+            &pre_snapshot,
+            spot_px,
+            &open_orders,
+            &rt.pending_exit_plans,
+            risk_policy.min_discretionary_close_rr,
+            kill_switch_active,
+            risk_policy.force_exit_to_target,
+        ) {
+            rejected_orders.push(RejectedOrder {
+                order: ord,
+                code: "MICRO_PROFIT_CLOSE_BLOCKED".to_string(),
+                reason,
+            });
+        } else {
+            approved_orders.push(ord);
+        }
+    }
 
     // 6. P0-6 — Strict Local Dexter <= 1.0% Numerical Grounding Gate
     let packs_vec = ordered_ground_truth_packs(
@@ -8050,6 +8102,8 @@ mod tests {
             take_profit_price: None,
             stop_loss_price: None,
             stop_loss_limit_price: None,
+            invalidation_reason: None,
+            reduce_only: false,
             rationale: "test".into(),
         };
         let id1 = compute_agent_client_order_id("agent-live-1", "run-1", 0, &ord);
@@ -8086,6 +8140,7 @@ mod tests {
             auto_place_exit_orders: false,
             wash_sale_policy: crate::wash_sale::WashSalePolicy::Off,
             min_reward_risk_ratio: Some(0.1),
+            min_discretionary_close_rr: None,
             max_trade_risk_pct_nav: Some(0.5),
         };
         let clamped = clamp_remote_risk_profile(&loosened, &bundled.risk_profile);
@@ -8146,6 +8201,8 @@ mod tests {
             take_profit_price: None,
             stop_loss_price: None,
             stop_loss_limit_price: None,
+            invalidation_reason: None,
+            reduce_only: false,
             rationale: "  Explicit AI entry reason.  ".into(),
         };
         let mut analysis = AutoTradeRunAnalysisProto {
@@ -9231,6 +9288,8 @@ mod tests {
             time_in_force: Some("day".to_string()),
             extended_hours: false,
             position_intent: None,
+            invalidation_reason: None,
+            reduce_only: false,
             rationale: "close NVDA position".to_string(),
         }];
         let mut spot_prices = BTreeMap::new();
@@ -9371,6 +9430,8 @@ mod tests {
             take_profit_price: Some(fd("132")),
             stop_loss_price: Some(fd("82")),
             stop_loss_limit_price: None,
+            invalidation_reason: None,
+            reduce_only: false,
             rationale: "add on above stop".to_string(),
         };
         let spot_prices = BTreeMap::from([("BB".to_string(), fd("102"))]);

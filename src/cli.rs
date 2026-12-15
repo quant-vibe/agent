@@ -1148,7 +1148,6 @@ async fn run_daemon_loop(
         }
 
         let (cfg, overrides) = control.effective_config_and_overrides();
-        let sleep_dur = Duration::from_secs(cfg.interval_seconds.max(10));
 
         if overrides.paused {
             {
@@ -1222,7 +1221,10 @@ async fn run_daemon_loop(
                             fills = summary.fills_executed.len(),
                             delayed_fills = summary.delayed_fills_synced,
                             dexter_passed = summary.dexter_report.passed,
+                            dexter_checked_count = summary.dexter_report.checked_count,
+                            dexter_unverified_count = summary.dexter_report.missing_keys.len(),
                             grounding_score = summary.dexter_report.grounding_score,
+                            grounding_score_effective = ?summary.dexter_report.effective_grounding_score(),
                             tool_calls_count = summary.tool_calls_count,
                             tool_names = ?tool_names_preview,
                             web_searches_count = summary.web_searches_count,
@@ -1302,6 +1304,8 @@ async fn run_daemon_loop(
             break;
         }
 
+        let sleep_dur =
+            crate::cycle_guards::compute_session_aware_sleep_duration(&cfg, Utc::now());
         tokio::select! {
             _ = tokio::time::sleep(sleep_dur) => {}
             _ = control.run_now_notify.notified() => {

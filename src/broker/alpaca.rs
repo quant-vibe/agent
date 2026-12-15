@@ -2158,6 +2158,8 @@ mod tests {
                 take_profit_price: None,
                 stop_loss_price: None,
                 stop_loss_limit_price: None,
+                invalidation_reason: None,
+                reduce_only: false,
                 rationale: "test".to_string(),
             };
             let err = broker.validate_order_for_broker(&ord, &snap).unwrap_err();
@@ -2258,6 +2260,8 @@ mod tests {
             take_profit_price: None,
             stop_loss_price: None,
             stop_loss_limit_price: None,
+            invalidation_reason: None,
+            reduce_only: false,
             rationale: "blank cid regression".to_string(),
         };
 
@@ -2497,6 +2501,8 @@ mod tests {
             take_profit_price: None,
             stop_loss_price: None,
             stop_loss_limit_price: None,
+            invalidation_reason: None,
+            reduce_only: false,
             rationale: "short cover position intent".to_string(),
         };
         let _ = broker.submit_order(&ord, None).await.unwrap();

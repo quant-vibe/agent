@@ -213,6 +213,8 @@ fn bracket_buy(cid: &str, sym: &str, qty: &str, limit: &str, tp: &str, sl: &str)
         take_profit_price: Some(fd(tp)),
         stop_loss_price: Some(fd(sl)),
         stop_loss_limit_price: None,
+        invalidation_reason: None,
+        reduce_only: false,
         rationale: "R1 test bracket".into(),
     }
 }
@@ -780,6 +782,8 @@ fn oco_parent_child_sibling_bounds_preserve_and_replace_omits_unchanged_qty() {
         take_profit_price: Some(fd("132")),
         stop_loss_price: Some(fd("82")),
         stop_loss_limit_price: None,
+        invalidation_reason: None,
+        reduce_only: false,
         rationale: "Add on".into(),
     };
     assert!(should_preserve_agent_open_order(

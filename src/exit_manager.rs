@@ -476,6 +476,8 @@ pub fn build_exit_order_intent_for_side(
             take_profit_price: Some(q_tp),
             stop_loss_price,
             stop_loss_limit_price,
+            invalidation_reason: None,
+            reduce_only: false,
             rationale,
         });
     }
@@ -516,6 +518,8 @@ pub fn build_exit_order_intent_for_side(
                 take_profit_price: Some(q_tp),
                 stop_loss_price: Some(q_sl),
                 stop_loss_limit_price: q_sl_lim,
+                invalidation_reason: None,
+                reduce_only: false,
                 rationale,
             });
         }
@@ -551,6 +555,8 @@ pub fn build_exit_order_intent_for_side(
             take_profit_price: Some(q_tp),
             stop_loss_price,
             stop_loss_limit_price,
+            invalidation_reason: None,
+            reduce_only: false,
             rationale,
         });
     }
@@ -594,6 +600,8 @@ pub fn build_exit_order_intent_for_side(
             take_profit_price: None,
             stop_loss_price: Some(q_sl),
             stop_loss_limit_price: Some(q_sl_lim),
+            invalidation_reason: None,
+            reduce_only: false,
             rationale,
         });
     }
@@ -2039,6 +2047,8 @@ mod tests {
             take_profit_price: None,
             stop_loss_price: None,
             stop_loss_limit_price: None,
+            invalidation_reason: None,
+            reduce_only: false,
             rationale: "after-hours entry".to_string(),
         };
         broker

@@ -95,6 +95,8 @@ fn make_order(symbol: &str, side: OrderSide, qty: &str, px: &str) -> OrderIntent
         take_profit_price: None,
         stop_loss_price: None,
         stop_loss_limit_price: None,
+        invalidation_reason: None,
+        reduce_only: false,
         rationale: "test order".into(),
     }
 }
@@ -295,6 +297,8 @@ fn stage_a_enforces_mandatory_gtc_bracket_on_entry_geometry_collars_options_and_
         take_profit_price: None,
         stop_loss_price: None,
         stop_loss_limit_price: None,
+        invalidation_reason: None,
+        reduce_only: false,
         rationale: "defined-risk long call".into(),
     };
     let e_opt_missing_tp = evaluate_order_batch_with_context(
@@ -603,6 +607,8 @@ impl DecisionAdapter for StandaloneBracketAdapter {
                 take_profit_price: Some(fd("140")),
                 stop_loss_price: Some(fd("115")),
                 stop_loss_limit_price: None,
+                invalidation_reason: None,
+                reduce_only: false,
                 rationale: "Standalone broker-quoted GTC bracket entry.".into(),
             }],
             run_analysis: AutoTradeRunAnalysisProto {
