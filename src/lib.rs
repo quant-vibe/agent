@@ -12,6 +12,7 @@ pub mod dexter;
 pub mod dlp;
 pub mod engine;
 pub mod exit_manager;
+pub mod exit_oco_upgrade;
 pub mod mcp_server;
 pub mod mirror_evaluator;
 pub mod notify;

@@ -5551,13 +5551,13 @@ pub async fn execute_order_adjustments_with_policy(
                         && market_session.is_some_and(|ms| {
                             ms.overnight_tradable_by_symbol.get(&sym) == Some(&false)
                         });
-                    if market_closed
-                        || (is_extended_hours
-                            && (!allow_extended_hours
-                                || !intent.extended_hours
-                                || intent.order_type != OrderType::Limit
-                                || overnight_blocked))
-                    {
+                    if crate::exit_oco_upgrade::should_defer_exit_for_session(
+                        &intent,
+                        market_closed,
+                        is_extended_hours,
+                        allow_extended_hours,
+                        overnight_blocked,
+                    ) {
                         tracing::warn!(
                             symbol = %sym,
                             order_type = ?intent.order_type,

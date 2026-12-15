@@ -483,9 +483,9 @@ pub fn build_exit_order_intent_for_side(
     }
 
     // Equity / ETF exit selection:
-    // 1. Atomic broker-native OCO (`order_class=oco`, `gtc`, TP + SL) when supported,
-    //    regular trading hours, whole shares, and both TP & SL are defined.
-    if caps.supports_oco_orders && !is_extended_hours && whole_shares {
+    // 1. Atomic broker-native OCO (`order_class=oco`, `gtc`, `extended_hours=false`, TP + SL)
+    //    whenever supported, whole shares, and both TP & SL are defined (preserved in extended hours).
+    if caps.supports_oco_orders && whole_shares {
         if let (Some(tp), Some(sl)) = (take_profit_price, stop_loss_price) {
             let tp_tick = required_price_tick(asset_type, symbol, tp);
             let sl_tick = required_price_tick(asset_type, symbol, sl);
@@ -525,8 +525,8 @@ pub fn build_exit_order_intent_for_side(
         }
     }
 
-    // 2. Resting LIMIT at `take_profit_price` (non-OCO broker, extended hours,
-    //    fractional shares, or target-only plan); `stop_loss_price` stays recorded on `PendingExitPlan`.
+    // 2. Resting LIMIT at `take_profit_price` (non-OCO broker, fractional shares, or target-only
+    //    plan); `stop_loss_price` stays recorded on `PendingExitPlan`.
     if let Some(tp) = take_profit_price {
         let tp_tick = required_price_tick(asset_type, symbol, tp);
         let q_tp = quantize_to_tick(tp, tp_tick, !is_short);
@@ -1115,13 +1115,13 @@ impl ExitOrderManager {
                 .await
                 .ok()
                 .is_some_and(|spec| !spec.overnight_tradable);
-        if market_closed
-            || (is_extended_hours
-                && (!policy.allow_extended_hours
-                    || !exit_intent.extended_hours
-                    || exit_intent.order_type != OrderType::Limit
-                    || overnight_blocked))
-        {
+        if crate::exit_oco_upgrade::should_defer_exit_for_session(
+            &exit_intent,
+            market_closed,
+            is_extended_hours,
+            policy.allow_extended_hours,
+            overnight_blocked,
+        ) {
             tracing::warn!(
                 symbol = %symbol,
                 entry_order_id = %event.order_id,
@@ -1412,6 +1412,29 @@ impl ExitOrderManager {
             let (fresh_state, _quarantined) = state_store.load_or_quarantine();
 
             let covered_exit_qty = covered_exit_qty_deduped(open_orders, &sym, close_side);
+            if crate::exit_oco_upgrade::try_upgrade_tp_only_exit_to_oco(
+                broker,
+                state_store,
+                &fresh_state,
+                policy,
+                caps.as_ref(),
+                pos,
+                &sym,
+                entry_side,
+                close_side,
+                abs_qty,
+                covered_exit_qty,
+                open_orders,
+                market_closed,
+                is_extended_hours,
+                dry_run,
+                &mut outcome,
+            )
+            .await
+                != crate::exit_oco_upgrade::UpgradeOutcome::NotApplicable
+            {
+                continue;
+            }
             if covered_exit_qty >= abs_qty {
                 continue;
             }
@@ -1466,16 +1489,16 @@ impl ExitOrderManager {
                 continue;
             };
 
-            let ext_hours_ineligible = is_extended_hours
-                && (!policy.allow_extended_hours
-                    || !caps.as_ref().is_some_and(|c| c.supports_extended_hours)
-                    || pos.asset_type == AssetType::Option
-                    || plan.take_profit_price.is_none()
-                    || !uncovered_qty.is_whole_integer()
-                    || (market_session.is_some_and(|ms| ms.session == MarketSession::Overnight)
-                        && market_session.is_some_and(|ms| {
-                            ms.overnight_tradable_by_symbol.get(&sym) == Some(&false)
-                        })));
+            let ext_hours_ineligible = crate::exit_oco_upgrade::is_reconcile_plan_ext_hours_ineligible(
+                is_extended_hours,
+                policy.allow_extended_hours,
+                caps.as_ref(),
+                pos.asset_type,
+                uncovered_qty,
+                &plan,
+                market_session,
+                &sym,
+            );
             if !policy.auto_place_exit_orders || dry_run || market_closed || ext_hours_ineligible {
                 let reason = if is_extended_hours || market_closed {
                     "Recovered AI exit plan deferred (extended-hours / closed session — GTC stop/bracket arming resumes automatically at RTH open). HOLD intact position rather than panic-exiting into thin extended-hours spreads.".to_string()
@@ -1570,6 +1593,7 @@ impl ExitOrderManager {
                 continue;
             };
             if is_extended_hours
+                && !crate::exit_oco_upgrade::is_eligible_gtc_oco_exit(&exit_intent)
                 && (!exit_intent.extended_hours || exit_intent.order_type != OrderType::Limit)
             {
                 outcome.unprotected_holdings.push(UnprotectedHolding {
