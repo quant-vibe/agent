@@ -14,9 +14,11 @@
 //!   analysis + strictly monotonic trajectory via `POST .../complete`, both gated by local DLP.
 
 use crate::adapters::openai::validate_openai_base_url;
+use crate::adapters::openai_sdk::{
+    execute_chat_completion_via_sdk, validate_api_key_header, SdkCallError,
+};
 use crate::cli::{Cli, Commands};
 use crate::config::{load_effective_config, AdapterKind, AgentConfig};
-use crate::dlp::redact_secrets;
 use crate::quantvibe_client::{
     AnalysisCompleteRequest, AnalysisCompleteResponse, AnalysisStreamChunkRequest,
     AnalysisTaskEnvelope, AnalysisTrajectory, AnalysisTrajectoryStep, QuantVibeClient,
@@ -25,8 +27,7 @@ use crate::secrets::{resolve_secret_or_env, SecretKeyName};
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -312,7 +313,7 @@ pub struct OpenAiAnalysisExecutor {
     base_url: String,
     model: String,
     api_key: String,
-    http: reqwest::Client,
+    timeout: Duration,
 }
 
 impl OpenAiAnalysisExecutor {
@@ -329,36 +330,15 @@ impl OpenAiAnalysisExecutor {
         if model.is_empty() {
             return Err(anyhow!("openai_model is required for OpenAiAnalysisExecutor"));
         }
-        if api_key.is_empty() {
-            return Err(anyhow!("API key is required for OpenAiAnalysisExecutor"));
-        }
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(120))
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent(format!("quant-agent/{}", env!("CARGO_PKG_VERSION")))
-            .build()?;
+        let api_key = validate_api_key_header(&api_key)
+            .map_err(|e| anyhow!("invalid API key for OpenAiAnalysisExecutor: {e}"))?;
         Ok(Self {
             base_url: base,
             model,
             api_key,
-            http,
+            timeout: Duration::from_secs(120),
         })
     }
-}
-
-#[derive(Debug, Serialize)]
-struct ChatMsg<'a> {
-    role: &'static str,
-    content: &'a str,
-}
-
-#[derive(Debug, Serialize)]
-struct ChatReq<'a> {
-    model: &'a str,
-    temperature: f64,
-    response_format: Value,
-    messages: Vec<ChatMsg<'a>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -397,51 +377,33 @@ impl AnalysisExecutor for OpenAiAnalysisExecutor {
         task: &AnalysisTaskEnvelope,
         chunk_tx: mpsc::Sender<String>,
     ) -> Result<ExecutedAnalysis> {
-        let req_body = ChatReq {
-            model: &self.model,
-            temperature: 0.15,
-            response_format: json!({ "type": "json_object" }),
-            messages: vec![
-                ChatMsg {
-                    role: "system",
-                    content: &task.system_prompt,
-                },
-                ChatMsg {
-                    role: "user",
-                    content: &task.user_prompt,
-                },
-            ],
-        };
+        let req_body = json!({
+            "model": self.model,
+            "temperature": 0.15,
+            "response_format": { "type": "json_object" },
+            "messages": [
+                { "role": "system", "content": task.system_prompt },
+                { "role": "user", "content": task.user_prompt }
+            ]
+        });
 
-        let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        let mut auth = HeaderValue::from_str(&format!("Bearer {}", self.api_key))
-            .context("invalid authorization header")?;
-        auth.set_sensitive(true);
-        headers.insert(AUTHORIZATION, auth);
-
-        let url = format!("{}/chat/completions", self.base_url);
-        let resp = self
-            .http
-            .post(&url)
-            .headers(headers)
-            .json(&req_body)
-            .send()
-            .await
-            .map_err(|e| anyhow!("LLM adapter request failed: {}", e.without_url()))?;
-
-        let status = resp.status();
-        let body_text = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(anyhow!(
-                "LLM adapter returned HTTP {}: {}",
-                status.as_u16(),
-                redact_secrets(&body_text, &[&self.api_key])
-            ));
-        }
+        let resp_val = execute_chat_completion_via_sdk(
+            &self.base_url,
+            &self.api_key,
+            self.timeout,
+            &req_body,
+        )
+        .await
+        .map_err(|err| match err {
+            SdkCallError::HttpStatus { status, body } => {
+                anyhow!("LLM adapter returned HTTP {status}: {body}")
+            }
+            SdkCallError::Parse(msg) => anyhow!("failed parsing LLM chat completion JSON: {msg}"),
+            other => anyhow!("LLM adapter request failed: {other}"),
+        })?;
 
         let parsed: ChatResp =
-            serde_json::from_str(&body_text).context("failed parsing LLM chat completion JSON")?;
+            serde_json::from_value(resp_val).context("failed parsing LLM chat completion JSON")?;
         let first = parsed
             .choices
             .into_iter()

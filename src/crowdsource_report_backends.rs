@@ -1,14 +1,13 @@
 //! Wire payloads and independent ticker research backends for Layer 2 crowdsourcing.
 
-use crate::crowdsource_report::build_http_client;
+use crate::adapters::openai_sdk::{
+    execute_chat_completion_via_sdk, validate_api_key_header, SdkCallError,
+};
 use crate::crowdsource_report::guard::is_test_loopback_http;
 use crate::crowdsource_report::{AttestationEnvelope, Layer2TickerReportResult};
-use crate::dlp::redact_secrets;
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use prost::Message;
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
-use reqwest::Client;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -535,7 +534,7 @@ pub struct OpenAiVanillaBackend {
     base_url: String,
     model: String,
     api_key: String,
-    http: Client,
+    timeout: Duration,
 }
 
 impl OpenAiVanillaBackend {
@@ -557,14 +556,13 @@ impl OpenAiVanillaBackend {
         if model.is_empty() {
             bail!("model_id must not be empty");
         }
-        if api_key.is_empty() {
-            bail!("provider API key must not be empty");
-        }
+        let api_key = validate_api_key_header(&api_key)
+            .map_err(|_| anyhow!("provider API key must not be empty or invalid"))?;
         Ok(Self {
             base_url,
             model,
             api_key,
-            http: build_http_client(Duration::from_secs(120))?,
+            timeout: Duration::from_secs(120),
         })
     }
 }
@@ -581,32 +579,20 @@ impl TickerResearchBackend for OpenAiVanillaBackend {
                 { "role": "user", "content": input.ground_truth_pack_json }
             ]
         });
-        let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        let mut auth = HeaderValue::from_str(&format!("Bearer {}", self.api_key))
-            .context("invalid provider Authorization header")?;
-        auth.set_sensitive(true);
-        headers.insert(AUTHORIZATION, auth);
-
-        let url = format!("{}/chat/completions", self.base_url);
-        let resp = self
-            .http
-            .post(&url)
-            .headers(headers)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| anyhow!("vanilla LLM request failed: {}", e.without_url()))?;
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            bail!(
-                "vanilla LLM returned HTTP {}: {}",
-                status.as_u16(),
-                redact_secrets(&body, &[&self.api_key])
-            );
-        }
-        let parsed: Value = serde_json::from_str(&body).context("invalid LLM JSON response")?;
+        let parsed = execute_chat_completion_via_sdk(
+            &self.base_url,
+            &self.api_key,
+            self.timeout,
+            &payload,
+        )
+        .await
+        .map_err(|err| match err {
+            SdkCallError::HttpStatus { status, body } => {
+                anyhow!("vanilla LLM returned HTTP {status}: {body}")
+            }
+            SdkCallError::Parse(msg) => anyhow!("invalid LLM JSON response: {msg}"),
+            other => anyhow!("vanilla LLM request failed: {other}"),
+        })?;
         let content = parsed
             .pointer("/choices/0/message/content")
             .and_then(Value::as_str)

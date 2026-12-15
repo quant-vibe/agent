@@ -1,3 +1,7 @@
+use crate::adapters::openai_sdk::{
+    execute_chat_completion_via_sdk, validate_api_key_header, SdkCallError,
+};
+use crate::dlp::redact_secrets;
 use crate::adapters::{
     capital_productivity_prompt_banner, daily_drawdown_prompt_banner,
     decision_output_contract_prompt, effective_buy_funds_prompt_banner,
@@ -7,39 +11,13 @@ use crate::adapters::{
     watched_symbols_with_strategy_pool_prompt_banner, AdapterDecision, AdapterError, CycleContext,
     DecisionAdapter,
 };
-use crate::dlp::redact_secrets;
 use crate::quantvibe_client::is_loopback_host;
 use async_trait::async_trait;
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fmt;
 use std::time::Duration;
 use url::Url;
-
-const MAX_LLM_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
-
-async fn read_bounded_response_text(mut resp: reqwest::Response) -> Result<String, AdapterError> {
-    if resp
-        .content_length()
-        .is_some_and(|n| n > MAX_LLM_RESPONSE_BYTES as u64)
-    {
-        return Err(AdapterError::Parse(
-            "LLM response body exceeds 8 MiB limit".into(),
-        ));
-    }
-    let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url())? {
-        if buf.len().saturating_add(chunk.len()) > MAX_LLM_RESPONSE_BYTES {
-            return Err(AdapterError::Parse(
-                "LLM response body exceeds 8 MiB limit".into(),
-            ));
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    String::from_utf8(buf)
-        .map_err(|e| AdapterError::Parse(format!("LLM response is not valid UTF-8: {e}")))
-}
 
 /// Enforces `https://` for non-loopback OpenAI-compatible gateways and rejects embedded userinfo.
 pub fn validate_openai_base_url(raw_url: &str) -> Result<Url, AdapterError> {
@@ -95,7 +73,7 @@ pub struct OpenAiCompatibleAdapter {
     base_url: String,
     model: String,
     api_key: String,
-    http: reqwest::Client,
+    timeout: Duration,
 }
 
 impl fmt::Debug for OpenAiCompatibleAdapter {
@@ -139,18 +117,13 @@ impl OpenAiCompatibleAdapter {
                 "OPENAI_API_KEY must not contain control characters".into(),
             ));
         }
+        let key = validate_api_key_header(&key).map_err(AdapterError::Configuration)?;
         let timeout = resolve_openai_timeout(&model);
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(timeout)
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent(format!("quant-agent/{}", env!("CARGO_PKG_VERSION")))
-            .build()?;
         Ok(Self {
             base_url: base,
             model,
             api_key: key,
-            http,
+            timeout,
         })
     }
 }
@@ -361,57 +334,51 @@ impl DecisionAdapter for OpenAiCompatibleAdapter {
             ],
         };
 
-        let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        let mut auth_val = HeaderValue::from_str(&format!("Bearer {}", self.api_key))
-            .map_err(|e| AdapterError::Configuration(e.to_string()))?;
-        auth_val.set_sensitive(true);
-        headers.insert(AUTHORIZATION, auth_val);
-
-        let url = format!("{}/chat/completions", self.base_url);
-        let resp = self
-            .http
-            .post(&url)
-            .headers(headers.clone())
-            .json(&req_body)
-            .send()
-            .await
-            .map_err(|e| e.without_url())?;
-
-        let mut status = resp.status();
-        let mut text = read_bounded_response_text(resp).await?;
-        let text_lower = text.to_ascii_lowercase();
-        if (status.as_u16() == 400 || status.as_u16() == 422)
-            && ((req_body.response_format.is_some()
-                && (text_lower.contains("response_format") || text_lower.contains("json_object")))
-                || (req_body.temperature.is_some() && text_lower.contains("temperature")))
+        let req_val = serde_json::to_value(&req_body)
+            .map_err(|e| AdapterError::Parse(e.to_string()))?;
+        let resp_val = match execute_chat_completion_via_sdk(
+            &self.base_url,
+            &self.api_key,
+            self.timeout,
+            &req_val,
+        )
+        .await
         {
-            // Preserve compatibility with gateways that reject `response_format` or `temperature`.
-            if text_lower.contains("response_format") || text_lower.contains("json_object") {
-                req_body.response_format = None;
+            Ok(val) => val,
+            Err(SdkCallError::HttpStatus { status, body }) => {
+                let text_lower = body.to_ascii_lowercase();
+                if (status == 400 || status == 422)
+                    && ((req_body.response_format.is_some()
+                        && (text_lower.contains("response_format")
+                            || text_lower.contains("json_object")))
+                        || (req_body.temperature.is_some() && text_lower.contains("temperature")))
+                {
+                    // Preserve compatibility with gateways that reject `response_format` or `temperature`.
+                    if text_lower.contains("response_format") || text_lower.contains("json_object")
+                    {
+                        req_body.response_format = None;
+                    }
+                    if text_lower.contains("temperature") {
+                        req_body.temperature = None;
+                    }
+                    let retry_val = serde_json::to_value(&req_body)
+                        .map_err(|e| AdapterError::Parse(e.to_string()))?;
+                    execute_chat_completion_via_sdk(
+                        &self.base_url,
+                        &self.api_key,
+                        self.timeout,
+                        &retry_val,
+                    )
+                    .await
+                    .map_err(|err| map_sdk_call_error(err, self.timeout))?
+                } else {
+                    return Err(AdapterError::HttpStatus { status, body });
+                }
             }
-            if text_lower.contains("temperature") {
-                req_body.temperature = None;
-            }
-            let retry_resp = self
-                .http
-                .post(&url)
-                .headers(headers)
-                .json(&req_body)
-                .send()
-                .await
-                .map_err(|e| e.without_url())?;
-            status = retry_resp.status();
-            text = read_bounded_response_text(retry_resp).await?;
-        }
-        if !status.is_success() {
-            return Err(AdapterError::HttpStatus {
-                status: status.as_u16(),
-                body: redact_secrets(&text, &[&self.api_key]),
-            });
-        }
+            Err(err) => return Err(map_sdk_call_error(err, self.timeout)),
+        };
 
-        let parsed: ChatCompletionResponse = serde_json::from_str(&text)
+        let parsed: ChatCompletionResponse = serde_json::from_value(resp_val)
             .map_err(|e| AdapterError::Parse(format!("invalid chat completion response: {e}")))?;
         let content = parsed
             .choices
@@ -425,6 +392,24 @@ impl DecisionAdapter for OpenAiCompatibleAdapter {
 
     fn name(&self) -> &'static str {
         "openai_compatible"
+    }
+}
+
+fn map_sdk_call_error(err: SdkCallError, timeout: Duration) -> AdapterError {
+    match err {
+        SdkCallError::Configuration(msg) => AdapterError::Configuration(msg),
+        SdkCallError::HttpStatus { status, body } => AdapterError::HttpStatus { status, body },
+        SdkCallError::Timeout => AdapterError::Timeout(format!(
+            "OpenAI-compatible request timed out after {}s",
+            timeout.as_secs()
+        )),
+        SdkCallError::ResponseTooLarge => {
+            AdapterError::Parse("LLM response body exceeds 8 MiB limit".into())
+        }
+        SdkCallError::Parse(msg) => AdapterError::Parse(msg),
+        SdkCallError::Transport(msg) => {
+            AdapterError::Process(format!("OpenAI SDK transport error: {msg}"))
+        }
     }
 }
 
