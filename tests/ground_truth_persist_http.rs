@@ -424,6 +424,7 @@ async fn engine_persists_gt_and_cited_symbols_only_on_telemetry_and_breaks_clean
             dry_run: false,
             no_telemetry: true,
             allow_live: false,
+            now_override: None,
         },
     )
     .await

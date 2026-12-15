@@ -222,6 +222,7 @@ pub async fn handle_report(args: ReportArgs) -> Result<()> {
         dry_run: true,
         no_telemetry: true,
         allow_live: false,
+        now_override: None,
     };
     let (broker_acct, broker_fills) = match build_broker_from_config(&cfg, broker_opts) {
         Ok(broker) => {

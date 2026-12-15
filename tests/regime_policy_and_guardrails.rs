@@ -1367,6 +1367,7 @@ async fn market_cycle_fetch_ground_truth_503_blocking_and_template_version_pinni
             dry_run: true,
             no_telemetry: true,
             allow_live: false,
+            now_override: None,
         },
     )
     .await
@@ -1424,6 +1425,7 @@ async fn market_cycle_fetch_ground_truth_503_blocking_and_template_version_pinni
             dry_run: false,
             no_telemetry: true,
             allow_live: false,
+            now_override: None,
         },
     )
     .await
@@ -1467,6 +1469,7 @@ async fn market_cycle_fetch_ground_truth_503_blocking_and_template_version_pinni
             dry_run: true,
             no_telemetry: true,
             allow_live: false,
+            now_override: None,
         },
     )
     .await

@@ -906,6 +906,7 @@ async fn p0_2_velocity_ledger_corrupt_and_unwritable_fail_closed_engine_and_appr
         dry_run: false,
         no_telemetry: true,
         allow_live: true,
+        now_override: None,
     };
     let s_corrupt = run_once_cycle(&cfg, &client, &broker, &adapter, live_opts)
         .await
@@ -1084,6 +1085,7 @@ async fn p1_2_pre_submit_kill_switch_and_turbo_revoke_block_after_llm_turn() {
             dry_run: false,
             no_telemetry: false,
             allow_live: true,
+            now_override: None,
         },
     )
     .await
@@ -1172,6 +1174,7 @@ async fn p1_3_stage_b_batch_pro_forma_sell_smurfing_blocks_second_short() {
             dry_run: false,
             no_telemetry: true,
             allow_live: true,
+            now_override: None,
         },
     )
     .await
@@ -1197,6 +1200,7 @@ async fn p1_3_stage_b_batch_pro_forma_sell_smurfing_blocks_second_short() {
             dry_run: false,
             no_telemetry: true,
             allow_live: true,
+            now_override: None,
         },
     )
     .await
@@ -1829,6 +1833,7 @@ async fn p2_retry_unseen_symbol_null_spot_and_persistent_streak_auto_demote() {
         dry_run: false,
         no_telemetry: true,
         allow_live: true,
+        now_override: None,
     };
     let s_swap = run_once_cycle(
         &cfg_swap,
@@ -2438,6 +2443,7 @@ async fn multi_partial_fill_no_telemetry_idempotency_and_stage_b_approval_ration
         dry_run: false,
         no_telemetry: true,
         allow_live: false,
+        now_override: None,
     };
     let client_notel = QuantVibeClient::new(qv.base_url(), Some("qv_test_mock_token".into())).unwrap();
     let sn1 = run_once_cycle(&cfg_notel, &client_notel, &broker_notel, &notel_adapter, no_tel_opts)

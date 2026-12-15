@@ -4,8 +4,8 @@ use crate::adapters::deterministic::DeterministicAdapter;
 use crate::adapters::mcp_external::McpExternalAdapter;
 use crate::adapters::openai::OpenAiCompatibleAdapter;
 use crate::adapters::{
-    AdapterDecision, AdapterError, CycleContext, DecisionAdapter, MarketSessionContext,
-    OrderAdjustment,
+    truncate_utf8_bytes, AdapterDecision, AdapterError, CycleContext, DecisionAdapter,
+    MarketSessionContext, OrderAdjustment, TrajectoryEvent, MAX_TRAJECTORY_DETAIL_BYTES,
 };
 use crate::approvals::{
     is_definitive_broker_rejection, notify_pending_approval_webhook, today_et_session_start_utc,
@@ -108,6 +108,8 @@ pub struct CycleOptions {
     pub dry_run: bool,
     pub no_telemetry: bool,
     pub allow_live: bool,
+    /// Optional deterministic clock override for offline tests only (never wired to CLI/HTTP/config).
+    pub now_override: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -416,6 +418,100 @@ pub fn build_synced_config_snapshot(
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| Utc::now().to_rfc3339());
     snap
+}
+
+const MAX_TELEMETRY_TOOL_NAMES: usize = 64;
+const MAX_TELEMETRY_TOOL_NAME_BYTES: usize = 128;
+const MAX_TELEMETRY_TRAJECTORY_JSON_BYTES: usize = 65_536;
+
+fn build_telemetry_tool_names(raw: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for entry in raw {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let redacted = redact_secrets(trimmed, &[]);
+        let bounded = truncate_utf8_bytes(redacted.trim(), MAX_TELEMETRY_TOOL_NAME_BYTES);
+        if bounded.is_empty() || !seen.insert(bounded.clone()) {
+            continue;
+        }
+        out.push(bounded);
+        if out.len() >= MAX_TELEMETRY_TOOL_NAMES {
+            break;
+        }
+    }
+    out
+}
+
+fn build_telemetry_trajectory_json(raw: &[TrajectoryEvent]) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    let mut events: Vec<TrajectoryEvent> = raw
+        .iter()
+        .map(|ev| TrajectoryEvent {
+            seq: ev.seq,
+            kind: truncate_utf8_bytes(&redact_secrets(ev.kind.trim(), &[]), 64),
+            name: truncate_utf8_bytes(&redact_secrets(ev.name.trim(), &[]), MAX_TELEMETRY_TOOL_NAME_BYTES),
+            status: truncate_utf8_bytes(&redact_secrets(ev.status.trim(), &[]), 64),
+            detail: ev.detail.as_deref().and_then(|d| {
+                let r = redact_secrets(d.trim(), &[]);
+                let b = truncate_utf8_bytes(r.trim(), MAX_TRAJECTORY_DETAIL_BYTES);
+                (!b.is_empty()).then_some(b)
+            }),
+        })
+        .collect();
+
+    let encoded = serde_json::to_string(&events).ok()?;
+    if encoded.len() <= MAX_TELEMETRY_TRAJECTORY_JSON_BYTES {
+        return Some(encoded);
+    }
+
+    let finished_pos = events.iter().rposition(|ev| ev.kind == "finished");
+    for idx in 0..events.len() {
+        if Some(idx) == finished_pos {
+            continue;
+        }
+        events[idx].detail = None;
+        if let Ok(candidate) = serde_json::to_string(&events) {
+            if candidate.len() <= MAX_TELEMETRY_TRAJECTORY_JSON_BYTES {
+                return Some(candidate);
+            }
+        }
+    }
+
+    let preserved_finished = finished_pos.map(|idx| events[idx].clone());
+    let mut non_finished: std::collections::VecDeque<TrajectoryEvent> = events
+        .into_iter()
+        .enumerate()
+        .filter(|(idx, _)| Some(*idx) != finished_pos)
+        .map(|(_, ev)| ev)
+        .collect();
+
+    while !non_finished.is_empty() {
+        non_finished.pop_front();
+        let mut combined: Vec<TrajectoryEvent> = non_finished.iter().cloned().collect();
+        if let Some(ref fin) = preserved_finished {
+            combined.push(fin.clone());
+        }
+        if let Ok(candidate) = serde_json::to_string(&combined) {
+            if candidate.len() <= MAX_TELEMETRY_TRAJECTORY_JSON_BYTES {
+                return Some(candidate);
+            }
+        }
+    }
+
+    if let Some(mut fin) = preserved_finished {
+        fin.detail = None;
+        if let Ok(candidate) = serde_json::to_string(&vec![fin]) {
+            if candidate.len() <= MAX_TELEMETRY_TRAJECTORY_JSON_BYTES {
+                return Some(candidate);
+            }
+        }
+    }
+    Some("[]".to_string())
 }
 
 pub fn build_config_sync_request(
@@ -1079,6 +1175,7 @@ struct PipelineRuntime {
     wash_sale_history_unavailable: bool,
     funding_ledger: crate::state::FundingPerformanceLedger,
     cumulative_realized_pnl: FixedDecimal,
+    now_override: Option<DateTime<Utc>>,
 }
 
 /// Resolves the active approval `RiskPolicy` using `ExecutionEnv::Live` / `broker.is_live()`
@@ -2089,7 +2186,7 @@ pub async fn run_once_cycle(
     let approval_queue = ApprovalQueue::from_config(config);
     let velocity_ledger = VelocityLedger::from_config(config);
     let turbo_revoked = is_turbo_revoked(config) || state_corrupt;
-    let pre_now_utc = Utc::now();
+    let pre_now_utc = opts.now_override.unwrap_or_else(Utc::now);
     let schedule_mode = config.effective_schedule_mode();
     let effective_clock_mode = resolve_effective_schedule_mode(schedule_mode, Some(&market_clock));
     let active_session =
@@ -2318,6 +2415,7 @@ pub async fn run_once_cycle(
     let mut tool_calls_count = decision.tool_calls_count;
     let mut web_searches_count = decision.web_searches_count;
     let mut tool_names = decision.tool_names.clone();
+    let mut trajectory = decision.trajectory.clone();
     let mut orders_proposed = decision.orders.len();
     let orig_orders_snapshot = decision.orders.clone();
     // Snapshot original conviction per symbol for the `#333` anti-conviction-gaming clamp.
@@ -2349,6 +2447,7 @@ pub async fn run_once_cycle(
         wash_sale_history_unavailable,
         funding_ledger: runtime_state.funding_ledger.clone(),
         cumulative_realized_pnl: runtime_state.cumulative_realized_pnl(),
+        now_override: opts.now_override,
     };
 
     let mut eval = evaluate_decision_pipeline(
@@ -2404,6 +2503,7 @@ pub async fn run_once_cycle(
                 tool_names.push(name.clone());
             }
         }
+        trajectory.extend(retry_decision.trajectory.iter().cloned());
         let adapted_orders_snapshot = retry_decision.orders.clone();
         orders_proposed = retry_decision.orders.len();
 
@@ -3316,6 +3416,8 @@ pub async fn run_once_cycle(
             }
         }
 
+        let bounded_tool_names = build_telemetry_tool_names(&tool_names);
+        let bounded_trajectory_json = build_telemetry_trajectory_json(&trajectory);
         let run_req = TelemetryRunRequest {
             agent_id: config.agent_id.clone(),
             idempotency_key: format!("run-{run_id}"),
@@ -3329,6 +3431,10 @@ pub async fn run_once_cycle(
             cited_metrics: telemetry_cited_metrics,
             started_at_utc,
             completed_at_utc,
+            tool_calls_count,
+            tool_names: bounded_tool_names,
+            web_searches_count,
+            trajectory_json: bounded_trajectory_json,
         };
         if let Err(err) = client.push_run(&config.agent_id, &run_req).await {
             let msg = redact_secrets(&err.to_string(), &[]);
@@ -3870,7 +3976,7 @@ async fn evaluate_decision_pipeline(
         }
     }
 
-    let now_utc = Utc::now();
+    let now_utc = rt.now_override.unwrap_or_else(Utc::now);
     let schedule_mode = config.effective_schedule_mode();
     let effective_clock_mode = resolve_effective_schedule_mode(schedule_mode, Some(market_clock));
     let market_session =
@@ -8464,6 +8570,7 @@ mod tests {
                 dry_run: true,
                 no_telemetry: false,
                 allow_live: false,
+                now_override: None,
             },
         )
         .await
@@ -9413,5 +9520,61 @@ mod tests {
         assert_eq!(patch_hits.load(Ordering::SeqCst), 1);
         assert_eq!(delete_hits.load(Ordering::SeqCst), 0);
         server.abort();
+    }
+
+    #[test]
+    fn cycle_options_default_has_none_now_override() {
+        assert!(CycleOptions::default().now_override.is_none());
+    }
+
+    #[test]
+    fn telemetry_tool_names_dedups_truncates_utf8_and_caps_at_64() {
+        let mut raw = vec![
+            "  ".to_string(),
+            "mcp_quantvibe_get_quote".to_string(),
+            "mcp_quantvibe_get_quote".to_string(),
+            format!("tool_{}", "é".repeat(80)),
+        ];
+        for idx in 0..80 {
+            raw.push(format!("extra_tool_{idx}"));
+        }
+        let clean = build_telemetry_tool_names(&raw);
+        assert_eq!(clean.len(), MAX_TELEMETRY_TOOL_NAMES);
+        assert_eq!(clean[0], "mcp_quantvibe_get_quote");
+        assert!(clean[1].len() <= MAX_TELEMETRY_TOOL_NAME_BYTES);
+        assert!(std::str::from_utf8(clean[1].as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn telemetry_trajectory_json_shrinks_below_64k_preserving_final_finished_and_valid_json() {
+        assert!(build_telemetry_trajectory_json(&[]).is_none());
+        let mut events = Vec::new();
+        for seq in 1..=350u64 {
+            events.push(TrajectoryEvent {
+                seq,
+                kind: "tool_call".to_string(),
+                name: format!("tool_{seq}"),
+                status: "completed".to_string(),
+                detail: Some("x".repeat(240)),
+            });
+        }
+        events.push(TrajectoryEvent {
+            seq: 999,
+            kind: "finished".to_string(),
+            name: "done".to_string(),
+            status: "completed".to_string(),
+            detail: Some("Bearer sk-proj-SHOULD_BE_REDACTED_1234567890".to_string()),
+        });
+        let json_str = build_telemetry_trajectory_json(&events).expect("non-empty trajectory");
+        assert!(
+            json_str.len() <= MAX_TELEMETRY_TRAJECTORY_JSON_BYTES,
+            "expected <= 65536 bytes, got {}",
+            json_str.len()
+        );
+        assert!(!json_str.contains("SHOULD_BE_REDACTED"));
+        let parsed: Vec<TrajectoryEvent> = serde_json::from_str(&json_str).unwrap();
+        let last = parsed.last().expect("final event preserved");
+        assert_eq!(last.kind, "finished");
+        assert_eq!(last.seq, 999);
     }
 }

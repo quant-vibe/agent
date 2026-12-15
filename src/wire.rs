@@ -746,6 +746,10 @@ pub struct AutoTradeRunAnalysisProto {
     pub generated_at_utc: String,
 }
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TelemetryRunRequest {
     pub agent_id: String,
@@ -760,6 +764,14 @@ pub struct TelemetryRunRequest {
     pub cited_metrics: BTreeMap<String, f64>,
     pub started_at_utc: String,
     pub completed_at_utc: String,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub tool_calls_count: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub web_searches_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trajectory_json: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -1426,5 +1438,48 @@ mod tests {
         assert!(pack.spot_price.is_none());
         assert!(pack.spot_fixed().is_none());
         assert_eq!(pack.spot_f64(), 0.0);
+    }
+
+    #[test]
+    fn telemetry_run_request_is_backward_compatible_with_optional_trajectory_fields() {
+        let base_req = TelemetryRunRequest {
+            agent_id: "ag-1".to_string(),
+            idempotency_key: "run-1".to_string(),
+            run_id: "r1".to_string(),
+            execution_env: ExecutionEnvWire::Paper,
+            run_analysis: AutoTradeRunAnalysisProto {
+                schema_version: 1,
+                ..Default::default()
+            },
+            template_id: "tpl".to_string(),
+            template_version: "1.0.0".to_string(),
+            template_sha256: "abc".to_string(),
+            ground_truth_snapshot_id: "gt-1".to_string(),
+            cited_metrics: BTreeMap::new(),
+            started_at_utc: "2026-12-08T15:00:00Z".to_string(),
+            completed_at_utc: "2026-12-08T15:00:05Z".to_string(),
+            tool_calls_count: 0,
+            tool_names: Vec::new(),
+            web_searches_count: 0,
+            trajectory_json: None,
+        };
+        let serialized = serde_json::to_value(&base_req).unwrap();
+        let obj = serialized.as_object().unwrap();
+        assert!(!obj.contains_key("tool_calls_count"));
+        assert!(!obj.contains_key("tool_names"));
+        assert!(!obj.contains_key("web_searches_count"));
+        assert!(!obj.contains_key("trajectory_json"));
+
+        let decoded: TelemetryRunRequest = serde_json::from_value(serialized).unwrap();
+        assert_eq!(decoded, base_req);
+
+        let mut with_traj = base_req.clone();
+        with_traj.tool_calls_count = 2;
+        with_traj.tool_names = vec!["get_quote".to_string()];
+        with_traj.web_searches_count = 1;
+        with_traj.trajectory_json = Some(r#"[{"seq":1,"kind":"finished","name":"done","status":"completed"}]"#.to_string());
+        let roundtrip: TelemetryRunRequest =
+            serde_json::from_str(&serde_json::to_string(&with_traj).unwrap()).unwrap();
+        assert_eq!(roundtrip, with_traj);
     }
 }

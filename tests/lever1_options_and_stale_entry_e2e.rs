@@ -463,6 +463,7 @@ async fn e2e_discover_50_focus_watchlist_query_params_and_prompt_context() {
             dry_run: true,
             no_telemetry: true,
             allow_live: false,
+            now_override: None,
         },
     )
     .await
@@ -732,6 +733,7 @@ async fn e2e_options_prehydration_prompt_adapters_dexter_grounding_and_graceful_
             dry_run: false,
             no_telemetry: true,
             allow_live: false,
+            now_override: None,
         },
     )
     .await
@@ -854,6 +856,7 @@ async fn e2e_options_prehydration_prompt_adapters_dexter_grounding_and_graceful_
             dry_run: false,
             no_telemetry: true,
             allow_live: false,
+            now_override: None,
         },
     )
     .await
@@ -915,6 +918,7 @@ async fn e2e_options_prehydration_prompt_adapters_dexter_grounding_and_graceful_
             dry_run: false,
             no_telemetry: true,
             allow_live: false,
+            now_override: None,
         },
     )
     .await
@@ -1050,6 +1054,7 @@ async fn e2e_stage_a_buy_funds_cap_surfaces_binding_nmbp_and_enforces_insufficie
             dry_run: false,
             no_telemetry: true,
             allow_live: false,
+            now_override: None,
         },
     )
     .await
@@ -1127,6 +1132,7 @@ async fn e2e_stage_a_buy_funds_cap_surfaces_binding_nmbp_and_enforces_insufficie
             dry_run: false,
             no_telemetry: true,
             allow_live: false,
+            now_override: None,
         },
     )
     .await
@@ -1218,6 +1224,7 @@ async fn e2e_options_prehydration_402_records_subscription_warning_and_short_cir
             dry_run: true,
             no_telemetry: true,
             allow_live: false,
+            now_override: None,
         },
     )
     .await
@@ -1498,6 +1505,7 @@ async fn e2e_stale_opening_entry_limit_cleanup_cancels_stale_and_preserves_exits
             dry_run: true,
             no_telemetry: true,
             allow_live: false,
+            now_override: None,
         },
     )
     .await
@@ -1568,6 +1576,7 @@ async fn e2e_stale_opening_entry_limit_cleanup_cancels_stale_and_preserves_exits
             dry_run: false,
             no_telemetry: true,
             allow_live: false,
+            now_override: None,
         },
     )
     .await

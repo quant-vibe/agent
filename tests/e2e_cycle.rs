@@ -867,6 +867,7 @@ async fn no_telemetry_flag_sends_zero_telemetry_posts() {
             dry_run: false,
             no_telemetry: true,
             allow_live: false,
+            now_override: None,
         },
     )
     .await
@@ -904,6 +905,7 @@ async fn dry_run_executes_zero_broker_fills() {
             dry_run: true,
             no_telemetry: false,
             allow_live: false,
+            now_override: None,
         },
     )
     .await
@@ -1063,6 +1065,7 @@ async fn dexter_grounding_failure_blocks_ungrounded_order_execution() {
             dry_run: false,
             no_telemetry: true,
             allow_live: false,
+            now_override: None,
         },
     )
     .await
@@ -1226,6 +1229,7 @@ async fn openai_compatible_adapter_works_against_mock_chat_completions_endpoint(
             dry_run: false,
             no_telemetry: true,
             allow_live: false,
+            now_override: None,
         },
     )
     .await
@@ -1278,6 +1282,7 @@ async fn mcp_external_adapter_reads_local_decision_file_cleanly() {
             dry_run: false,
             no_telemetry: true,
             allow_live: false,
+            now_override: None,
         },
     )
     .await
@@ -1421,6 +1426,7 @@ async fn mcp_external_adapter_serves_loopback_context_and_accepts_decision_post(
             dry_run: false,
             no_telemetry: true,
             allow_live: false,
+            now_override: None,
         },
     )
     .await
@@ -2218,6 +2224,7 @@ EOF
                 dry_run: false,
                 no_telemetry: true,
                 allow_live: false,
+                now_override: None,
             },
         )
         .await
@@ -2262,6 +2269,7 @@ EOF
             dry_run: true,
             no_telemetry: true,
             allow_live: false,
+            now_override: None,
         },
     )
     .await;
@@ -3494,6 +3502,7 @@ async fn p0_1_foreign_manual_stop_loss_is_never_cancelled_and_conflicts_fail_clo
             dry_run: false,
             no_telemetry: true,
             allow_live: false,
+            now_override: None,
         },
     )
     .await
@@ -3627,6 +3636,7 @@ async fn p0_2_cancel_vs_fill_race_204_422_and_503_poll_all_fail_closed() {
             dry_run: false,
             no_telemetry: true,
             allow_live: false,
+            now_override: None,
         },
     )
     .await
@@ -3667,6 +3677,7 @@ async fn p0_2_cancel_vs_fill_race_204_422_and_503_poll_all_fail_closed() {
             dry_run: false,
             no_telemetry: true,
             allow_live: false,
+            now_override: None,
         },
     )
     .await
@@ -3707,6 +3718,7 @@ async fn p0_2_cancel_vs_fill_race_204_422_and_503_poll_all_fail_closed() {
             dry_run: false,
             no_telemetry: true,
             allow_live: false,
+            now_override: None,
         },
     )
     .await
@@ -3807,6 +3819,7 @@ async fn p0_6_dexter_blocks_empty_unknown_expired_and_nan_cited_metrics_e2e() {
                 dry_run: false,
                 no_telemetry: true,
                 allow_live: false,
+                now_override: None,
             },
         )
         .await
@@ -3840,6 +3853,7 @@ async fn p0_7_simulated_broker_blocks_telemetry_to_non_loopback_endpoint() {
             dry_run: false,
             no_telemetry: false,
             allow_live: false,
+            now_override: None,
         },
     )
     .await;
@@ -3957,6 +3971,7 @@ async fn p0_9_p0_10_p0_11_live_account_health_clock_asset_preflight_and_kill_swi
             dry_run: false,
             no_telemetry: true,
             allow_live: false,
+            now_override: Some(chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 12, 8, 15, 0, 0).unwrap()),
         },
     )
     .await
@@ -4006,6 +4021,7 @@ async fn p0_9_p0_10_p0_11_live_account_health_clock_asset_preflight_and_kill_swi
             dry_run: false,
             no_telemetry: true,
             allow_live: false,
+            now_override: None,
         },
     )
     .await
@@ -4029,6 +4045,7 @@ async fn p0_9_p0_10_p0_11_live_account_health_clock_asset_preflight_and_kill_swi
             dry_run: false,
             no_telemetry: true,
             allow_live: false,
+            now_override: None,
         },
     )
     .await
@@ -4110,6 +4127,7 @@ async fn stage_b_live_permission_policy_and_approvals_workflow_tamper_ttl_drift_
             dry_run: false,
             no_telemetry: true,
             allow_live: false,
+            now_override: None,
         },
     )
     .await
@@ -4634,6 +4652,7 @@ async fn turbo_mode_off_limited_full_auto_demote_expiry_and_deny_e2e() {
         dry_run: false,
         no_telemetry: true,
         allow_live: true,
+        now_override: None,
     };
 
     // 1. Turbo OFF (Supervised default in LIVE) -> escalates to HUMAN_REVIEW
@@ -4902,6 +4921,7 @@ async fn permission_feedback_bounded_adaptation_anti_smurfing_and_anti_convictio
         dry_run: false,
         no_telemetry: true,
         allow_live: true,
+        now_override: None,
     };
 
     // 1. Bounded 1-retry adaptation: Turn 0 proposes $4,000 MARKET -> feedback says LIMIT <= $2,500 ->
@@ -5479,6 +5499,7 @@ async fn cloud_subscriber_telemetry_opt_out_fails_closed_and_pushes_complete_acc
             dry_run: false,
             no_telemetry: true,
             allow_live: false,
+            now_override: None,
         },
     )
     .await
@@ -5503,6 +5524,7 @@ async fn cloud_subscriber_telemetry_opt_out_fails_closed_and_pushes_complete_acc
             dry_run: false,
             no_telemetry: false,
             allow_live: false,
+            now_override: None,
         },
     )
     .await
@@ -5520,6 +5542,7 @@ async fn cloud_subscriber_telemetry_opt_out_fails_closed_and_pushes_complete_acc
             dry_run: true,
             no_telemetry: true,
             allow_live: false,
+            now_override: None,
         },
     )
     .await
@@ -5538,6 +5561,7 @@ async fn cloud_subscriber_telemetry_opt_out_fails_closed_and_pushes_complete_acc
             dry_run: false,
             no_telemetry: false,
             allow_live: false,
+            now_override: None,
         },
     )
     .await
@@ -5634,6 +5658,7 @@ async fn handles_402_intel_subscription_required_cleanly_without_retries() {
             dry_run: true,
             no_telemetry: false,
             allow_live: false,
+            now_override: None,
         },
     )
     .await
@@ -5960,6 +5985,7 @@ async fn agent_swarm_protobuf_orchestrator_end_to_end_and_doctor_probe() {
             dry_run: true,
             no_telemetry: false,
             allow_live: false,
+            now_override: None,
         },
     )
     .await
