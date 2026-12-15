@@ -7,7 +7,7 @@ version: 1.0.0
 recommended_adapter: openai_compatible
 risk_profile:
   allow_options: true
-  allow_short: true
+  allow_short: false
   max_single_position_pct: 0.30
   max_options_allocation_pct: 0.30
   max_orders_per_cycle: 6

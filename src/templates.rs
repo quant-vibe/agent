@@ -779,6 +779,11 @@ mod tests {
             assert_eq!(t1.recommended_adapter, expected_adapter);
             assert!(!t1.risk_profile.allow_market_orders);
             assert!(!t1.risk_profile.allow_stop_market_orders);
+            assert_eq!(
+                t1.risk_profile.allow_short,
+                canonical == "system-short-term-alpha",
+                "only system-short-term-alpha may set allow_short=true in bundled templates"
+            );
             assert!(!t1.body_markdown.is_empty());
         }
     }
