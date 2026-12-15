@@ -18,10 +18,10 @@ name = "quant-agent"
 path = "src/main.rs"
 
 [dependencies]
-agent-swarm-client = { git = "https://github.com/omnisolo-llc/agent-swarm", tag = "v0.5.1" }
-agent-swarm-core = { git = "https://github.com/omnisolo-llc/agent-swarm", tag = "v0.5.1" }
-agent-swarm-proto = { git = "https://github.com/omnisolo-llc/agent-swarm", tag = "v0.5.1" }
-agent-swarm-room = { git = "https://github.com/omnisolo-llc/agent-swarm", tag = "v0.5.1" }
+agent-swarm-client = { git = "https://github.com/omnisolo-llc/omni-agent-swarm", tag = "v0.5.1" }
+agent-swarm-core = { git = "https://github.com/omnisolo-llc/omni-agent-swarm", tag = "v0.5.1" }
+agent-swarm-proto = { git = "https://github.com/omnisolo-llc/omni-agent-swarm", tag = "v0.5.1" }
+agent-swarm-room = { git = "https://github.com/omnisolo-llc/omni-agent-swarm", tag = "v0.5.1" }
 alpaca-markets = { git = "https://github.com/quant-vibe/alpaca.git", tag = "v0.2.0" }
 anyhow = "1"
 async-openai = { version = "0.41.3", default-features = false, features = ["rustls", "chat-completion", "byot", "middleware"] }

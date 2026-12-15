@@ -11,7 +11,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 [[package]]
 name = "agent-swarm-client"
 version = "0.3.0"
-source = "git+https://github.com/omnisolo-llc/agent-swarm?tag=v0.5.1#db4f093d5319128e9636cfa4b26c24fe77efafd3"
+source = "git+https://github.com/omnisolo-llc/omni-agent-swarm?tag=v0.5.1#db4f093d5319128e9636cfa4b26c24fe77efafd3"
 dependencies = [
  "agent-swarm-core",
  "agent-swarm-proto",
@@ -28,7 +28,7 @@ dependencies = [
 [[package]]
 name = "agent-swarm-core"
 version = "0.3.0"
-source = "git+https://github.com/omnisolo-llc/agent-swarm?tag=v0.5.1#db4f093d5319128e9636cfa4b26c24fe77efafd3"
+source = "git+https://github.com/omnisolo-llc/omni-agent-swarm?tag=v0.5.1#db4f093d5319128e9636cfa4b26c24fe77efafd3"
 dependencies = [
  "hex",
  "serde",
@@ -43,7 +43,7 @@ dependencies = [
 [[package]]
 name = "agent-swarm-proto"
 version = "0.3.0"
-source = "git+https://github.com/omnisolo-llc/agent-swarm?tag=v0.5.1#db4f093d5319128e9636cfa4b26c24fe77efafd3"
+source = "git+https://github.com/omnisolo-llc/omni-agent-swarm?tag=v0.5.1#db4f093d5319128e9636cfa4b26c24fe77efafd3"
 dependencies = [
  "agent-swarm-core",
  "prost",
@@ -54,7 +54,7 @@ dependencies = [
 [[package]]
 name = "agent-swarm-room"
 version = "0.3.0"
-source = "git+https://github.com/omnisolo-llc/agent-swarm?tag=v0.5.1#db4f093d5319128e9636cfa4b26c24fe77efafd3"
+source = "git+https://github.com/omnisolo-llc/omni-agent-swarm?tag=v0.5.1#db4f093d5319128e9636cfa4b26c24fe77efafd3"
 dependencies = [
  "async-trait",
  "hex",
