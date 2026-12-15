@@ -1571,7 +1571,10 @@ impl ExitOrderManager {
             };
             let exit_coid = deterministic_exit_client_order_id(
                 &plan.entry_order_id,
-                &format!("reconcile-{sym}-{latest_uncovered_qty}"),
+                &format!(
+                    "reconcile-{sym}-{latest_uncovered_qty}-{}",
+                    Utc::now().timestamp_millis()
+                ),
                 caps_ref.max_client_order_id_len,
             );
             let rationale = format!(

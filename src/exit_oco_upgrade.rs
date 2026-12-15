@@ -20,6 +20,7 @@ use std::time::Duration;
 
 const CANCEL_POLL_MAX_ATTEMPTS: usize = 10;
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const OPEN_ORDERS_CLEAR_MAX_ATTEMPTS: usize = 8;
 
 /// Outcome of inspecting a covered holding for TP-only -> GTC OCO upgrade.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,19 +186,60 @@ fn latest_plan_for_position(
     state: &AgentRuntimeState,
     sym: &str,
     entry_side: OrderSide,
-) -> Option<PendingExitPlan> {
+) -> Option<(String, PendingExitPlan)> {
     state
         .pending_exit_plans
-        .values()
-        .filter(|p| {
+        .iter()
+        .filter(|(_, p)| {
             symbols_equal(&p.symbol, sym)
                 && p.side == entry_side
                 && !p.status.is_terminal()
                 && (p.take_profit_price.is_some() || p.stop_loss_price.is_some())
         })
-        .max_by(|a, b| a.updated_at_utc.cmp(&b.updated_at_utc))
-        .cloned()
-        .filter(|p| p.take_profit_price.is_some() && p.stop_loss_price.is_some())
+        .max_by(|(_, a), (_, b)| a.updated_at_utc.cmp(&b.updated_at_utc))
+        .filter(|(_, p)| p.take_profit_price.is_some() && p.stop_loss_price.is_some())
+        .map(|(k, p)| (k.clone(), p.clone()))
+}
+
+/// Polls `list_open_orders` briefly after verified order cancellation so eventually-consistent
+/// broker open-order indices (e.g. Alpaca `/v2/orders?status=open`) drop `cancelled_ids` and
+/// release held share reservations. Returns immediately if clear or if any non-cancelled closing
+/// order is present (so the caller fails closed without waiting).
+async fn wait_for_open_orders_clear_after_cancel(
+    broker: &dyn Broker,
+    sym: &str,
+    close_side: OrderSide,
+    cancelled_ids: &[String],
+) -> Result<Vec<OpenOrder>, String> {
+    for attempt in 0..OPEN_ORDERS_CLEAR_MAX_ATTEMPTS {
+        let latest_open = broker
+            .list_open_orders()
+            .await
+            .map_err(|e| format!("list_open_orders failed: {e}"))?;
+        let active_closing: Vec<&OpenOrder> = latest_open
+            .iter()
+            .filter(|o| {
+                symbols_equal(&o.symbol, sym)
+                    && o.side == close_side
+                    && o.remaining_quantity.is_positive()
+            })
+            .collect();
+        if active_closing.is_empty() {
+            return Ok(latest_open);
+        }
+        let only_cancelled_stale = active_closing.iter().all(|o| {
+            let r = o.broker_order_ref.trim();
+            !r.is_empty() && cancelled_ids.iter().any(|c| c.trim() == r)
+        });
+        if !only_cancelled_stale || attempt + 1 >= OPEN_ORDERS_CLEAR_MAX_ATTEMPTS {
+            return Ok(latest_open);
+        }
+        tokio::time::sleep(CANCEL_POLL_INTERVAL).await;
+    }
+    broker
+        .list_open_orders()
+        .await
+        .map_err(|e| format!("list_open_orders failed: {e}"))
 }
 
 async fn cancel_and_confirm_non_fill(broker: &dyn Broker, sym: &str, order_ref: &str) -> bool {
@@ -276,7 +318,7 @@ pub(crate) async fn try_upgrade_tp_only_exit_to_oco(
     {
         return UpgradeOutcome::NotApplicable;
     }
-    let Some(plan) = latest_plan_for_position(fresh_state, sym, entry_side) else {
+    let Some((plan_key, plan)) = latest_plan_for_position(fresh_state, sym, entry_side) else {
         return UpgradeOutcome::NotApplicable;
     };
     if collect_upgradeable_tp_orders(open_orders, sym, close_side, &plan).is_none() {
@@ -298,17 +340,22 @@ pub(crate) async fn try_upgrade_tp_only_exit_to_oco(
     let mut cancelled_ids: Vec<String> = Vec::new();
     for order_ref in &cancel_refs {
         if !cancel_and_confirm_non_fill(broker, sym, order_ref).await {
-            update_plan_exit_ids(state_store, &plan.entry_order_id, &cancelled_ids, None);
+            update_plan_exit_ids(state_store, &plan_key, &cancelled_ids, None);
             return UpgradeOutcome::AbortedFailClosed;
         }
         cancelled_ids.push(order_ref.clone());
     }
 
-    let Ok((latest_snap, latest_open)) =
-        tokio::try_join!(broker.get_account_snapshot(), broker.list_open_orders())
+    let Ok(latest_open) =
+        wait_for_open_orders_clear_after_cancel(broker, sym, close_side, &cancelled_ids).await
     else {
-        tracing::warn!(symbol = %sym, "TP-only -> OCO upgrade aborted fail-closed: post-cancel re-query failed");
-        update_plan_exit_ids(state_store, &plan.entry_order_id, &cancelled_ids, None);
+        tracing::warn!(symbol = %sym, "TP-only -> OCO upgrade aborted fail-closed: post-cancel open-order poll failed");
+        update_plan_exit_ids(state_store, &plan_key, &cancelled_ids, None);
+        return UpgradeOutcome::AbortedFailClosed;
+    };
+    let Ok(latest_snap) = broker.get_account_snapshot().await else {
+        tracing::warn!(symbol = %sym, "TP-only -> OCO upgrade aborted fail-closed: post-cancel snapshot re-query failed");
+        update_plan_exit_ids(state_store, &plan_key, &cancelled_ids, None);
         return UpgradeOutcome::AbortedFailClosed;
     };
     let is_short = entry_side == OrderSide::Sell;
@@ -318,7 +365,7 @@ pub(crate) async fn try_upgrade_tp_only_exit_to_oco(
             && p.quantity.is_negative() == is_short
     }) else {
         tracing::warn!(symbol = %sym, "TP-only -> OCO upgrade aborted fail-closed: position closed during upgrade");
-        update_plan_exit_ids(state_store, &plan.entry_order_id, &cancelled_ids, None);
+        update_plan_exit_ids(state_store, &plan_key, &cancelled_ids, None);
         return UpgradeOutcome::AbortedFailClosed;
     };
     let live_abs_qty = live_pos.quantity.abs().unwrap_or(FixedDecimal::ZERO);
@@ -332,13 +379,16 @@ pub(crate) async fn try_upgrade_tp_only_exit_to_oco(
         || live_uncovered != live_abs_qty
     {
         tracing::warn!(symbol = %sym, live_abs_qty = %live_abs_qty, live_cov = %live_cov, "TP-only -> OCO upgrade aborted fail-closed: unexpected live coverage after cancel");
-        update_plan_exit_ids(state_store, &plan.entry_order_id, &cancelled_ids, None);
+        update_plan_exit_ids(state_store, &plan_key, &cancelled_ids, None);
         return UpgradeOutcome::AbortedFailClosed;
     }
 
     let exit_coid = deterministic_exit_client_order_id(
         &plan.entry_order_id,
-        &format!("oco-up-{sym}-{live_abs_qty}-r{}", plan.exit_order_ids.len()),
+        &format!(
+            "oco-up-{sym}-{live_abs_qty}-{}",
+            Utc::now().timestamp_millis()
+        ),
         caps_ref.max_client_order_id_len,
     );
     let rationale = format!(
@@ -357,7 +407,7 @@ pub(crate) async fn try_upgrade_tp_only_exit_to_oco(
         exit_coid,
         rationale,
     ) else {
-        update_plan_exit_ids(state_store, &plan.entry_order_id, &cancelled_ids, None);
+        update_plan_exit_ids(state_store, &plan_key, &cancelled_ids, None);
         return UpgradeOutcome::AbortedFailClosed;
     };
     let entry_basis = if live_pos.avg_cost.is_positive() {
@@ -365,11 +415,11 @@ pub(crate) async fn try_upgrade_tp_only_exit_to_oco(
     } else if live_pos.mark_price.is_positive() {
         live_pos.mark_price
     } else {
-        update_plan_exit_ids(state_store, &plan.entry_order_id, &cancelled_ids, None);
+        update_plan_exit_ids(state_store, &plan_key, &cancelled_ids, None);
         return UpgradeOutcome::AbortedFailClosed;
     };
     if !is_eligible_gtc_oco_exit(&exit_intent) {
-        update_plan_exit_ids(state_store, &plan.entry_order_id, &cancelled_ids, None);
+        update_plan_exit_ids(state_store, &plan_key, &cancelled_ids, None);
         return UpgradeOutcome::AbortedFailClosed;
     }
 
@@ -390,7 +440,7 @@ pub(crate) async fn try_upgrade_tp_only_exit_to_oco(
             );
             update_plan_exit_ids(
                 state_store,
-                &plan.entry_order_id,
+                &plan_key,
                 &cancelled_ids,
                 Some(&broker_order_ref),
             );
@@ -399,7 +449,7 @@ pub(crate) async fn try_upgrade_tp_only_exit_to_oco(
         }
         Err(err) => {
             tracing::warn!(symbol = %sym, cancelled_tp_ids = ?cancelled_ids, error = %err, "TP-only -> OCO upgrade cancelled simple TP but OCO submit failed; surfacing to AI");
-            update_plan_exit_ids(state_store, &plan.entry_order_id, &cancelled_ids, None);
+            update_plan_exit_ids(state_store, &plan_key, &cancelled_ids, None);
             let pnl_pct = if live_pos.avg_cost.is_positive() && live_pos.mark_price.is_positive() {
                 let raw = if is_short {
                     (live_pos.avg_cost.to_f64() - live_pos.mark_price.to_f64())
