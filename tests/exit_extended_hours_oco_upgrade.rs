@@ -39,6 +39,8 @@ struct GatewayHarness {
     calls: Vec<(String, String)>,
     submitted: Vec<pb::SubmitOrderRequest>,
     routes: BTreeMap<(String, String), VecDeque<(u16, Value)>>,
+    enforce_unique_coid: bool,
+    seen_coids: BTreeSet<String>,
 }
 
 impl GatewayHarness {
@@ -85,21 +87,34 @@ async fn spawn_gateway(
                         let (status, body) = {
                             let mut g = st.lock().unwrap();
                             g.calls.push((m.clone(), p.clone()));
+                            let pop_route = |g: &mut GatewayHarness, m: String, p: String| {
+                                g.routes
+                                    .get_mut(&(m, p))
+                                    .and_then(|q| {
+                                        if q.len() > 1 {
+                                            q.pop_front()
+                                        } else {
+                                            q.front().cloned()
+                                        }
+                                    })
+                                    .unwrap_or((404, json!({ "error": "unconfigured" })))
+                            };
                             if m == "POST" && p == "/v1/orders" {
                                 if let Ok(dec) = pb::SubmitOrderRequest::decode(raw.as_ref()) {
+                                    let is_dup = g.enforce_unique_coid
+                                        && !g.seen_coids.insert(dec.client_order_id.clone());
                                     g.submitted.push(dec);
-                                }
-                            }
-                            g.routes
-                                .get_mut(&(m, p))
-                                .and_then(|q| {
-                                    if q.len() > 1 {
-                                        q.pop_front()
+                                    if is_dup {
+                                        (422, json!({ "error": "client_order_id must be unique" }))
                                     } else {
-                                        q.front().cloned()
+                                        pop_route(&mut g, m, p)
                                     }
-                                })
-                                .unwrap_or((404, json!({ "error": "unconfigured" })))
+                                } else {
+                                    pop_route(&mut g, m, p)
+                                }
+                            } else {
+                                pop_route(&mut g, m, p)
+                            }
                         };
                         let bytes = Bytes::from(serde_json::to_vec(&body).unwrap());
                         Ok::<_, Infallible>(
@@ -276,9 +291,18 @@ fn seed_plan(
 fn seed_caps(g: &mut GatewayHarness) {
     g.push(
         "GET",
-        "/v1/capabilities",
+        "/v1/plugins",
         200,
-        json!({ "supports_oco_orders": true, "supports_extended_hours": true }),
+        json!({
+            "default_plugin": "alpaca",
+            "plugins": [{
+                "id": "alpaca",
+                "capabilities": {
+                    "supports_oco_orders": true,
+                    "supports_extended_hours": true
+                }
+            }]
+        }),
     );
 }
 
@@ -531,7 +555,7 @@ async fn reconcile_upgrades_agent_owned_tp_only_simple_limit_to_atomic_gtc_oco()
         g.submitted[0].client_order_id,
         "exit_ent_spxu_reconcile-SPXU-5"
     );
-    assert!(g.submitted[0].client_order_id.len() <= 48);
+    assert!(g.submitted[0].client_order_id.len() <= 64);
 }
 
 #[tokio::test]
@@ -594,4 +618,172 @@ async fn reconcile_tp_only_upgrade_fails_closed_for_manual_orders_fills_during_c
     let g = st.lock().unwrap();
     assert_eq!(g.count("DELETE", "/v1/orders/tp-fill-race"), 1);
     assert!(g.submitted.is_empty());
+}
+
+#[tokio::test]
+async fn reconcile_tp_only_upgrade_polls_past_stale_cancelled_lag_and_aborts_on_unexpected_order() {
+    // 1. Eventual-consistency lag: GET /v1/orders keeps returning cancelled TP on 2 post-cancel
+    //    polls, then clears on poll 3 -> upgrade succeeds with atomic GTC OCO!
+    let open = vec![open_exit(
+        "tp-spxu-lag",
+        "exit_ent_spxu_lag",
+        OrderType::Limit,
+        None,
+    )];
+    let (store, _dir, st, out) = run_spxu_reconcile(
+        "ent-spxu-lag",
+        vec!["tp-spxu-lag".into()],
+        open,
+        MarketSession::AfterHours,
+        |g| {
+            seed_caps_and_account(g, "SPXU", "5");
+            let stale =
+                json!({ "orders": [ord_json("tp-spxu-lag", "SPXU", "simple", "new", "0")] });
+            // Initial refresh under fill lock + 2 stale post-cancel polls + cleared 3rd poll.
+            g.push("GET", "/v1/orders", 200, stale.clone());
+            g.push("GET", "/v1/orders", 200, stale.clone());
+            g.push("GET", "/v1/orders", 200, stale);
+            g.push("GET", "/v1/orders", 200, json!({ "orders": [] }));
+            g.push("DELETE", "/v1/orders/tp-spxu-lag", 200, json!({}));
+            g.push(
+                "GET",
+                "/v1/orders/tp-spxu-lag",
+                200,
+                ord_json("tp-spxu-lag", "SPXU", "simple", "canceled", "0"),
+            );
+            g.push(
+                "POST",
+                "/v1/orders",
+                200,
+                ord_json("oco-spxu-after-lag", "SPXU", "oco", "new", "0"),
+            );
+        },
+    )
+    .await;
+    assert_eq!(out.auto_armed_refs, vec!["oco-spxu-after-lag".to_string()]);
+    assert!(out.unprotected_holdings.is_empty());
+    let (persisted, _) = store.load_or_quarantine();
+    let plan = persisted.pending_exit_plans.get("ent-spxu-lag").unwrap();
+    assert_eq!(plan.exit_order_ids, vec!["oco-spxu-after-lag".to_string()]);
+    {
+        let g = st.lock().unwrap();
+        assert_eq!(g.count("GET", "/v1/orders"), 5); // 4 list_open_orders + 1 get_order_status
+        assert_eq!(g.submitted.len(), 1);
+        assert_atomic_gtc_oco(&g.submitted[0]);
+    }
+
+    // 2. Unexpected non-cancelled closing order after cancel -> fail closed immediately!
+    let open2 = vec![open_exit(
+        "tp-spxu-unexp",
+        "exit_ent_spxu_unexp",
+        OrderType::Limit,
+        None,
+    )];
+    let (_store2, _dir2, st2, out2) = run_spxu_reconcile(
+        "ent-spxu-unexp",
+        vec!["tp-spxu-unexp".into()],
+        open2,
+        MarketSession::AfterHours,
+        |g| {
+            seed_caps_and_account(g, "SPXU", "5");
+            g.push(
+                "GET",
+                "/v1/orders",
+                200,
+                json!({ "orders": [ord_json("tp-spxu-unexp", "SPXU", "simple", "new", "0")] }),
+            );
+            g.push(
+                "GET",
+                "/v1/orders",
+                200,
+                json!({ "orders": [ord_json("ord-manual-new", "SPXU", "simple", "new", "0")] }),
+            );
+            g.push("DELETE", "/v1/orders/tp-spxu-unexp", 200, json!({}));
+            g.push(
+                "GET",
+                "/v1/orders/tp-spxu-unexp",
+                200,
+                ord_json("tp-spxu-unexp", "SPXU", "simple", "canceled", "0"),
+            );
+        },
+    )
+    .await;
+    assert!(out2.auto_armed_refs.is_empty());
+    let g2 = st2.lock().unwrap();
+    assert_eq!(g2.count("DELETE", "/v1/orders/tp-spxu-unexp"), 1);
+    // Should NOT wait 8 attempts on an unexpected non-cancelled order (2 list + 1 status = 3).
+    assert_eq!(g2.count("GET", "/v1/orders"), 3);
+    assert!(g2.submitted.is_empty());
+}
+
+#[tokio::test]
+async fn reconcile_generates_unique_client_order_id_across_repeated_rearms_after_cancel() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = RuntimeStateStore::new(dir.path().join("state.json"));
+    seed_plan(&store, "ent-spxu-repeat", "SPXU", "5", Vec::new());
+    let st = Arc::new(Mutex::new(GatewayHarness {
+        enforce_unique_coid: true,
+        ..GatewayHarness::default()
+    }));
+    {
+        let mut g = st.lock().unwrap();
+        seed_caps(&mut g);
+        g.push("GET", "/v1/orders", 200, json!({ "orders": [] }));
+        g.push(
+            "POST",
+            "/v1/orders",
+            200,
+            ord_json("oco-spxu-r1", "SPXU", "oco", "new", "0"),
+        );
+        g.push(
+            "POST",
+            "/v1/orders",
+            200,
+            ord_json("oco-spxu-r2", "SPXU", "oco", "new", "0"),
+        );
+    }
+    let (broker, srv) = spawn_gateway(Arc::clone(&st)).await;
+    let snap = snap_for(vec![equity_pos("SPXU", "5", "22.00", "22.10")]);
+    let policy = RiskPolicy {
+        allow_extended_hours: true,
+        ..RiskPolicy::default()
+    };
+    let ms = session_ctx(MarketSession::AfterHours, None);
+
+    let out1 = ExitOrderManager::reconcile_unprotected_positions(
+        &broker,
+        &store,
+        &policy,
+        &snap,
+        &[],
+        Some(&ms),
+        false,
+    )
+    .await;
+    assert_eq!(out1.auto_armed_refs, vec!["oco-spxu-r1".to_string()]);
+
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let out2 = ExitOrderManager::reconcile_unprotected_positions(
+        &broker,
+        &store,
+        &policy,
+        &snap,
+        &[],
+        Some(&ms),
+        false,
+    )
+    .await;
+    assert_eq!(out2.auto_armed_refs, vec!["oco-spxu-r2".to_string()]);
+    assert!(out2.unprotected_holdings.is_empty());
+
+    let g = st.lock().unwrap();
+    assert_eq!(g.submitted.len(), 2);
+    g.submitted.iter().for_each(assert_atomic_gtc_oco);
+    assert_ne!(
+        g.submitted[0].client_order_id,
+        g.submitted[1].client_order_id
+    );
+    assert!(g.submitted[0].client_order_id.len() <= 64);
+    assert!(g.submitted[1].client_order_id.len() <= 64);
+    srv.abort();
 }
