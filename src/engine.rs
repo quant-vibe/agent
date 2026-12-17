@@ -1373,6 +1373,42 @@ fn quote_needs_broker_refresh(
     }
 }
 
+fn quote_missing_two_sided_book(q: &Value) -> bool {
+    let has_bid = quote_decimal_field(q, &["bid", "bid_price"]).is_some_and(|p| p.is_positive());
+    let has_ask = quote_decimal_field(q, &["ask", "ask_price"]).is_some_and(|p| p.is_positive());
+    !(has_bid && has_ask)
+}
+
+fn broker_quote_is_fresh_two_sided(
+    lq: &LiveQuote,
+    now_utc: chrono::DateTime<Utc>,
+    max_quote_age_secs: i64,
+) -> bool {
+    let (Some(bid), Some(ask)) = (
+        lq.bid_price.filter(|p| p.is_positive()),
+        lq.ask_price.filter(|p| p.is_positive()),
+    ) else {
+        return false;
+    };
+    if ask < bid {
+        return false;
+    }
+    let Some(ts_raw) = lq
+        .timestamp_utc
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    chrono::DateTime::parse_from_rfc3339(ts_raw)
+        .map(|parsed| {
+            let age_secs = (now_utc - parsed.with_timezone(&Utc)).num_seconds();
+            age_secs <= max_quote_age_secs.max(60)
+        })
+        .unwrap_or(false)
+}
+
 /// Hydrates missing OR stale (`daily_parquet` / age > `max_quote_age_secs`) `quotes` and
 /// missing `ground_truth` entries directly from live broker quotes
 /// (e.g. `quantvibe-trade-gateway` `/v1/quotes/latest` or Alpaca market data) so standalone
@@ -1541,9 +1577,10 @@ async fn hydrate_from_broker_quotes(
             if s.is_empty() {
                 return false;
             }
-            let quote_stale_or_missing = quotes
-                .get(s)
-                .is_none_or(|q| quote_needs_broker_refresh(q, now_utc, max_quote_age_secs));
+            let quote_stale_or_missing = quotes.get(s).is_none_or(|q| {
+                quote_needs_broker_refresh(q, now_utc, max_quote_age_secs)
+                    || quote_missing_two_sided_book(q)
+            });
             quote_stale_or_missing
                 || (!ground_truth.contains_key(s) && !hydrated_occ_syms.contains(s))
         })
@@ -1583,6 +1620,18 @@ async fn hydrate_from_broker_quotes(
         let px_f64 = px.to_f64();
         let bid_f64 = lq.bid_price.filter(|p| p.is_positive()).map(|p| p.to_f64());
         let ask_f64 = lq.ask_price.filter(|p| p.is_positive()).map(|p| p.to_f64());
+        let existing_live_quote = |existing: &Value| LiveQuote {
+            symbol: sym.clone(),
+            bid_price: quote_decimal_field(existing, &["bid", "bid_price"]),
+            ask_price: quote_decimal_field(existing, &["ask", "ask_price"]),
+            last_price: quote_decimal_field(existing, &["price", "last_price", "last"]),
+            timestamp_utc: existing
+                .get("as_of_utc")
+                .or_else(|| existing.get("timestamp_utc"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+        };
+        let mut backfill_book_only = false;
         let replace_quote = match quotes.get(&sym) {
             None => true,
             Some(existing) if quote_needs_broker_refresh(existing, now_utc, max_quote_age_secs) => {
@@ -1595,18 +1644,20 @@ async fn hydrate_from_broker_quotes(
                 if matches!(existing_src.as_str(), "daily_parquet" | "parquet" | "eod_close") {
                     true
                 } else {
-                    let ex_lq = LiveQuote {
-                        symbol: sym.clone(),
-                        bid_price: quote_decimal_field(existing, &["bid", "bid_price"]),
-                        ask_price: quote_decimal_field(existing, &["ask", "ask_price"]),
-                        last_price: quote_decimal_field(existing, &["price", "last_price", "last"]),
-                        timestamp_utc: existing
-                            .get("as_of_utc")
-                            .or_else(|| existing.get("timestamp_utc"))
-                            .and_then(Value::as_str)
-                            .map(ToString::to_string),
-                    };
+                    let ex_lq = existing_live_quote(existing);
                     should_prefer_broker_quote(Some(&ex_lq), &lq)
+                }
+            }
+            Some(existing)
+                if quote_missing_two_sided_book(existing)
+                    && broker_quote_is_fresh_two_sided(&lq, now_utc, max_quote_age_secs) =>
+            {
+                let ex_lq = existing_live_quote(existing);
+                if should_prefer_broker_quote(Some(&ex_lq), &lq) {
+                    true
+                } else {
+                    backfill_book_only = true;
+                    false
                 }
             }
             Some(_) => false,
@@ -1626,6 +1677,15 @@ async fn hydrate_from_broker_quotes(
             obj.insert("as_of_utc".into(), Value::String(as_of.clone()));
             obj.insert("source".into(), Value::String("broker".into()));
             quotes.insert(sym.clone(), Value::Object(obj));
+        } else if backfill_book_only {
+            if let (Some(b), Some(a), Some(Value::Object(obj))) =
+                (bid_f64, ask_f64, quotes.get_mut(&sym))
+            {
+                obj.insert("bid".into(), serde_json::json!(b));
+                obj.insert("bid_price".into(), serde_json::json!(b));
+                obj.insert("ask".into(), serde_json::json!(a));
+                obj.insert("ask_price".into(), serde_json::json!(a));
+            }
         }
         if !hydrated_occ_syms.contains(&sym) {
             match ground_truth.get_mut(&sym) {
@@ -6634,6 +6694,30 @@ pub async fn build_stage_a_live_quotes(
             for (sym, q) in broker_quotes {
                 if should_prefer_broker_quote(out.get(&sym), &q) {
                     out.insert(sym, q);
+                } else if let Some(existing) = out.get_mut(&sym) {
+                    let missing_book = existing.bid_price.filter(|p| p.is_positive()).is_none()
+                        || existing.ask_price.filter(|p| p.is_positive()).is_none();
+                    if missing_book {
+                        if let (Some(b), Some(a)) = (
+                            q.bid_price.filter(|p| p.is_positive()),
+                            q.ask_price.filter(|p| p.is_positive()),
+                        ) {
+                            let within_60s = existing
+                                .timestamp_utc
+                                .as_deref()
+                                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s.trim()).ok())
+                                .zip(
+                                    q.timestamp_utc.as_deref().and_then(|s| {
+                                        chrono::DateTime::parse_from_rfc3339(s.trim()).ok()
+                                    }),
+                                )
+                                .is_some_and(|(et, ct)| (et - ct).num_seconds().abs() <= 60);
+                            if a >= b && within_60s {
+                                existing.bid_price = Some(b);
+                                existing.ask_price = Some(a);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -9976,5 +10060,199 @@ mod tests {
         ));
         assert_eq!(hits401.load(std::sync::atomic::Ordering::SeqCst), 1);
         srv401.abort();
+    }
+
+    #[tokio::test]
+    async fn hydrate_from_broker_quotes_backfills_two_sided_book_for_fresh_last_only_platform_quotes() {
+        use bytes::Bytes;
+        use http_body_util::Full;
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper::{Response, StatusCode};
+        use hyper_util::rt::TokioIo;
+        use std::convert::Infallible;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| async move {
+                        let path = req.uri().path();
+                        let (code, body) = match path {
+                            "/v1/quotes/latest" => (
+                                200u16,
+                                serde_json::json!({
+                                    "quotes": {
+                                        "SOXL": {
+                                            "symbol": "SOXL",
+                                            "bid_price": "42.55",
+                                            "ask_price": "42.56",
+                                            "last_price": "42.555",
+                                            "timestamp_utc": "2026-12-17T16:01:03Z"
+                                        },
+                                        "QQQ": {
+                                            "symbol": "QQQ",
+                                            "bid_price": "659.08",
+                                            "ask_price": "659.33",
+                                            "last_price": "659.205",
+                                            "timestamp_utc": "2026-12-17T16:01:01Z"
+                                        },
+                                        "TQQQ": {
+                                            "symbol": "TQQQ",
+                                            "bid_price": "49.10",
+                                            "ask_price": "49.20",
+                                            "last_price": "49.15",
+                                            "timestamp_utc": "2026-12-17T13:30:00Z"
+                                        }
+                                    }
+                                }),
+                            ),
+                            _ => (404u16, serde_json::json!({ "error": "unexpected_route" })),
+                        };
+                        let bytes = serde_json::to_vec(&body).unwrap();
+                        let resp = Response::builder()
+                            .status(StatusCode::from_u16(code).unwrap())
+                            .header("content-type", "application/json")
+                            .body(Full::new(Bytes::from(bytes)))
+                            .unwrap();
+                        Ok::<_, Infallible>(resp)
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let broker = crate::broker::gateway::TradeGatewayBroker::new(
+            format!("http://127.0.0.1:{}", addr.port()),
+            Some("loopback-quotes-tok".to_string()),
+            crate::config::ExecutionEnv::Paper,
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-17T16:01:05Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let symbols = vec!["SOXL".to_string(), "QQQ".to_string(), "TQQQ".to_string()];
+        let mut quotes = BTreeMap::new();
+        // SOXL: fresh Finnhub quote missing bid/ask; broker quote is strictly newer -> full replace.
+        quotes.insert(
+            "SOXL".to_string(),
+            serde_json::json!({
+                "symbol": "SOXL",
+                "price": 42.60,
+                "bid": null,
+                "ask": null,
+                "as_of_utc": "2026-12-17T16:00:52Z",
+                "source": "finnhub_live"
+            }),
+        );
+        // QQQ: fresh Yahoo quote missing bid/ask; broker quote is 2s older yet fresh -> backfill bid/ask.
+        quotes.insert(
+            "QQQ".to_string(),
+            serde_json::json!({
+                "symbol": "QQQ",
+                "price": 659.21,
+                "bid": null,
+                "ask": null,
+                "as_of_utc": "2026-12-17T16:01:03Z",
+                "source": "yahoo_v8_1m_prepost"
+            }),
+        );
+        // TQQQ: fresh Yahoo quote missing bid/ask; broker quote is 2.5h stale -> must NOT clobber/backfill.
+        quotes.insert(
+            "TQQQ".to_string(),
+            serde_json::json!({
+                "symbol": "TQQQ",
+                "price": 49.77,
+                "bid": null,
+                "ask": null,
+                "as_of_utc": "2026-12-17T16:01:03Z",
+                "source": "yahoo_v8_1m_prepost"
+            }),
+        );
+
+        let mk_pack = |sym: &str, px: &str| GroundTruthPackProto {
+            snapshot_id: format!("snap-{sym}"),
+            symbol: sym.to_string(),
+            as_of_utc: "2026-12-17T16:01:00Z".to_string(),
+            snapshot_sha256: "abc".to_string(),
+            spot_price: DecimalValue::from_fixed(FixedDecimal::from_str_exact(px).unwrap()).ok(),
+            numeric_ground_truth: BTreeMap::from([(
+                "spot_price".to_string(),
+                px.parse::<f64>().unwrap(),
+            )]),
+            decision_card_json: String::new(),
+            expires_at_utc: "2026-12-17T16:16:00Z".to_string(),
+            hydrated_options: Vec::new(),
+        };
+        let mut ground_truth = BTreeMap::from([
+            ("SOXL".to_string(), mk_pack("SOXL", "42.60")),
+            ("QQQ".to_string(), mk_pack("QQQ", "659.21")),
+            ("TQQQ".to_string(), mk_pack("TQQQ", "49.77")),
+        ]);
+
+        // Also check build_stage_a_live_quotes directly on raw last-only platform quotes.
+        let stage_a = build_stage_a_live_quotes(&quotes, &broker, &symbols).await;
+        assert_eq!(
+            stage_a["SOXL"].bid_price,
+            Some(FixedDecimal::from_str_exact("42.55").unwrap())
+        );
+        assert_eq!(
+            stage_a["QQQ"].bid_price,
+            Some(FixedDecimal::from_str_exact("659.08").unwrap())
+        );
+        assert_eq!(
+            stage_a["QQQ"].ask_price,
+            Some(FixedDecimal::from_str_exact("659.33").unwrap())
+        );
+        assert_eq!(
+            stage_a["TQQQ"].bid_price, None,
+            "stale 2.5h broker quote must not backfill Stage A live quote"
+        );
+
+        hydrate_from_broker_quotes(
+            &broker,
+            &symbols,
+            &mut quotes,
+            &mut ground_truth,
+            &BTreeMap::new(),
+            now,
+            300,
+            true,
+        )
+        .await;
+
+        // SOXL replaced with fresher two-sided broker quote.
+        assert_eq!(quotes["SOXL"]["source"], "broker");
+        assert_eq!(quotes["SOXL"]["bid"], 42.55);
+        assert_eq!(quotes["SOXL"]["ask"], 42.56);
+        assert_eq!(ground_truth["SOXL"].numeric_ground_truth.get("bid_price"), Some(&42.55));
+        assert_eq!(ground_truth["SOXL"].numeric_ground_truth.get("ask_price"), Some(&42.56));
+
+        // QQQ preserved fresher Yahoo price/timestamp while backfilling live broker bid/ask.
+        assert_eq!(quotes["QQQ"]["source"], "yahoo_v8_1m_prepost");
+        assert_eq!(quotes["QQQ"]["price"], 659.21);
+        assert_eq!(quotes["QQQ"]["bid"], 659.08);
+        assert_eq!(quotes["QQQ"]["ask"], 659.33);
+        assert_eq!(ground_truth["QQQ"].numeric_ground_truth.get("bid_price"), Some(&659.08));
+        assert_eq!(ground_truth["QQQ"].numeric_ground_truth.get("ask_price"), Some(&659.33));
+
+        // TQQQ untouched because broker quote was 2.5h stale.
+        assert_eq!(quotes["TQQQ"]["source"], "yahoo_v8_1m_prepost");
+        assert_eq!(quotes["TQQQ"]["price"], 49.77);
+        assert!(quotes["TQQQ"]["bid"].is_null());
+        assert!(quotes["TQQQ"]["ask"].is_null());
+        assert!(!ground_truth["TQQQ"].numeric_ground_truth.contains_key("bid_price"));
+
+        srv.abort();
     }
 }
