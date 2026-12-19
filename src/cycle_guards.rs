@@ -29,6 +29,21 @@ pub fn should_skip_closed_session_llm(
     !session.can_trade_equities() && !allow_off_hours_paper_orders
 }
 
+/// Returns `true` when LLM cycle polling should be skipped because either equities/options
+/// cannot trade in the active session (`Closed` / `MaintenanceBreak`) OR the session is
+/// extended-hours (`PreMarket` / `AfterHours` / `Overnight`) while `allow_extended_hours` is
+/// `false` (and off-hours paper orders are disabled).
+pub fn should_skip_non_tradeable_session_llm(
+    session: MarketSession,
+    allow_extended_hours: bool,
+    allow_off_hours_paper_orders: bool,
+) -> bool {
+    if should_skip_closed_session_llm(session, allow_off_hours_paper_orders) {
+        return true;
+    }
+    !allow_extended_hours && session.is_extended_hours() && !allow_off_hours_paper_orders
+}
+
 /// Builds a deterministic stand-pat `AdapterDecision` without calling an LLM.
 pub fn closed_session_stand_pat_decision(session: MarketSession) -> AdapterDecision {
     let _ = session;
