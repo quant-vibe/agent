@@ -2,7 +2,8 @@ use crate::adapters::openai_sdk::{
     execute_chat_completion_via_sdk, validate_api_key_header, validate_sdk_base_url, SdkCallError,
 };
 use crate::adapters::{
-    capital_productivity_prompt_banner, daily_drawdown_prompt_banner,
+    capital_productivity_prompt_banner, compact_desk_cards_for_cycle,
+    compact_ground_truth_for_prompt, compact_open_orders_for_prompt, daily_drawdown_prompt_banner,
     decision_output_contract_prompt, effective_buy_funds_prompt_banner,
     hydrated_options_prompt_banner, invested_capital_cap_prompt_banner,
     parse_adapter_decision_json, same_session_churn_cooldown_prompt_banner,
@@ -218,6 +219,9 @@ impl DecisionAdapter for OpenAiCompatibleAdapter {
     async fn decide(&self, ctx: &CycleContext) -> Result<AdapterDecision, AdapterError> {
         let system_prompt = build_openai_system_prompt(ctx);
 
+        let compact_cards = compact_desk_cards_for_cycle(ctx);
+        let compact_ground_truth = compact_ground_truth_for_prompt(&ctx.ground_truth);
+        let compact_open_orders = compact_open_orders_for_prompt(&ctx.open_orders);
         let effective_buy_funds = ctx.effective_buy_funds_summary();
         let invested_cap = ctx.invested_cap_state();
         let invested_cap_json = invested_cap.as_ref().and_then(|r| r.as_ref().ok());
@@ -236,16 +240,16 @@ impl DecisionAdapter for OpenAiCompatibleAdapter {
             "account": ctx.account,
             "effective_available_buy_funds": effective_buy_funds,
             "invested_capital_cap": invested_cap_json,
-            "open_orders": ctx.open_orders,
+            "open_orders": compact_open_orders,
             "unprotected_holdings": ctx.unprotected_holdings,
             "wash_sale_cooldowns": crate::adapters::visible_wash_sale_cooldowns(
                 ctx.risk_policy.wash_sale_policy,
                 &ctx.wash_sale_cooldowns,
             ),
             "quotes": ctx.quotes,
-            "ground_truth": ctx.ground_truth,
+            "ground_truth": compact_ground_truth,
             "option_chains": ctx.option_chains,
-            "desk_cards": ctx.desk_cards,
+            "desk_cards": compact_cards,
         });
         // Preserve deterministic alphabetical top-level key ordering even when transitive
         // dependencies enable `serde_json/preserve_order`.
@@ -253,7 +257,7 @@ impl DecisionAdapter for OpenAiCompatibleAdapter {
             .as_object()
             .map(|obj| obj.iter().map(|(k, v)| (k.as_str(), v)).collect())
             .unwrap_or_default();
-        let user_payload = serde_json::to_string_pretty(&ordered_payload)
+        let user_payload = serde_json::to_string(&ordered_payload)
             .map_err(|e| AdapterError::Parse(e.to_string()))?;
 
         let mut req_body = ChatCompletionRequest {

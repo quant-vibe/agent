@@ -3,7 +3,7 @@ slug: system-short-term-alpha
 name: Short-Term Alpha
 summary: Risk-disciplined momentum, catalyst, and breakout trading strategy targeting positive expectancy (>= 1.5:1 entry reward-to-risk) via selective A+ liquid entries, ATR-scaled breakeven+ profit ratcheting, analysis-driven structural stop-losses, and strict RTH/extended-hours anti-panic-sell discipline.
 category: momentum_short_term
-version: 1.4.0
+version: 1.5.0
 recommended_adapter: openai_compatible
 risk_profile:
   allow_options: true
@@ -71,4 +71,5 @@ required_mcp_tools:
 ## Numerical Grounding & Compliance
 
 - **Dexter `<= 1.0%` Grounding Rule:** Every figure cited in `cited_metrics`, `reviewed_investments`, and option contract parameters (OCC symbol, strike, expiration, live bid/ask/mark, spot price, `ATR%`) must reconcile within `<= 1.0%` relative error against the active `GroundTruthPack` and hydrated option chain context.
+- **Research & Output Efficiency (Quota Discipline):** Start from the inline `quotes`, `ground_truth`, `option_chains`, and `desk_cards`. Invoke heavy MCP tools (`get_candlestick_volume_analysis`, `get_option_chain`, `get_latest_news`, `get_tactical_card`) only for the 1–3 finalist candidates or holdings with a material move/catalyst gap (target `<= 6` tool calls per cycle; do not re-read `SKILL.md` on routine stand-pat checks). Keep `reviewed_investments` detailed only for proposed orders, adjustments, unprotected holdings, and watchlist pins; use terse 1-line summaries (`<= 15` words/field) on unchanged or skipped names.
 - **Clean Telemetry:** Keep rationales crisp, quantitative, and completely free of secrets, PII, or non-public environment metadata.

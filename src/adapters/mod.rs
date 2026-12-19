@@ -1154,10 +1154,16 @@ pub fn decision_output_contract_prompt(decision_mode: &str) -> String {
            `open_orders` whose broker `status` is `held` (non-replaceable child legs).\n\
          - `run_analysis.reviewed_investments`: MUST be a JSON array of objects (never strings); \
            each `key_metrics` MUST be a JSON array of `{{\"label\": \"...\", \"value\": \"...\"}}` objects, \
-           and `conviction` must be an integer `0..100`.\n\
+           and `conviction` must be an integer `0..100`. Keep it **concise** to conserve quota: include \
+           full `opinion_summary`/`bull_case`/`bear_case`/`decision_reason` ONLY for symbols with proposed \
+           `orders`, `order_adjustments`, `unprotected_holdings`, or explicit `AI_TRADER_WATCHLIST` pins. \
+           For unchanged/protected holdings or skipped/AVOID discovery tickers, use <= 15 words per text \
+           field (omit verbose essays) and cap `reviewed_investments` to <= 10 entries total (plus any \
+           required watchlist/holding entries).\n\
          - `run_analysis.thinking_process`: MUST be a JSON array of step objects \
            `{{\"step\": 1, \"phase\": \"...\", \"title\": \"...\", \"reasoning\": \"...\", \"conclusion\": \"...\"}}` \
-           (NEVER a prose string).\n\
+           (NEVER a prose string; keep concise: <= 3 terse steps, <= 25 words per `reasoning`/`conclusion`). \
+           When `orders: []` and `order_adjustments: []`, target a compact total JSON response under ~1,500 tokens.\n\
          - `cited_metrics`: JSON object containing ONLY numeric market metrics from the fetched \
            `ground_truth` GroundTruthPacks and pre-hydrated `option_chains` (format `\"{{SYMBOL}}.{{metric}}\"`, \
            e.g. `\"NVDA.spot_price\"`, `\"NVDA.roic_5y_median\"`, or for hydrated options \
@@ -1870,8 +1876,9 @@ fn allow_tools_prompt_appendix_with_shell_readonly(
     };
     format!(
         "{required_tools_line}\
-         \n- News fallback: if `get_latest_news(symbol)` returns `items: []` for a symbol with an active catalyst, earnings event, or notable price move, use `search_web` as a fallback to verify current news.\
-         \n- Skills: if `<skills>` entries are present, {skill_read_guidance}.\
+         \n- Tool budget (strict quota discipline): Rely on the pre-loaded inline `quotes`, `ground_truth`, `option_chains`, and `desk_cards` FIRST. Do NOT fan out MCP calls (`get_candlestick_volume_analysis`, `get_latest_news`, `get_tactical_card`, `inspect_ticker`) across every symbol in the universe; call deep MCP tools ONLY for the 1–3 finalist symbols where you are actively considering opening, closing, or adjusting an order (or when a holding has a material move/catalyst gap). Target <= 6 tool calls per cycle (0–2 on stand-pat cycles).\
+         \n- News fallback: if `get_latest_news(symbol)` returns `items: []` for a finalist symbol with an active catalyst, earnings event, or notable price move, use `search_web` as a fallback to verify current news.\
+         \n- Skills: if `<skills>` entries are present and you need strategy rule clarification (do NOT re-read `SKILL.md` on routine stand-pat/monitoring cycles), {skill_read_guidance}.\
          \n- Broker opposite-side leg rule: Alpaca rejects new same-symbol `BUY` orders while an opposite-side `SELL STOP` or `SELL STOP_LIMIT` leg is resting (FINRA 5210), so do not propose doomed add-on buys against resting stops."
     )
 }
@@ -1939,6 +1946,15 @@ pub fn build_capital_deployment(
     }
 }
 
+fn is_empty_json(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::Array(a) => a.is_empty(),
+        Value::Object(m) => m.is_empty(),
+        _ => false,
+    }
+}
+
 fn strip_nested_card_bloat(value: &Value) -> Value {
     match value {
         Value::Object(map) => {
@@ -1950,8 +1966,9 @@ fn strip_nested_card_bloat(value: &Value) -> Value {
                 ) {
                     continue;
                 }
-                if !v.is_null() {
-                    out.insert(k.clone(), strip_nested_card_bloat(v));
+                let cleaned = strip_nested_card_bloat(v);
+                if !is_empty_json(&cleaned) {
+                    out.insert(k.clone(), cleaned);
                 }
             }
             Value::Object(out)
@@ -1961,10 +1978,168 @@ fn strip_nested_card_bloat(value: &Value) -> Value {
     }
 }
 
+fn compact_quality_field(value: &Value) -> Value {
+    let Some(map) = value.as_object() else {
+        return strip_nested_card_bloat(value);
+    };
+    let mut out = serde_json::Map::new();
+    for (k, v) in map {
+        // Drop per-factor rubric definitions/N/A rows (saves ~1.5KB per desk card).
+        if k == "factors" {
+            continue;
+        }
+        let cleaned = strip_nested_card_bloat(v);
+        if !is_empty_json(&cleaned) {
+            out.insert(k.clone(), cleaned);
+        }
+    }
+    Value::Object(out)
+}
+
+fn compact_signal_item(value: &Value) -> Value {
+    let Some(map) = value.as_object() else {
+        return strip_nested_card_bloat(value);
+    };
+    const KEEP_SIGNAL_KEYS: &[&str] = &[
+        "id",
+        "evidence_id",
+        "direction",
+        "as_of",
+        "panel",
+        "score",
+        "label",
+    ];
+    let mut out = serde_json::Map::new();
+    for &k in KEEP_SIGNAL_KEYS {
+        if let Some(v) = map.get(k) {
+            let cleaned = strip_nested_card_bloat(v);
+            if !is_empty_json(&cleaned) {
+                out.insert(k.to_string(), cleaned);
+            }
+        }
+    }
+    if out.is_empty() {
+        strip_nested_card_bloat(value)
+    } else {
+        Value::Object(out)
+    }
+}
+
+fn extract_veto_codes(value: &Value) -> Vec<Value> {
+    let Some(arr) = value.as_array() else {
+        return Vec::new();
+    };
+    let mut codes = Vec::new();
+    for item in arr {
+        if let Some(code) = item
+            .get("code")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            codes.push(Value::String(code.to_string()));
+        } else if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            codes.push(Value::String(s.to_string()));
+        }
+    }
+    codes
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn round_metric_for_prompt(v: f64) -> f64 {
+    if !v.is_finite() || v.abs() >= 1_000_000.0 {
+        return v;
+    }
+    let scale = if v.abs() >= 1.0 {
+        10_000.0
+    } else {
+        1_000_000.0
+    };
+    (v * scale).round() / scale
+}
+
+fn is_actionable_card_verdict(obj: &serde_json::Map<String, Value>) -> bool {
+    for key in ["verdict", "action"] {
+        if let Some(s) = obj.get(key).and_then(Value::as_str) {
+            let up = s.trim().to_ascii_uppercase();
+            if ["BUY", "SELL", "ACCUMULATE", "TRIM", "SHORT", "COVER"]
+                .iter()
+                .any(|tok| up.contains(tok))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn summarize_background_desk_card(val: &Value) -> Value {
+    let Some(obj) = val.as_object() else {
+        return val.clone();
+    };
+    let mut out = serde_json::Map::new();
+    for key in ["symbol", "verdict", "action", "discovery_rank_bucket"] {
+        if let Some(v) = obj.get(key).filter(|v| !is_empty_json(v)) {
+            out.insert(key.to_string(), v.clone());
+        }
+    }
+    if let Some(h) = obj
+        .get("headline")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.insert(
+            "headline".to_string(),
+            Value::String(truncate_chars(h, 120)),
+        );
+    }
+    if let Some(q) = obj
+        .get("discovery_quick_summary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.insert(
+            "discovery_quick_summary".to_string(),
+            Value::String(truncate_chars(q, 160)),
+        );
+    }
+    if let Some(last) = obj
+        .get("price")
+        .and_then(Value::as_object)
+        .and_then(|p| p.get("last").or_else(|| p.get("last_close")))
+        .filter(|v| !v.is_null())
+    {
+        out.insert("price".to_string(), last.clone());
+    }
+    if let Some(arr) = obj.get("codes").and_then(Value::as_array) {
+        let codes: Vec<Value> = arr.iter().take(4).cloned().collect();
+        if !codes.is_empty() {
+            out.insert("codes".to_string(), Value::Array(codes));
+        }
+    } else if let Some(v) = obj.get("vetoes") {
+        let codes: Vec<Value> = extract_veto_codes(v).into_iter().take(4).collect();
+        if !codes.is_empty() {
+            out.insert("codes".to_string(), Value::Array(codes));
+        }
+    }
+    Value::Object(out)
+}
+
 /// Compacts raw desk cards for inline LLM prompts by dropping duplicate/verbose audit blobs
-/// (`card_blob`, `evidence_coverage`, `checklist`, `research_refs`, etc.) while keeping all
-/// high-signal verdict, price, valuation, quality, regime, governor, position plan, and top
-/// why/risks/signals entries.
+/// (`card_blob`, `evidence_coverage`, `checklist`, `research_refs`, `quality.factors`, verbose
+/// `vetoes` prose, and empty/null fields) while keeping all high-signal verdict, price, valuation,
+/// quality summary, regime, governor, position plan, and top why/risks/signals entries.
 pub(crate) fn compact_desk_cards_for_prompt(
     cards: &BTreeMap<String, Value>,
 ) -> BTreeMap<String, Value> {
@@ -1976,16 +2151,13 @@ pub(crate) fn compact_desk_cards_for_prompt(
         "horizon",
         "as_of_utc",
         "verdict",
-        "verdict_label",
         "action",
         "model",
         "headline",
         "rationale",
         "codes",
-        "vetoes",
         "price",
         "valuation",
-        "quality",
         "regime",
         "governor",
         "position_plan",
@@ -2003,27 +2175,223 @@ pub(crate) fn compact_desk_cards_for_prompt(
         let mut out = serde_json::Map::new();
         for &key in KEEP_KEYS {
             if let Some(v) = obj.get(key) {
-                if !v.is_null() {
-                    out.insert(key.to_string(), strip_nested_card_bloat(v));
+                let cleaned = strip_nested_card_bloat(v);
+                if !is_empty_json(&cleaned) {
+                    out.insert(key.to_string(), cleaned);
                 }
+            }
+        }
+        // Only retain `verdict_label` when concise `verdict` is absent.
+        if !out.contains_key("verdict") {
+            if let Some(v) = obj.get("verdict_label") {
+                let cleaned = strip_nested_card_bloat(v);
+                if !is_empty_json(&cleaned) {
+                    out.insert("verdict_label".to_string(), cleaned);
+                }
+            }
+        }
+        // Collapse `vetoes` prose objects to code strings when `codes` is absent.
+        if !out.contains_key("codes") {
+            if let Some(v) = obj.get("vetoes") {
+                let codes = extract_veto_codes(v);
+                if !codes.is_empty() {
+                    out.insert("codes".to_string(), Value::Array(codes));
+                }
+            }
+        }
+        if let Some(q) = obj.get("quality") {
+            let cleaned = compact_quality_field(q);
+            if !is_empty_json(&cleaned) {
+                out.insert("quality".to_string(), cleaned);
             }
         }
         for &(key, cap) in CAPPED_ARRAYS {
             if let Some(v) = obj.get(key) {
                 if let Some(arr) = v.as_array() {
                     if !arr.is_empty() {
-                        let sliced: Vec<Value> =
-                            arr.iter().take(cap).map(strip_nested_card_bloat).collect();
+                        let sliced: Vec<Value> = if key == "signals" {
+                            arr.iter().take(cap).map(compact_signal_item).collect()
+                        } else {
+                            arr.iter().take(cap).map(strip_nested_card_bloat).collect()
+                        };
                         out.insert(key.to_string(), Value::Array(sliced));
                     }
                 } else if !v.is_null() {
-                    out.insert(key.to_string(), strip_nested_card_bloat(v));
+                    let cleaned = if key == "signals" {
+                        compact_signal_item(v)
+                    } else {
+                        strip_nested_card_bloat(v)
+                    };
+                    if !is_empty_json(&cleaned) {
+                        out.insert(key.to_string(), cleaned);
+                    }
                 }
             }
         }
         compacted.insert(sym.clone(), Value::Object(out));
     }
     compacted
+}
+
+/// Context-aware desk-card compaction: preserves full compact cards for held positions,
+/// unprotected holdings, open-order symbols, watched/strategy-pool pins, permission-feedback
+/// symbols, and actionable BUY/SELL/TRIM/SHORT verdicts; summarizes passive background discovery
+/// cards (`SKIP`/`PASS`/`AVOID`/`HOLD`) to a minimal stub to prevent prompt bloat.
+pub(crate) fn compact_desk_cards_for_cycle(ctx: &CycleContext) -> BTreeMap<String, Value> {
+    let mut priority: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for p in &ctx.account.positions {
+        if !p.quantity.is_zero() {
+            priority.insert(canonicalize_symbol(&p.symbol));
+        }
+    }
+    for h in &ctx.unprotected_holdings {
+        priority.insert(canonicalize_symbol(&h.symbol));
+    }
+    for o in &ctx.open_orders {
+        priority.insert(canonicalize_symbol(&o.symbol));
+    }
+    for s in &ctx.watched_symbols {
+        priority.insert(canonicalize_symbol(s));
+    }
+    for item in &ctx.strategy_pool_items {
+        priority.insert(canonicalize_symbol(&item.symbol));
+    }
+    for fb in &ctx.permission_feedback {
+        priority.insert(canonicalize_symbol(&fb.symbol));
+    }
+
+    let mut full_subset = BTreeMap::new();
+    let mut compacted = BTreeMap::new();
+    for (sym, val) in &ctx.desk_cards {
+        let canon = canonicalize_symbol(sym);
+        let is_priority = priority.contains(&canon)
+            || val.as_object().is_some_and(is_actionable_card_verdict);
+        if is_priority {
+            full_subset.insert(sym.clone(), val.clone());
+        } else {
+            compacted.insert(sym.clone(), summarize_background_desk_card(val));
+        }
+    }
+    for (sym, card) in compact_desk_cards_for_prompt(&full_subset) {
+        compacted.insert(sym, card);
+    }
+    compacted
+}
+
+/// Compacts `GroundTruthPackProto` entries strictly for inline LLM prompt serialization
+/// (leaves `ctx.ground_truth` intact for authoritative Dexter `<= 1.0%` validation).
+/// Drops `snapshot_sha256`, `decision_card_json`, and `expires_at_utc`, encodes `spot_price`
+/// as a plain JSON number, and rounds floats to 4dp (`>= 1.0`) / 6dp (`< 1.0`).
+pub(crate) fn compact_ground_truth_for_prompt(
+    ground_truth: &BTreeMap<String, GroundTruthPackProto>,
+) -> BTreeMap<String, Value> {
+    let mut out = BTreeMap::new();
+    for (sym, pack) in ground_truth {
+        let mut obj = serde_json::Map::new();
+        if !pack.snapshot_id.is_empty() {
+            obj.insert(
+                "snapshot_id".to_string(),
+                Value::String(pack.snapshot_id.clone()),
+            );
+        }
+        if !pack.symbol.is_empty() {
+            obj.insert("symbol".to_string(), Value::String(pack.symbol.clone()));
+        }
+        if !pack.as_of_utc.is_empty() {
+            obj.insert(
+                "as_of_utc".to_string(),
+                Value::String(pack.as_of_utc.clone()),
+            );
+        }
+        if let Some(spot) = pack.spot_fixed() {
+            let rounded = round_metric_for_prompt(spot.to_f64());
+            if let Some(num) = serde_json::Number::from_f64(rounded) {
+                obj.insert("spot_price".to_string(), Value::Number(num));
+            }
+        }
+        if !pack.numeric_ground_truth.is_empty() {
+            let mut nums = serde_json::Map::new();
+            for (k, &v) in &pack.numeric_ground_truth {
+                if let Some(num) = serde_json::Number::from_f64(round_metric_for_prompt(v)) {
+                    nums.insert(k.clone(), Value::Number(num));
+                }
+            }
+            if !nums.is_empty() {
+                obj.insert("numeric_ground_truth".to_string(), Value::Object(nums));
+            }
+        }
+        if !pack.decision_card_json.trim().is_empty() {
+            obj.insert(
+                "decision_card_json".to_string(),
+                Value::String(pack.decision_card_json.clone()),
+            );
+        }
+        if !pack.hydrated_options.is_empty() {
+            if let Ok(opts) = serde_json::to_value(&pack.hydrated_options) {
+                obj.insert("hydrated_options".to_string(), opts);
+            }
+        }
+        out.insert(sym.clone(), Value::Object(obj));
+    }
+    out
+}
+
+/// Compacts `OpenOrder` records for inline LLM prompts by omitting `null` fields and
+/// non-actionable UUID/timestamp metadata (`client_order_id`, `submitted_at_utc`).
+pub(crate) fn compact_open_orders_for_prompt(open_orders: &[OpenOrder]) -> Vec<Value> {
+    let mut out = Vec::with_capacity(open_orders.len());
+    for ord in open_orders {
+        let mut m = serde_json::Map::new();
+        m.insert(
+            "broker_order_ref".to_string(),
+            Value::String(ord.broker_order_ref.clone()),
+        );
+        m.insert("symbol".to_string(), Value::String(ord.symbol.clone()));
+        m.insert(
+            "asset_type".to_string(),
+            serde_json::to_value(ord.asset_type).unwrap_or(Value::Null),
+        );
+        m.insert(
+            "side".to_string(),
+            serde_json::to_value(ord.side).unwrap_or(Value::Null),
+        );
+        m.insert(
+            "order_type".to_string(),
+            serde_json::to_value(ord.order_type).unwrap_or(Value::Null),
+        );
+        m.insert("quantity".to_string(), Value::String(ord.quantity.to_string()));
+        if !ord.filled_quantity.is_zero() {
+            m.insert(
+                "filled_quantity".to_string(),
+                Value::String(ord.filled_quantity.to_string()),
+            );
+        }
+        m.insert(
+            "remaining_quantity".to_string(),
+            Value::String(ord.remaining_quantity.to_string()),
+        );
+        if let Some(v) = ord.notional {
+            m.insert("notional".to_string(), Value::String(v.to_string()));
+        }
+        if let Some(v) = ord.limit_price {
+            m.insert("limit_price".to_string(), Value::String(v.to_string()));
+        }
+        if let Some(v) = ord.stop_price {
+            m.insert("stop_price".to_string(), Value::String(v.to_string()));
+        }
+        m.insert("status".to_string(), Value::String(ord.status.clone()));
+        if let Some(ref c) = ord.order_class {
+            m.insert("order_class".to_string(), Value::String(c.clone()));
+        }
+        if let Some(ref tif) = ord.time_in_force {
+            m.insert("time_in_force".to_string(), Value::String(tif.clone()));
+        }
+        if let Some(ref pid) = ord.parent_order_id {
+            m.insert("parent_order_id".to_string(), Value::String(pid.clone()));
+        }
+        out.push(Value::Object(m));
+    }
+    out
 }
 
 fn extract_json_object(raw: &str) -> Option<&str> {
@@ -2745,5 +3113,175 @@ Note an illustrative trailing example:
                 assert!(!prompt.contains("WASH_SALE_GUIDELINE"));
             }
         }
+    }
+
+    #[test]
+    fn prompt_compaction_shrinks_desk_cards_ground_truth_and_open_orders_for_quota() {
+        let mut ctx = CycleContext {
+            run_id: "run-compact-quota".to_string(),
+            agent_id: "ag-compact-quota".to_string(),
+            template: crate::templates::parse_template_markdown(
+                "---\nname: Short Alpha\nslug: system-short-term-alpha\n---\nTrade cleanly.",
+            )
+            .unwrap(),
+            account: AccountSnapshot {
+                equity_nav: FixedDecimal::from_str_exact("5000").unwrap(),
+                cash: FixedDecimal::from_str_exact("2500").unwrap(),
+                buying_power: FixedDecimal::from_str_exact("2500").unwrap(),
+                positions: vec![crate::risk::PositionSnapshot {
+                    symbol: "NVDA".to_string(),
+                    asset_type: AssetType::Equity,
+                    quantity: FixedDecimal::from_str_exact("5").unwrap(),
+                    avg_cost: FixedDecimal::from_str_exact("120").unwrap(),
+                    mark_price: FixedDecimal::from_str_exact("125").unwrap(),
+                    market_value: FixedDecimal::from_str_exact("625").unwrap(),
+                    unrealized_pnl: FixedDecimal::from_str_exact("25").unwrap(),
+                    option_type: None,
+                    strike: None,
+                    expiration: None,
+                }],
+                ..AccountSnapshot::default()
+            },
+            open_orders: vec![OpenOrder {
+                broker_order_ref: "ord-1".to_string(),
+                client_order_id: "cid-very-long-uuid-1234567890".to_string(),
+                symbol: "NVDA".to_string(),
+                asset_type: AssetType::Equity,
+                side: OrderSide::Sell,
+                order_type: OrderType::Limit,
+                quantity: FixedDecimal::from_str_exact("5").unwrap(),
+                filled_quantity: FixedDecimal::ZERO,
+                remaining_quantity: FixedDecimal::from_str_exact("5").unwrap(),
+                notional: None,
+                limit_price: Some(FixedDecimal::from_str_exact("145").unwrap()),
+                stop_price: None,
+                status: "new".to_string(),
+                order_class: Some("bracket".to_string()),
+                time_in_force: Some("gtc".to_string()),
+                submitted_at_utc: Some("2026-12-18T14:30:00Z".to_string()),
+                parent_order_id: Some("parent-1".to_string()),
+            }],
+            quotes: BTreeMap::new(),
+            ground_truth: BTreeMap::from([(
+                "NVDA".to_string(),
+                GroundTruthPackProto {
+                    snapshot_id: "gt_nvda_1".to_string(),
+                    symbol: "NVDA".to_string(),
+                    as_of_utc: "2026-12-18T15:00:00Z".to_string(),
+                    snapshot_sha256: "a".repeat(64),
+                    spot_price: Some(crate::decimal::DecimalValue::new(125, 123_456_789).unwrap()),
+                    numeric_ground_truth: BTreeMap::from([
+                        ("close".to_string(), 125.12345678901234),
+                        ("atr_pct".to_string(), 0.023456789),
+                    ]),
+                    decision_card_json: String::new(),
+                    expires_at_utc: "2026-12-19T15:00:00Z".to_string(),
+                    hydrated_options: Vec::new(),
+                },
+            )]),
+            desk_cards: BTreeMap::from([
+                (
+                    "NVDA".to_string(),
+                    serde_json::json!({
+                        "symbol": "NVDA",
+                        "verdict": "HOLD",
+                        "verdict_label": "Verbose redundant label",
+                        "headline": "Held position",
+                        "quality": {
+                            "grade": "A",
+                            "score": 88.0,
+                            "factors": [{"id": "roic", "label": "5Y Median ROIC", "status": "unknown", "bad": 6.0, "good": 15.0}]
+                        },
+                        "vetoes": [{"code": "NONE_BLOCKING", "message": "Verbose prose message"}],
+                        "signals": [{"evidence_id": "breakout", "direction": "favorable", "effect": {"long_blob": "x".repeat(500)}}],
+                        "valuation": {"margin_of_safety_pct": 14.5}
+                    }),
+                ),
+                (
+                    "SKIPCO".to_string(),
+                    serde_json::json!({
+                        "symbol": "SKIPCO",
+                        "verdict": "SKIP",
+                        "verdict_label": "Skip for now — verbose",
+                        "headline": "Skip for now: Missing valuation sheet",
+                        "discovery_rank_bucket": "High-Velocity Breakouts",
+                        "discovery_quick_summary": "$183.41, +4.5% 1D, RSI 57",
+                        "price": {"last": 183.41, "source": "local_parquet"},
+                        "quality": {"grade": "F", "factors": [{"id": "x", "detail": "y".repeat(1200)}]},
+                        "vetoes": [{"code": "VALUATION_SHEET_MISSING", "message": "Cached valuation sheet is missing."}],
+                        "signals": [{"evidence_id": "falling_knife", "blob": "z".repeat(1200)}],
+                        "why": ["Long verbose paragraph that should not bloat passive SKIP cards"]
+                    }),
+                ),
+            ]),
+            symbols: vec!["NVDA".to_string(), "SKIPCO".to_string()],
+            benchmark_symbol: "SPY".to_string(),
+            risk_policy: RiskPolicy::default(),
+            market_session: None,
+            permission_summary: None,
+            permission_feedback: Vec::new(),
+            unprotected_holdings: Vec::new(),
+            wash_sale_cooldowns: Vec::new(),
+            same_session_closed: Vec::new(),
+            watched_symbols: Vec::new(),
+            strategy_pool_items: Vec::new(),
+            option_chains: BTreeMap::new(),
+            market_cycle: None,
+            effective_regime_guidance: None,
+        };
+
+        let cards = compact_desk_cards_for_cycle(&ctx);
+        // Priority held symbol keeps valuation/quality summary, drops quality.factors and verbose vetoes prose.
+        let nvda = cards.get("NVDA").expect("NVDA card");
+        assert!(nvda.get("valuation").is_some());
+        assert!(nvda.get("verdict_label").is_none());
+        assert!(nvda["quality"].get("factors").is_none());
+        assert_eq!(nvda["quality"]["grade"], "A");
+        assert_eq!(nvda["codes"], serde_json::json!(["NONE_BLOCKING"]));
+        assert!(nvda["signals"][0].get("effect").is_none());
+
+        // Passive non-held SKIP discovery card collapses to a tiny stub while preserving discovery bucket & summary.
+        let skipco = cards.get("SKIPCO").expect("SKIPCO stub");
+        assert_eq!(skipco["verdict"], "SKIP");
+        assert_eq!(skipco["discovery_rank_bucket"], "High-Velocity Breakouts");
+        assert_eq!(skipco["discovery_quick_summary"], "$183.41, +4.5% 1D, RSI 57");
+        assert!(skipco.get("quality").is_none());
+        assert!(skipco.get("signals").is_none());
+        assert!(skipco.get("why").is_none());
+        assert!(serde_json::to_string(skipco).unwrap().len() < 350);
+
+        // Compact ground truth drops sha/expiry/empty decision_card_json and flattens spot_price.
+        let gt = compact_ground_truth_for_prompt(&ctx.ground_truth);
+        let gt_nvda = gt.get("NVDA").unwrap();
+        assert!(gt_nvda.get("snapshot_sha256").is_none());
+        assert!(gt_nvda.get("expires_at_utc").is_none());
+        assert!(gt_nvda.get("decision_card_json").is_none());
+        assert_eq!(gt_nvda["spot_price"].as_f64(), Some(125.1235));
+        assert_eq!(gt_nvda["numeric_ground_truth"]["close"].as_f64(), Some(125.1235));
+
+        // Non-empty decision_card_json (e.g. causal replay) is preserved.
+        ctx.ground_truth.get_mut("NVDA").unwrap().decision_card_json =
+            r#"{"bars_count":3}"#.to_string();
+        let gt_replay = compact_ground_truth_for_prompt(&ctx.ground_truth);
+        assert_eq!(
+            gt_replay["NVDA"]["decision_card_json"].as_str(),
+            Some(r#"{"bars_count":3}"#)
+        );
+
+        // Compact open orders omit nulls, client_order_id, and submitted_at_utc.
+        let oo = compact_open_orders_for_prompt(&ctx.open_orders);
+        assert_eq!(oo.len(), 1);
+        assert!(oo[0].get("client_order_id").is_none());
+        assert!(oo[0].get("submitted_at_utc").is_none());
+        assert!(oo[0].get("stop_price").is_none());
+        assert!(oo[0].get("filled_quantity").is_none());
+        assert_eq!(oo[0]["broker_order_ref"], "ord-1");
+        assert_eq!(oo[0]["limit_price"], "145");
+
+        // Prompt includes tool budget and output conciseness directives.
+        let prompt = crate::adapters::agent_swarm::build_swarm_prompt(&ctx, "agent_acp").unwrap();
+        assert!(prompt.contains("Tool budget (strict quota discipline)"));
+        assert!(prompt.contains("Target <= 6 tool calls per cycle"));
+        assert!(prompt.contains("target a compact total JSON response under ~1,500 tokens"));
     }
 }

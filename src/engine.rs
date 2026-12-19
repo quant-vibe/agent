@@ -32,7 +32,7 @@ use crate::exit_manager::{
 };
 use crate::cycle_guards::{
     closed_session_stand_pat_decision, should_preserve_agent_open_order,
-    should_skip_closed_session_llm, validate_order_adjustment_risk_bounds,
+    should_skip_non_tradeable_session_llm, validate_order_adjustment_risk_bounds,
 };
 use crate::permission::{
     build_order_permission_input, build_permission_prompt_summary, build_sector_by_symbol,
@@ -2537,16 +2537,19 @@ pub async fn run_once_cycle(
         temp_ctx.account = pre_snapshot.clone();
     }
 
-    // 4. Invoke configured decision adapter (Turn 0) — skip when session cannot trade equities/options
-    //    and off-hours paper orders are disabled, while completing telemetry & fill sync cleanly.
-    let mut decision = if should_skip_closed_session_llm(
+    // 4. Invoke configured decision adapter (Turn 0) — skip when session cannot trade
+    //    (closed/break or extended-hours with `allow_extended_hours=false`) and off-hours paper
+    //    orders are disabled, while completing telemetry & fill sync cleanly.
+    let mut decision = if should_skip_non_tradeable_session_llm(
         active_session,
+        risk_policy.allow_extended_hours,
         risk_policy.allow_off_hours_paper_orders,
     ) {
         tracing::info!(
             run_id = %run_id,
             session = %active_session,
-            "skipping LLM adapter.decide during closed market session"
+            allow_extended_hours = risk_policy.allow_extended_hours,
+            "skipping LLM adapter.decide outside tradeable market session"
         );
         closed_session_stand_pat_decision(active_session)
     } else {

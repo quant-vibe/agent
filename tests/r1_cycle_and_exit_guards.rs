@@ -19,7 +19,7 @@ use quant_agent::broker::{BrokerCapabilities, OpenOrder};
 use quant_agent::config::{AgentConfig, BrokerKind, ExecutionEnv};
 use quant_agent::cycle_guards::{
     should_preserve_agent_open_order, should_skip_closed_session_llm,
-    validate_order_adjustment_risk_bounds,
+    should_skip_non_tradeable_session_llm, validate_order_adjustment_risk_bounds,
 };
 use quant_agent::decimal::FixedDecimal;
 use quant_agent::engine::{execute_order_adjustments_with_policy, run_once_cycle, CycleOptions};
@@ -794,4 +794,117 @@ fn oco_parent_child_sibling_bounds_preserve_and_replace_omits_unchanged_qty() {
         &std::collections::HashSet::new(),
         true,
     ));
+}
+
+#[tokio::test]
+async fn extended_hours_llm_gate_skips_adapter_when_allow_extended_hours_is_false() {
+    // Pure predicate matrix across all sessions.
+    assert!(!should_skip_non_tradeable_session_llm(
+        MarketSession::Regular,
+        false,
+        false
+    ));
+    for ext in [
+        MarketSession::PreMarket,
+        MarketSession::AfterHours,
+        MarketSession::Overnight,
+    ] {
+        assert!(
+            should_skip_non_tradeable_session_llm(ext, false, false),
+            "{ext:?} must skip LLM when allow_extended_hours=false"
+        );
+        assert!(
+            !should_skip_non_tradeable_session_llm(ext, true, false),
+            "{ext:?} must allow LLM when allow_extended_hours=true"
+        );
+        assert!(
+            !should_skip_non_tradeable_session_llm(ext, false, true),
+            "{ext:?} must allow LLM when allow_off_hours_paper_orders=true"
+        );
+    }
+    for closed in [MarketSession::Closed, MarketSession::MaintenanceBreak] {
+        assert!(should_skip_non_tradeable_session_llm(closed, true, false));
+        assert!(should_skip_non_tradeable_session_llm(closed, false, false));
+        assert!(!should_skip_non_tradeable_session_llm(closed, false, true));
+    }
+
+    // Full cycle during PreMarket (Mon 07:00 EST = 12:00 UTC) with allow_extended_hours=false
+    // must NOT invoke adapter.decide (0 LLM calls).
+    let st = Arc::new(Mutex::new(LoopbackGatewayState::default()));
+    {
+        let mut g = st.lock().unwrap();
+        g.push(
+            "GET",
+            "/v1/account",
+            200,
+            json!({
+                "plugin_id": "alpaca_paper", "environment": "paper", "account_id": "acct-pre",
+                "account_label": "paper", "status": "ACTIVE", "currency": "USD",
+                "cash": "50000", "buying_power": "50000", "equity": "50000", "last_equity": "50000"
+            }),
+        );
+        g.push("GET", "/v1/positions", 200, json!({ "positions": [] }));
+        g.push("GET", "/v1/orders", 200, json!({ "orders": [] }));
+        g.push(
+            "GET",
+            "/v1/clock",
+            200,
+            json!({
+                "timestamp": "2026-12-14T12:00:00Z", "is_open": false, "session_phase": "pre_market",
+                "next_open": "2026-12-14T14:30:00Z", "next_close": "2026-12-14T21:00:00Z"
+            }),
+        );
+        g.push(
+            "GET",
+            "/v1/capabilities",
+            200,
+            json!({ "supports_oco_orders": true }),
+        );
+        g.push("GET", "/v1/fills", 200, json!({ "fills": [] }));
+        g.push("GET", "/v1/wash-sales", 200, json!({ "cooldowns": [] }));
+    }
+    let (base_url, server) = spawn_loopback_gateway(Arc::clone(&st)).await;
+    let broker = build_gateway_broker(base_url);
+    let client = QuantVibeClient::new("https://example.com", None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = AgentConfig {
+        agent_id: "ag-ext-gate".into(),
+        template_slug: "system-short-term-alpha".into(),
+        execution_env: ExecutionEnv::Paper,
+        broker: Some(BrokerKind::TradeGateway),
+        velocity_ledger_path: Some(dir.path().join("vel.json").to_string_lossy().into_owned()),
+        approval_queue_path: Some(dir.path().join("appr.json").to_string_lossy().into_owned()),
+        push_telemetry: false,
+        commit_intents: false,
+        symbols: vec!["SPY".into()],
+        ..AgentConfig::default()
+    };
+    cfg.risk_overrides.allow_extended_hours = Some(false);
+    cfg.risk_overrides.allow_off_hours_paper_orders = Some(false);
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let adapter = CountingAdapter {
+        calls: Arc::clone(&calls),
+    };
+    let summary = run_once_cycle(
+        &cfg,
+        &client,
+        &broker,
+        &adapter,
+        CycleOptions {
+            dry_run: true,
+            no_telemetry: true,
+            allow_live: false,
+            now_override: Some(
+                chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 12, 14, 12, 0, 0).unwrap(),
+            ),
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(summary.orders_proposed, 0);
+    assert_eq!(summary.orders_approved, 0);
+    server.abort();
 }

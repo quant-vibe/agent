@@ -1,6 +1,7 @@
 use crate::adapters::codex::build_sanitized_child_env;
 use crate::adapters::{
-    capital_productivity_prompt_banner, compact_desk_cards_for_prompt,
+    capital_productivity_prompt_banner, compact_desk_cards_for_cycle,
+    compact_ground_truth_for_prompt, compact_open_orders_for_prompt,
     daily_drawdown_prompt_banner, decision_output_contract_prompt,
     effective_buy_funds_prompt_banner, hydrated_options_prompt_banner,
     invested_capital_cap_prompt_banner, parse_adapter_decision_json,
@@ -826,7 +827,9 @@ pub(crate) fn build_swarm_prompt_with_tools(
     decision_mode: &str,
     allow_tools: bool,
 ) -> Result<String, AdapterError> {
-    let compact_cards = compact_desk_cards_for_prompt(&ctx.desk_cards);
+    let compact_cards = compact_desk_cards_for_cycle(ctx);
+    let compact_ground_truth = compact_ground_truth_for_prompt(&ctx.ground_truth);
+    let compact_open_orders = compact_open_orders_for_prompt(&ctx.open_orders);
     let effective_buy_funds = ctx.effective_buy_funds_summary();
     let invested_cap = ctx.invested_cap_state();
     let invested_cap_json = invested_cap.as_ref().and_then(|r| r.as_ref().ok());
@@ -837,7 +840,7 @@ pub(crate) fn build_swarm_prompt_with_tools(
         "account": ctx.account,
         "effective_available_buy_funds": effective_buy_funds,
         "invested_capital_cap": invested_cap_json,
-        "open_orders": ctx.open_orders,
+        "open_orders": compact_open_orders,
         "unprotected_holdings": ctx.unprotected_holdings,
         "wash_sale_cooldowns": crate::adapters::visible_wash_sale_cooldowns(
             ctx.risk_policy.wash_sale_policy,
@@ -851,7 +854,7 @@ pub(crate) fn build_swarm_prompt_with_tools(
         "permission_summary": ctx.permission_summary,
         "permission_feedback": ctx.permission_feedback,
         "quotes": ctx.quotes,
-        "ground_truth": ctx.ground_truth,
+        "ground_truth": compact_ground_truth,
         "option_chains": ctx.option_chains,
         "desk_cards": compact_cards,
     }))

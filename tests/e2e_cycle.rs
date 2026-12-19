@@ -3921,7 +3921,8 @@ async fn p0_9_p0_10_p0_11_live_account_health_clock_asset_preflight_and_kill_swi
     // 2. Closed /v2/clock blocks opening BUY before any POST /v2/orders.
     //    Pin `clock_timestamp` on `/v2/clock` because `AlpacaBroker::get_market_clock` derives
     //    `session_phase` from `raw.timestamp`, which takes precedence over `now_override`.
-    // 2a. After-hours (`is_open=false`, Tue 17:00 EST) + `allow_extended_hours=false` -> `MARKET_CLOSED`.
+    // 2a. After-hours (`is_open=false`, Tue 17:00 EST) + `allow_extended_hours=false` ->
+    //     skips adapter stand-pat before any LLM call or POST /v2/orders.
     let closed_acct = json!({
         "account_number": "PA222222", "status": "ACTIVE",
         "equity": "50000.00", "cash": "50000.00", "buying_power": "50000.00", "last_equity": "50000.00"
@@ -4008,8 +4009,7 @@ async fn p0_9_p0_10_p0_11_live_account_health_clock_asset_preflight_and_kill_swi
     )
     .await
     .unwrap();
-    assert_eq!(s_closed.orders_approved, 0);
-    assert_eq!(s_closed.orders_rejected[0].code, "MARKET_CLOSED");
+    assert_eq!((s_closed.orders_proposed, s_closed.orders_approved), (0, 0));
     assert!(!closed_srv
         .recorded()
         .iter()
