@@ -471,7 +471,9 @@ async fn scenario_1_option_buy_with_target_price_arms_sell_to_close_via_monitor_
     let broker = ScriptedBroker::new(true, true);
     let client = QuantVibeClient::new("http://127.0.0.1:9", None).unwrap();
 
-    let opt_sym = "NVDA261218C00150000";
+    let exp_date = Utc::now().date_naive() + chrono::Days::new(30);
+    let opt_sym_owned = format!("NVDA{}C00150000", exp_date.format("%y%m%d"));
+    let opt_sym = opt_sym_owned.as_str();
     let opt_intent = OrderIntent {
         client_order_id: String::new(),
         symbol: opt_sym.to_string(),
@@ -483,7 +485,7 @@ async fn scenario_1_option_buy_with_target_price_arms_sell_to_close_via_monitor_
         stop_price: None,
         option_type: Some("CALL".to_string()),
         strike: Some(fd("150")),
-        expiration: Some("2026-12-18".to_string()),
+        expiration: Some(exp_date.format("%Y-%m-%d").to_string()),
         position_intent: Some(PositionIntentKind::BuyToOpen),
         extended_hours: false,
         time_in_force: Some("day".to_string()),
