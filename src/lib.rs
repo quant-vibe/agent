@@ -15,6 +15,7 @@ pub mod exit_manager;
 pub mod exit_oco_upgrade;
 pub mod mcp_server;
 pub mod mirror_evaluator;
+pub mod news_review;
 pub mod notify;
 pub mod permission;
 pub mod quantvibe_client;

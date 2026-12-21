@@ -540,7 +540,10 @@ pub fn validate_discretionary_close_payoff(
     Ok(())
 }
 
-fn is_tradeable_session_for_cycle(session: MarketSession, allow_extended_hours: bool) -> bool {
+pub(crate) fn is_tradeable_session_for_cycle(
+    session: MarketSession,
+    allow_extended_hours: bool,
+) -> bool {
     session.can_trade_equities() && (allow_extended_hours || session == MarketSession::Regular)
 }
 

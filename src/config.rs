@@ -339,6 +339,11 @@ pub struct AgentConfig {
     pub template_version: Option<String>,
     pub adapter: AdapterKind,
     pub interval_seconds: u64,
+    /// Opt-in platform news polling between scheduled decisions (zero disables).
+    #[serde(default)]
+    pub news_review_poll_seconds: u64,
+    #[serde(default)]
+    pub news_review_terms: Vec<String>,
     /// Optional daemon cycle interval outside 04:00–20:00 ET / holidays (`0` = disabled, uses `interval_seconds`).
     #[serde(default = "default_closed_interval_seconds")]
     pub closed_interval_seconds: u64,
@@ -562,6 +567,8 @@ impl Default for AgentConfig {
             template_version: None,
             adapter: AdapterKind::OpenAiCompatible,
             interval_seconds: DEFAULT_INTERVAL_SECONDS,
+            news_review_poll_seconds: 0,
+            news_review_terms: Vec::new(),
             closed_interval_seconds: DEFAULT_CLOSED_INTERVAL_SECONDS,
             weekend_interval_seconds: DEFAULT_WEEKEND_INTERVAL_SECONDS,
             execution_env: ExecutionEnv::Paper,
@@ -698,6 +705,13 @@ impl AgentConfig {
                     })?;
                 }
                 "interval_seconds" => cfg.interval_seconds = value.expect_u64(&key)?,
+                "news_review_poll_seconds" => {
+                    cfg.news_review_poll_seconds = value.expect_u64(&key)?
+                }
+                "news_review_terms" => {
+                    cfg.news_review_terms
+                        .extend(value.expect_string_or_list(&key)?);
+                }
                 "closed_interval_seconds" => cfg.closed_interval_seconds = value.expect_u64(&key)?,
                 "weekend_interval_seconds" => cfg.weekend_interval_seconds = value.expect_u64(&key)?,
                 "execution_env" => {
@@ -1437,6 +1451,7 @@ impl AgentConfig {
                 "template_slug cannot be empty".into(),
             ));
         }
+        crate::news_review::validate(self).map_err(ConfigError::Validation)?;
         if self.interval_seconds == 0 {
             return Err(ConfigError::Validation(
                 "interval_seconds must be > 0".into(),
