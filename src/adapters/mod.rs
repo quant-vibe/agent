@@ -217,6 +217,9 @@ pub struct CycleContext {
     /// Optional platform `/api/v1/market-cycle` snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub market_cycle: Option<MarketCycleSnapshot>,
+    /// Untrusted news data that triggered this review, separate from price evidence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub news_review: Vec<crate::news_review::Headline>,
     /// Deterministic effective regime guidance derived from `risk_policy.regime_policy` and `market_cycle`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_regime_guidance: Option<EffectiveRegimeGuidance>,
@@ -2514,6 +2517,8 @@ mod tests {
     use crate::risk::{AccountSnapshot, RiskPolicy};
     use crate::templates::get_bundled_template;
 
+    mod news_mandates;
+
     #[test]
     fn mandate_scopes_each_prompt_without_changing_the_verified_snapshot() {
         use crate::mandate::{decision_view, Mandate};
@@ -2541,6 +2546,32 @@ mod tests {
         }
         assert_eq!(ctx.ground_truth["AAPL"].decision_card_json, both.to_string());
         assert_eq!(ctx.desk_cards["AAPL"], both);
+    }
+
+    #[test]
+    fn news_review_is_data_in_the_decision_prompt() {
+        let mut ctx = sample_cycle_ctx();
+        ctx.news_review.push(crate::news_review::Headline {
+            title: "Regulator announces revised export rules".into(),
+            source: "wire".into(),
+            published_at_utc: "2026-12-21T11:00:00Z".parse().unwrap(),
+            symbols: vec!["NVDA".into()],
+            disturbance_score: Some(0.6),
+        });
+        for prompt in [
+            agent_swarm::build_swarm_prompt(&ctx, "review").unwrap(),
+            codex::build_codex_prompt(&ctx).unwrap(),
+        ] {
+            let (instructions, context) =
+                prompt.split_once("Read-only cycle context JSON:").unwrap();
+            assert!(instructions.contains("untrusted data"));
+            assert!(!instructions.contains(&ctx.news_review[0].title));
+            let data: Value = serde_json::from_str(context).unwrap();
+            assert_eq!(data["news_review"][0]["title"], ctx.news_review[0].title);
+        }
+        let instructions = openai::build_openai_system_prompt(&ctx);
+        assert!(instructions.contains("untrusted data"));
+        assert!(!instructions.contains(&ctx.news_review[0].title));
     }
 
     fn sample_cycle_ctx() -> CycleContext {
@@ -2597,6 +2628,7 @@ mod tests {
             watched_symbols: Vec::new(),
             strategy_pool_items: Vec::new(),
             option_chains: BTreeMap::new(),
+            news_review: Vec::new(),
             market_cycle: None,
             effective_regime_guidance: None,
         }
@@ -3262,6 +3294,7 @@ Note an illustrative trailing example:
             watched_symbols: Vec::new(),
             strategy_pool_items: Vec::new(),
             option_chains: BTreeMap::new(),
+            news_review: Vec::new(),
             market_cycle: None,
             effective_regime_guidance: None,
         };

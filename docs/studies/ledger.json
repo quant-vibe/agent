@@ -24,5 +24,31 @@
     "news_to_rule": "No article drove this fix. Material dated filings trigger re-underwriting, not a headline trade.",
     "trap_and_tradeoff": "Value traps and short-term churn.",
     "regression": "mandate::tests::ownership_margin_sign_and_independent_veto_dominate_the_entry"
+  },
+  {
+    "id": "tactical-002",
+    "mandate": "short_term",
+    "before_source": "153ae5958123ee0342e9b93e0b317155596825a19ac49f6add83d7c7b0089224",
+    "after_source": "2b333015e511c2d6b19deefd10e7b3b98835685dd6987fe6b4b44ea3d3a79ccf",
+    "theory": "Momentum and market microstructure: trading costs erode small edges.",
+    "algorithm": "Tactical evidence only. Require (reward − spread) / (risk + spread) ≥ the configured hurdle.",
+    "before": "News could trigger a review without a tactical-only decision view.",
+    "after": "News remains untrusted data. Tactical evidence and risk policy stay unchanged at all three tested scores.",
+    "news_to_rule": "No article was used for tuning. An alert prompts review, not an order.",
+    "trap_and_tradeoff": "Acting on unconfirmed price-sensitive headlines.",
+    "regression": "adapters::tests::news_mandates::tactical_news_preserves_payoff_policy_and_desk"
+  },
+  {
+    "id": "ownership-002",
+    "mandate": "long_term",
+    "before_source": "153ae5958123ee0342e9b93e0b317155596825a19ac49f6add83d7c7b0089224",
+    "after_source": "2b333015e511c2d6b19deefd10e7b3b98835685dd6987fe6b4b44ea3d3a79ccf",
+    "theory": "Margin of safety, durable cash flows and the opportunity cost of active ownership.",
+    "algorithm": "For live company entries, require positive valuation margin and no desk veto. Preserve protective exits.",
+    "before": "News could trigger a review without a separate valuation veto.",
+    "after": "News remains untrusted data. The valuation veto and risk policy stay unchanged at all three tested scores.",
+    "news_to_rule": "No article was used for tuning. An alert prompts review, not an order.",
+    "trap_and_tradeoff": "Churning investments on short-lived headlines.",
+    "regression": "adapters::tests::news_mandates::ownership_news_preserves_valuation_veto_and_desk"
   }
 ]

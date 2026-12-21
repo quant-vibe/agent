@@ -14,12 +14,14 @@ A rule can be mathematically correct and still lose money. **Unproven** means we
 
 | Study | Economic theory | Mathematical rule | Before | After | Historical gain & evidence | News → rule | Trap & opportunity cost |
 |---|---|---|---|---|---|---|---|
+| `tactical-002` | Momentum and market microstructure: trading costs erode small edges. | Tactical evidence only. Require (reward − spread) / (risk + spread) ≥ the configured hurdle. | News could trigger a review without a tactical-only decision view. | News remains untrusted data. Tactical evidence and risk policy stay unchanged at all three tested scores. | **Unproven** · gain not measured | No article was used for tuning. An alert prompts review, not an order. | Acting on unconfirmed price-sensitive headlines. Losses avoided and gains missed: unknown. |
 | `tactical-001` | Momentum and market microstructure: trading costs erode small edges. | Tactical evidence only. Require (reward − spread) / (risk + spread) ≥ the configured hurdle. | Gross 1.5× could pass; the trader requested a value card. | At 1.5×, rejected 528 additional below-hurdle plans on a 9,600-case arithmetic grid. No change at zero spread. | **Unproven** · gain not measured | No article drove this fix. A dated catalyst needs independent price or volume confirmation. | Targets that look profitable before costs. Losses avoided and gains missed: unknown. |
 
 ### Long-term · ownership
 
 | Study | Economic theory | Mathematical rule | Before | After | Historical gain & evidence | News → rule | Trap & opportunity cost |
 |---|---|---|---|---|---|---|---|
+| `ownership-002` | Margin of safety, durable cash flows and the opportunity cost of active ownership. | For live company entries, require positive valuation margin and no desk veto. Preserve protective exits. | News could trigger a review without a separate valuation veto. | News remains untrusted data. The valuation veto and risk policy stay unchanged at all three tested scores. | **Unproven** · gain not measured | No article was used for tuning. An alert prompts review, not an order. | Churning investments on short-lived headlines. Losses avoided and gains missed: unknown. |
 | `ownership-001` | Margin of safety, durable cash flows and the opportunity cost of active ownership. | For live company entries, require positive valuation margin and no desk veto. Preserve protective exits. | Mixed discovery and generic rotation guidance; no independent mandate veto. | 100 of 402 margin/veto combinations cleared this check alone. Positive margin cannot override a veto. | **Unproven** · gain not measured | No article drove this fix. Material dated filings trigger re-underwriting, not a headline trade. | Value traps and short-term churn. Losses avoided and gains missed: unknown. |
 
 <!-- trader-studies:end -->

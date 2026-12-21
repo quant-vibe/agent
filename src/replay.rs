@@ -553,6 +553,7 @@ async fn replay_template(spec: &str, tpl: &ParsedTemplate, adapter: &dyn Decisio
             market_session: None, permission_summary: None, permission_feedback: Vec::new(),
             unprotected_holdings: Vec::new(), wash_sale_cooldowns: Vec::new(), same_session_closed: Vec::new(),
             watched_symbols: d.symbols.to_vec(), strategy_pool_items: Vec::new(), option_chains: BTreeMap::new(),
+            news_review: Vec::new(),
             market_cycle: d.market_cycle.cloned(), effective_regime_guidance: Some(guidance),
         };
         let t0 = Instant::now();

@@ -310,6 +310,7 @@ pub(crate) fn build_cycle_context(
         watched_symbols: vec![],
         strategy_pool_items: vec![],
         option_chains: BTreeMap::new(),
+        news_review: Vec::new(),
         market_cycle: None,
         effective_regime_guidance: None,
     }

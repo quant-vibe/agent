@@ -396,6 +396,7 @@ fn prompt_contract_and_parser_support_bracket_fields_and_nested_alpaca_syntax() 
         watched_symbols: vec![],
         strategy_pool_items: vec![],
         option_chains: BTreeMap::new(),
+        news_review: Vec::new(),
         market_cycle: None,
         effective_regime_guidance: None,
     };

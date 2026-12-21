@@ -124,6 +124,8 @@ pub struct PermissionAdaptationAttempt {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CycleSummary {
+    #[serde(skip)]
+    pub(crate) news_scope: Option<crate::news_review::Scope>,
     pub run_id: String,
     pub agent_id: String,
     pub template_slug: String,
@@ -1742,6 +1744,17 @@ pub async fn run_once_cycle(
     adapter: &dyn DecisionAdapter,
     opts: CycleOptions,
 ) -> Result<CycleSummary, EngineError> {
+    run_cycle_with_news(config, client, broker, adapter, opts, Vec::new()).await
+}
+
+pub(crate) async fn run_cycle_with_news(
+    config: &AgentConfig,
+    client: &QuantVibeClient,
+    broker: &dyn Broker,
+    adapter: &dyn DecisionAdapter,
+    opts: CycleOptions,
+    mut news_review: Vec<crate::news_review::Headline>,
+) -> Result<CycleSummary, EngineError> {
     let run_id = format!("run-{}", Uuid::new_v4());
     let started_at_utc = Utc::now().to_rfc3339();
     let agent_prefix = agent_order_id_prefix(&config.agent_id);
@@ -2495,7 +2508,10 @@ pub async fn run_once_cycle(
         .map(|mins| crate::risk::reconstruct_same_session_closed_symbols(&ws_fills, now_ws, mins))
         .unwrap_or_default();
 
+    let review_time = Utc::now();
+    news_review.retain(|item| item.fresh(review_time));
     let mut temp_ctx = CycleContext {
+        news_review,
         run_id: run_id.clone(),
         agent_id: config.agent_id.clone(),
         template: template.clone(),
@@ -3722,6 +3738,13 @@ pub async fn run_once_cycle(
     }
 
     let summary = CycleSummary {
+        news_scope: crate::news_review::Scope::new(
+            config,
+            &watched_symbols,
+            &post_trade_snapshot,
+            effective_clock_mode,
+            risk_policy.allow_extended_hours,
+        ),
         run_id,
         agent_id: config.agent_id.clone(),
         template_slug: template.slug,

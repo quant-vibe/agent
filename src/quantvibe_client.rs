@@ -738,6 +738,15 @@ impl QuantVibeClient {
         Ok(StrategyTemplateProto::from_api_value(raw)?)
     }
 
+    pub(crate) async fn latest_news_feed(&self) -> Result<Value, QuantVibeClientError> {
+        let request = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "get_latest_news", "arguments": {"limit": crate::news_review::FEED_LIMIT}}
+        });
+        self.post_json("/api/v1/platform/mcp", &request, None, false)
+            .await
+    }
+
     pub async fn get_quotes(&self, symbols: &[String]) -> Result<Value, QuantVibeClientError> {
         let joined = symbols
             .iter()
