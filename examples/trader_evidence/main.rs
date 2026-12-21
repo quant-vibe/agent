@@ -1,6 +1,8 @@
 //! Repository research tool, deliberately not part of the trading binary.
 mod attribution;
 mod paired;
+#[path = "../shared/sign.rs"]
+mod sign;
 #[cfg(test)]
 mod tests;
 
@@ -346,6 +348,7 @@ fn ledger(current: &str, base: Option<&str>, tests: bool) -> Result<Ledger> {
     for file in [
         include_bytes!("main.rs").as_slice(),
         include_bytes!("paired.rs").as_slice(),
+        include_bytes!("../shared/sign.rs").as_slice(),
         include_bytes!("attribution.rs").as_slice(),
         include_bytes!("tests.rs").as_slice(),
         include_bytes!("../../.github/workflows/publish-image.yml").as_slice(),

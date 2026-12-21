@@ -45,7 +45,7 @@ jobs:
           BASE_COMMIT: ${{ github.event.pull_request.base.sha || '' }}
         run: |
           set -euo pipefail
-          cargo test --locked --example trader_evidence -j 4
+          cargo test --locked --example trader_evidence --example historical_screen -j 4
           args=(check)
           if [[ -n "$BASE_COMMIT" ]]; then args+=(--base "$BASE_COMMIT"); fi
           cargo run --locked --example trader_evidence -j 4 -- "${args[@]}"

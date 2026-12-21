@@ -22,6 +22,18 @@ A rule can be mathematically correct and still lose money. **Unproven** means we
 
 <!-- trader-studies:end -->
 
+### Historical falsification · not evidence for promotion
+
+[Historical observations, seven experiments and counterexamples](docs/historical-findings.md) · [Retrospective protocol](docs/historical-screen.md)
+
+| Separate study | Economic question and algorithm | Before → after | Difference vs SPY | Trap or tradeoff |
+|---|---|---|---|---|
+| Earlier paper portfolios, Dec 7–17, 2026 | Same-date NAV changes vs adjusted SPY closes | Earlier versions only; no candidate comparison | Tactical −3.61 pp; ownership −0.30 pp | Eight intervals only. Five tactical wins were outweighed by three losses. |
+| Tactical ETF study, 2017–2026 | Momentum, turnover and cash drag; rank buffer, then full exposure | Annualized 9.06% → 9.38% → 11.39% | Best rule trailed SPY (13.89%) | Higher exposure raised drawdown. No news input. |
+| Ownership ETF study, 2017–2026 | Diversification vs concentration; equal weights → market and growth tilt | Annualized 13.49% → 14.16% (14.13% at double costs) | Tilt +8.77 pp cumulative at normal cost | Post hoc; lost 1,134 of 2,252 rolling annual comparisons. No news input. |
+
+These fund rules are not the AI traders. No qualifying historical gain or avoided loss is attributed to the new trader logic.
+
 ## Standalone Local Independence (Apache-2.0 — Optional Platform Subscription)
 
 `quant-agent` is a **100% self-contained open-source trading runtime** with its own built-in `900s` local scheduler daemon, bundled strategy templates, custom local `strategy_file` support, and direct connection to `quantvibe-trade-gateway` (broker execution & live quotes).
