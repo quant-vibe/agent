@@ -34,6 +34,19 @@ A rule can be mathematically correct and still lose money. **Unproven** means we
 
 These fund rules are not the AI traders. No qualifying historical gain or avoided loss is attributed to the new trader logic.
 
+### Renewed SPY challenge · historical ETF rules only
+
+[Full results, losing periods and selection bias](docs/historical-challenge-results.md) · [Fixed scope and exact formulas](docs/historical-challenge.md). January 3, 2017 to December 17, 2026. Annualized returns use 10 bp per side, with 20 bp stress. SPY returned 13.89% annually without trading costs. No news or AI inputs.
+
+| Study | Economic theory and rule | Prior → new CAGR | Double-cost CAGR | Historical gain vs SPY (cumulative pp, 10 bp) | Trap and counterevidence |
+|---|---|---:|---:|---:|---|
+| T5 tactical | Relative momentum; every five sessions hold five of eight funds with rank-six retention | T3 11.39% → 15.54% | 14.83% | +56.17 | Underperformed equal weighting of its own universe. Other tactical rules T4 and T6 failed at double costs. |
+| L3 ownership | Capital investment; replace 10 points of QQQ with SMH every 63 sessions | L2 14.16% → 15.32% | 15.28% | +48.28 | Full-period lead disappeared without semiconductor exposure. |
+| L4 ownership | Growth plus defensive sectors, rebalanced every 63 sessions | L2 14.16% → 16.54% | 16.50% | +93.99 | Beat SPY in all three fixed segments, but not in 2021 or 2024. Drawdown worsened vs L2. |
+| Five-fund control | Equal 20% targets in SPY, VTV, QQQ, SMH and XLP every five sessions | SPY 13.89% → 16.97% | 16.88% | +110.78 | All 1,748 fresh 756-session starts won at both costs; three lost at 50 bp. Losing one-year windows remain. |
+
+The best result was an exposure control, not proof of trading skill. The tested baskets were selected on already inspected history. They do not establish independent outperformance of the pending AI traders and cannot authorize deployment.
+
 ## Standalone Local Independence (Apache-2.0 — Optional Platform Subscription)
 
 `quant-agent` is a **100% self-contained open-source trading runtime** with its own built-in `900s` local scheduler daemon, bundled strategy templates, custom local `strategy_file` support, and direct connection to `quantvibe-trade-gateway` (broker execution & live quotes).

@@ -1,4 +1,5 @@
 //! Diagnostic only: ETF rules and public paper observations are separate experiments.
+mod challenge;
 mod engine;
 mod paper;
 #[path = "../shared/sign.rs"]
@@ -25,6 +26,9 @@ struct Args {
     /// Run only the observed portfolio comparison. Requires paper and SPY exports.
     #[arg(long, requires = "paper")]
     paper_only: bool,
+    /// Add the separately registered ETF challengers and all stress diagnostics.
+    #[arg(long, conflicts_with = "paper_only")]
+    challenge: bool,
 }
 
 #[derive(Deserialize)]
@@ -125,7 +129,7 @@ fn read_history(dir: &Path, symbol: &str) -> Result<History> {
     })
 }
 
-fn run(dir: &Path, paper: Option<&Path>, paper_only: bool) -> Result<Value> {
+fn run(dir: &Path, paper: Option<&Path>, paper_only: bool, challenge: bool) -> Result<Value> {
     let spec: Spec = serde_json::from_str(SPEC)?;
     let spy = read_history(dir, &spec.benchmark)?;
     let mut report = json!({"classification":spec.classification,"eligible_for_promotion":false,
@@ -173,7 +177,11 @@ fn run(dir: &Path, paper: Option<&Path>, paper_only: bool) -> Result<Value> {
         .binary_search(&spec.start_open)
         .ok()
         .context("start open missing")?;
-    let warmup = t.market_sma.max(t.signal_lookback + 1);
+    let extension = challenge.then(challenge::Plan::load).transpose()?;
+    let warmup = t
+        .market_sma
+        .max(t.signal_lookback + 1)
+        .max(extension.as_ref().map_or(0, |plan| plan.warmup()));
     ensure!(
         first >= warmup
             && dates.last() == Some(&spec.end_open)
@@ -190,6 +198,13 @@ fn run(dir: &Path, paper: Option<&Path>, paper_only: bool) -> Result<Value> {
     for sym in t.universe.iter().chain(&spec.long_term.universe) {
         if !markets.contains_key(sym) {
             markets.insert(sym.clone(), read_history(dir, sym)?);
+        }
+    }
+    if let Some(plan) = &extension {
+        for sym in plan.symbols() {
+            if !markets.contains_key(&sym) {
+                markets.insert(sym.clone(), read_history(dir, &sym)?);
+            }
         }
     }
     let mut panel = BTreeMap::new();
@@ -209,12 +224,20 @@ fn run(dir: &Path, paper: Option<&Path>, paper_only: bool) -> Result<Value> {
     report["inputs"] = json!(provenance);
     report["etf_experiments"] = engine::screen(&spec, dates, warmup, &panel)?;
     report["hindsight_bound"] = engine::bound(&spec, dates, warmup, &panel);
+    if let Some(plan) = extension {
+        report["challenge"] = plan.evaluate(&spec, dates, warmup, &panel)?;
+    }
     Ok(report)
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let report = run(&args.bars, args.paper.as_deref(), args.paper_only)?;
+    let report = run(
+        &args.bars,
+        args.paper.as_deref(),
+        args.paper_only,
+        args.challenge,
+    )?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }

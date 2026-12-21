@@ -1,8 +1,8 @@
 use super::*;
-type Panel<'a> = BTreeMap<String, Vec<&'a CausalBar>>;
+pub(super) type Panel<'a> = BTreeMap<String, Vec<&'a CausalBar>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Rule {
+pub(super) enum Rule {
     T0,
     T1,
     T2,
@@ -19,7 +19,7 @@ impl Rule {
 
 // Gross exposure never exceeds equity. For a fractional weight target w, solve
 // V_after + fee * sum_i |w_i * V_after - holding_i| = V_before.
-fn trade(nav: f64, held: &mut [f64], weights: &[f64], fee: f64) -> Result<(f64, f64)> {
+pub(super) fn trade(nav: f64, held: &mut [f64], weights: &[f64], fee: f64) -> Result<(f64, f64)> {
     ensure!(
         nav > 0.0 && nav.is_finite() && held.len() == weights.len() && (0.0..1.0).contains(&fee),
         "invalid allocation"
@@ -136,12 +136,12 @@ fn targets(
     Some(w)
 }
 
-struct PathResult {
-    wealth: Vec<f64>,
-    turnover: f64,
-    traded_opens: usize,
+pub(super) struct PathResult {
+    pub(super) wealth: Vec<f64>,
+    pub(super) turnover: f64,
+    pub(super) traded_opens: usize,
 }
-fn backtest(
+pub(super) fn backtest(
     rule: Rule,
     spec: &Spec,
     panel: &Panel<'_>,
@@ -153,7 +153,27 @@ fn backtest(
     } else {
         (&spec.long_term.universe, spec.long_term.rebalance_every)
     };
-    let end = panel[&spec.benchmark].len() - 1;
+    drive(universe, panel, first, every, 0, fee, |day, held, cash| {
+        targets(rule, spec, panel, day, held, cash)
+    })
+}
+
+/// The initial investment is made at the common first open for every phase.
+/// Thereafter phase p reviews only at offsets p modulo the strategy cadence.
+pub(super) fn drive(
+    universe: &[String],
+    panel: &Panel<'_>,
+    first: usize,
+    every: usize,
+    phase: usize,
+    fee: f64,
+    mut target_at: impl FnMut(usize, &[f64], f64) -> Option<Vec<f64>>,
+) -> Result<PathResult> {
+    ensure!(
+        phase < every && first > 0 && !universe.is_empty(),
+        "invalid portfolio schedule"
+    );
+    let end = panel[&universe[0]].len() - 1;
     let mut cash = 1.0;
     let mut held = vec![0.0; universe.len()];
     let mut out = PathResult {
@@ -165,8 +185,8 @@ fn backtest(
         // Until this point the portfolio is marked only through the prior close.
         let target = if day == end {
             Some(vec![0.0; held.len()])
-        } else if (day - first).is_multiple_of(every) {
-            targets(rule, spec, panel, day, &held, cash)
+        } else if day == first || (day - first) % every == phase {
+            target_at(day, &held, cash)
         } else {
             None
         };
@@ -197,10 +217,10 @@ fn backtest(
     Ok(out)
 }
 
-fn gain(a: f64, b: f64) -> f64 {
+pub(super) fn gain(a: f64, b: f64) -> f64 {
     100.0 * (b / a - 1.0)
 }
-fn drawdown(v: &[f64]) -> f64 {
+pub(super) fn drawdown(v: &[f64]) -> f64 {
     let mut peak = v[0];
     let mut worst = 0.0_f64;
     for &x in v {
@@ -209,7 +229,7 @@ fn drawdown(v: &[f64]) -> f64 {
     }
     worst
 }
-fn segment(v: &[f64], spy: &[f64], i: usize, j: usize) -> Value {
+pub(super) fn segment(v: &[f64], spy: &[f64], i: usize, j: usize) -> Value {
     let ret = gain(v[i], v[j]);
     let bench = gain(spy[i], spy[j]);
     json!({"return_pct":ret,"spy_pct":bench,"excess_pp":ret-bench,"drawdown_pct":drawdown(&v[i..=j]),"spy_drawdown_pct":drawdown(&spy[i..=j])})
@@ -289,7 +309,7 @@ pub(super) fn bound(spec: &Spec, calendar: &[NaiveDate], first: usize, panel: &P
     json!(reports)
 }
 
-fn diagnostics(path: &[f64], reference: &[f64], width: usize) -> Value {
+pub(super) fn diagnostics(path: &[f64], reference: &[f64], width: usize) -> Value {
     let n = path.len() - 1;
     let blocks = (n / width).max(1);
     let wins = (0..blocks)
