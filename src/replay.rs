@@ -12,7 +12,7 @@ use crate::dexter::verify_execution_grounding;
 use crate::quantvibe_client::{QuantVibeClient, QuantVibeClientError};
 use crate::regime_policy::{evaluate_regime_guidance, MarketCycleSnapshot};
 use crate::risk::{
-    evaluate_order_batch_with_context, AccountSnapshot, AssetType, OrderIntent, OrderSide,
+    evaluate_for_mandate, AccountSnapshot, AssetType, OrderIntent, OrderSide,
     PositionIntentKind, PositionSnapshot, RiskEvalContext, RiskPolicy,
 };
 use crate::symbols::canonicalize_symbol;
@@ -549,14 +549,14 @@ async fn replay_template(spec: &str, tpl: &ParsedTemplate, adapter: &dyn Decisio
             run_id: format!("replay_{}_{}", tpl.slug, d.date), agent_id: format!("replay-{}", tpl.slug),
             template: tpl.clone(), account: account.clone(), open_orders: Vec::new(),
             quotes: d.quotes_map.clone(), ground_truth: d.gt_map.clone(), desk_cards: BTreeMap::new(),
-            symbols: d.symbols.to_vec(), benchmark_symbol: "SPY".into(), risk_policy: risk_policy.clone(),
+            symbols: d.symbols.to_vec(), benchmark_symbol: crate::config::DEFAULT_BENCHMARK_SYMBOL.into(), risk_policy: risk_policy.clone(),
             market_session: None, permission_summary: None, permission_feedback: Vec::new(),
             unprotected_holdings: Vec::new(), wash_sale_cooldowns: Vec::new(), same_session_closed: Vec::new(),
             watched_symbols: d.symbols.to_vec(), strategy_pool_items: Vec::new(), option_chains: BTreeMap::new(),
             market_cycle: d.market_cycle.cloned(), effective_regime_guidance: Some(guidance),
         };
         let t0 = Instant::now();
-        let decision = adapter.decide(&ctx).await?;
+        let decision = adapter.decide(&crate::mandate::decision_view(&ctx)).await?;
         let latency_ms = t0.elapsed().as_millis() as u64;
         *llm_requests += 1;
         total_latency_ms += latency_ms;
@@ -569,7 +569,7 @@ async fn replay_template(spec: &str, tpl: &ParsedTemplate, adapter: &dyn Decisio
         let dexter = verify_execution_grounding(&decision.cited_metrics, d.gt_vec, &traded, &decision.run_analysis.reviewed_investments, t_utc);
         if dexter.passed { ground_passes += 1; }
         let n_proposed = decision.orders.len();
-        let eval = evaluate_order_batch_with_context(&risk_policy, &account, d.spot_prices, decision.orders, &eval_ctx);
+        let eval = evaluate_for_mandate(&risk_policy, &account, d.spot_prices, decision.orders, &eval_ctx, crate::mandate::Mandate::from_slug(&tpl.slug));
         let phase_lbl = d.market_cycle.and_then(|mc| mc.phase).map(|p| p.as_str().to_string());
         *phase_orders.entry(phase_lbl.clone().unwrap_or_else(|| "UNKNOWN".into())).or_default() += eval.approved.len();
 
@@ -744,7 +744,7 @@ pub async fn run_replay(cfg: ReplayConfig) -> Result<ReplayReport> {
 }
 
 pub fn format_replay_markdown(r: &ReplayReport) -> String {
-    let mut s = format!("## Causal Replay Summary (`{}` | status={:?})\nDates: `{}` | Symbols: `{}` | Horizon: {}d\n",
+    let mut s = format!("## Causal Replay Summary (`{}` | status={:?})\nDates: `{}` | Symbols: `{}` | Horizon: {}d\nGross diagnostic only: daily bars do not establish executable spreads, net performance or excess return over SPY.\n",
         r.adapter, r.status, r.dates.join(","), r.symbols.join(","), r.horizon_days);
     if let Some(ref reason) = r.reason { s.push_str(&format!("Reason: {reason}\n")); }
     if r.baseline.is_some() || r.candidate.is_some() {

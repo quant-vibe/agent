@@ -2,14 +2,13 @@ use crate::adapters::openai_sdk::{
     execute_chat_completion_via_sdk, validate_api_key_header, validate_sdk_base_url, SdkCallError,
 };
 use crate::adapters::{
-    capital_productivity_prompt_banner, compact_desk_cards_for_cycle,
-    compact_ground_truth_for_prompt, compact_open_orders_for_prompt, daily_drawdown_prompt_banner,
-    decision_output_contract_prompt, effective_buy_funds_prompt_banner,
-    hydrated_options_prompt_banner, invested_capital_cap_prompt_banner,
-    parse_adapter_decision_json, same_session_churn_cooldown_prompt_banner,
-    unprotected_holdings_prompt_banner, wash_sale_cooldown_prompt_banner,
-    watched_symbols_with_strategy_pool_prompt_banner, AdapterDecision, AdapterError, CycleContext,
-    DecisionAdapter,
+    compact_desk_cards_for_cycle, compact_ground_truth_for_prompt, compact_open_orders_for_prompt,
+    daily_drawdown_prompt_banner, decision_output_contract_prompt,
+    effective_buy_funds_prompt_banner, hydrated_options_prompt_banner,
+    invested_capital_cap_prompt_banner, parse_adapter_decision_json,
+    same_session_churn_cooldown_prompt_banner, unprotected_holdings_prompt_banner,
+    wash_sale_cooldown_prompt_banner, watched_symbols_with_strategy_pool_prompt_banner,
+    AdapterDecision, AdapterError, CycleContext, DecisionAdapter,
 };
 use crate::quantvibe_client::is_loopback_host;
 use async_trait::async_trait;
@@ -157,7 +156,8 @@ pub fn build_openai_system_prompt(ctx: &CycleContext) -> String {
     if let Some(banner) = invested_capital_cap_prompt_banner(invested_cap.as_ref()) {
         sections.push(banner);
     }
-    sections.push(capital_productivity_prompt_banner(
+    sections.push(crate::mandate::productivity(
+        ctx,
         invested_cap.as_ref(),
         &buy_funds,
     ));

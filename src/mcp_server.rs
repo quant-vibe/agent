@@ -1,3 +1,4 @@
+use crate::mandate::Mandate;
 use crate::quantvibe_client::QuantVibeClient;
 use crate::templates::get_bundled_template;
 use serde_json::{json, Value};
@@ -187,6 +188,14 @@ fn tool_ok(payload: Value) -> Value {
     })
 }
 
+fn scoped_card_result(desk: Option<Mandate>, card: &Value, symbol: &str) -> Value {
+    match desk {
+        None => tool_ok(card.clone()),
+        Some(m) => m.project(card, symbol, true).map(tool_ok)
+            .unwrap_or_else(|| tool_err("Card outside trader mandate")),
+    }
+}
+
 fn tool_err(message: impl Into<String>) -> Value {
     let safe = crate::dlp::redact_secrets(&message.into(), &[]);
     json!({
@@ -212,6 +221,12 @@ fn require_non_empty_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, (i64
 /// Handles a single JSON-RPC 2.0 MCP request against a strictly read-only `QuantVibeClient`.
 /// Returns `None` for notifications (requests with no `id` or `notifications/*`).
 pub async fn handle_jsonrpc_request(req: Value, client: &QuantVibeClient) -> Option<Value> {
+    handle_scoped_request(req, client, None).await
+}
+
+pub(crate) async fn handle_scoped_request(
+    req: Value, client: &QuantVibeClient, desk: Option<Mandate>,
+) -> Option<Value> {
     let id = req.get("id").cloned();
     let Some(method) = req.get("method").and_then(Value::as_str) else {
         return id.map(|req_id| jsonrpc_error(req_id, -32600, "Invalid Request: missing method"));
@@ -241,7 +256,9 @@ pub async fn handle_jsonrpc_request(req: Value, client: &QuantVibeClient) -> Opt
         "tools/list" => Some(jsonrpc_result(
             req_id,
             json!({
-                "tools": tool_definitions()
+                "tools": tool_definitions().into_iter().filter(|tool| {
+                    desk.is_none_or(|m| m.permits_tool(tool["name"].as_str().unwrap_or_default()))
+                }).collect::<Vec<_>>()
             }),
         )),
         "tools/call" => {
@@ -269,7 +286,13 @@ pub async fn handle_jsonrpc_request(req: Value, client: &QuantVibeClient) -> Opt
                 .filter(|v| v.is_object())
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let result = dispatch_readonly_tool(name, &args, client).await;
+            if let Some(m) = desk {
+                if !m.permits_tool(name) || (name == "quantvibe_get_template"
+                    && args.get("slug").and_then(Value::as_str).and_then(Mandate::from_slug) != Some(m)) {
+                    return Some(jsonrpc_error(req_id, -32601, "Tool outside trader mandate"));
+                }
+            }
+            let result = dispatch_readonly_tool(name, &args, client, desk).await;
             match result {
                 Ok(val) => Some(jsonrpc_result(req_id, val)),
                 Err((code, msg)) => Some(jsonrpc_error(req_id, code, msg)),
@@ -287,7 +310,12 @@ async fn dispatch_readonly_tool(
     name: &str,
     args: &Value,
     client: &QuantVibeClient,
+    desk: Option<Mandate>,
 ) -> Result<Value, (i64, String)> {
+    let scoped = |mut payload: Value| {
+        if let Some(m) = desk { m.clean(&mut payload); }
+        tool_ok(payload)
+    };
     match name {
         "quantvibe_get_quotes" => {
             let Some(arr) = args.get("symbols").and_then(Value::as_array) else {
@@ -315,7 +343,7 @@ async fn dispatch_readonly_tool(
                 return Err((-32602, "symbols array must be non-empty".to_string()));
             }
             match client.get_quotes(&symbols).await {
-                Ok(v) => Ok(tool_ok(v)),
+                Ok(v) => Ok(scoped(v)),
                 Err(e) => Ok(tool_err(format!("quantvibe_get_quotes error: {e}"))),
             }
         }
@@ -338,12 +366,12 @@ async fn dispatch_readonly_tool(
                 .get_candlestick(symbol, lookback_days, recent_bars)
                 .await
             {
-                Ok(v) => Ok(tool_ok(v)),
+                Ok(v) => Ok(scoped(v)),
                 Err(e) => Ok(tool_err(format!("quantvibe_get_candlestick error: {e}"))),
             }
         }
         "quantvibe_discover_opportunities" => {
-            let strategy = args.get("strategy").and_then(Value::as_str);
+            let strategy = desk.map(Mandate::discovery).or_else(|| args.get("strategy").and_then(Value::as_str));
             let categories: Vec<String> = args
                 .get("categories")
                 .and_then(Value::as_array)
@@ -365,7 +393,7 @@ async fn dispatch_readonly_tool(
                 .discover_opportunities_for(strategy, &categories, agent_id, limit)
                 .await
             {
-                Ok(v) => Ok(tool_ok(v)),
+                Ok(v) => Ok(scoped(v)),
                 Err(e) => Ok(tool_err(format!(
                     "quantvibe_discover_opportunities error: {e}"
                 ))),
@@ -378,35 +406,38 @@ async fn dispatch_readonly_tool(
                 return Err((-32602, "expiration must not contain control chars".to_string()));
             }
             match client.get_options_chain(symbol, expiration).await {
-                Ok(v) => Ok(tool_ok(v)),
+                Ok(v) => Ok(scoped(v)),
                 Err(e) => Ok(tool_err(format!("quantvibe_get_options_chain error: {e}"))),
             }
         }
         "quantvibe_get_ground_truth" => {
             let symbol = require_non_empty_arg(args, "symbol")?;
             match client.get_ground_truth(symbol).await {
-                Ok(pack) => Ok(tool_ok(serde_json::to_value(pack).unwrap_or_else(|_| json!({})))),
+                Ok(mut pack) => {
+                    if let Some(m) = desk { m.scope_pack(symbol, &mut pack); }
+                    Ok(tool_ok(serde_json::to_value(pack).unwrap_or_else(|_| json!({}))))
+                }
                 Err(e) => Ok(tool_err(format!("quantvibe_get_ground_truth error: {e}"))),
             }
         }
         "quantvibe_get_desk_card" => {
             let symbol = require_non_empty_arg(args, "symbol")?;
             match client.get_desk_card(symbol).await {
-                Ok(v) => Ok(tool_ok(v)),
+                Ok(v) => Ok(scoped_card_result(desk, &v, symbol)),
                 Err(e) => Ok(tool_err(format!("quantvibe_get_desk_card error: {e}"))),
             }
         }
         "quantvibe_get_tactical_card" => {
             let symbol = require_non_empty_arg(args, "symbol")?;
             match client.get_tactical_card(symbol).await {
-                Ok(v) => Ok(tool_ok(v)),
+                Ok(v) => Ok(scoped_card_result(desk, &v, symbol)),
                 Err(e) => Ok(tool_err(format!("quantvibe_get_tactical_card error: {e}"))),
             }
         }
         "quantvibe_get_agent_watchlist" => {
             let agent_id = require_non_empty_arg(args, "agent_id")?;
             match client.get_agent_watchlist_and_focus(agent_id).await {
-                Ok(wl) => Ok(tool_ok(json!({
+                Ok(wl) => Ok(scoped(json!({
                     "agent_id": agent_id,
                     "symbols": wl.symbols,
                     "watchlist": wl.symbols,
@@ -423,7 +454,7 @@ async fn dispatch_readonly_tool(
         "quantvibe_get_agent_focus" => {
             let agent_id = require_non_empty_arg(args, "agent_id")?;
             match client.get_agent_focus(agent_id).await {
-                Ok(val) => Ok(tool_ok(val)),
+                Ok(val) => Ok(scoped(val)),
                 Err(e) => Ok(tool_err(format!("quantvibe_get_agent_focus error: {e}"))),
             }
         }
@@ -522,6 +553,10 @@ pub async fn read_bounded_mcp_line<R: AsyncBufRead + Unpin>(
 
 /// Runs the stdio JSON-RPC 2.0 MCP server loop (`quant-agent mcp-serve`).
 pub async fn run_stdio_server(client: &QuantVibeClient) -> std::io::Result<()> {
+    run_scoped_server(client, None).await
+}
+
+pub(crate) async fn run_scoped_server(client: &QuantVibeClient, desk: Option<Mandate>) -> std::io::Result<()> {
     let stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
     let mut reader = BufReader::new(stdin);
@@ -554,7 +589,7 @@ pub async fn run_stdio_server(client: &QuantVibeClient) -> std::io::Result<()> {
             }
         };
 
-        if let Some(resp) = handle_jsonrpc_request(parsed, client).await {
+        if let Some(resp) = handle_scoped_request(parsed, client, desk).await {
             let out = format!("{}\n", resp);
             stdout.write_all(out.as_bytes()).await?;
             stdout.flush().await?;

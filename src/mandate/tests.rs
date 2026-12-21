@@ -1,0 +1,304 @@
+use super::*;
+use crate::approvals::{scoped_intent_sha256, ApprovalMetadata, ApprovalQueue};
+use crate::broker::LiveQuote;
+use crate::config::ExecutionEnv;
+use crate::risk::{OrderClass, OrderType};
+use serde_json::json;
+use std::collections::BTreeMap;
+use Mandate::{LongTerm, ShortTerm};
+
+#[test]
+fn exact_profiles_not_substring_guesses() {
+    for (slug, desk, discovery) in [
+        (" SHORT-TERM-ALPHA ", ShortTerm, "short_term_alpha"),
+        ("long-term-player", LongTerm, "value"),
+    ] {
+        assert_eq!(Mandate::from_slug(slug), Some(desk));
+        assert_eq!(Mandate::from_slug(desk.canonical_slug()), Some(desk));
+        assert_eq!(desk.discovery(), discovery);
+    }
+    for custom in ["long-term-player-custom", "alpha", "my-tactical", ""] {
+        assert_eq!(Mandate::from_slug(custom), None);
+    }
+}
+
+#[test]
+fn drop_conflicting_cards_nested_probabilities_and_mismatched_instruments() {
+    let nested = json!({
+        "action":"BUY", "value":{"symbol":"BRK-B", "action":"AVOID", "vetoes":["earnings"]},
+        "tactical":{"symbol":"BRK.B", "action":"ENTER", "signals":[
+            {"model":"VOS-1", "action":"AVOID"},
+            {"value":2, "support":{"value_card":{"action":"BUY"},"goal_hit_probability_pct":0.95}}
+        ]}
+    });
+    let short = ShortTerm.project(&nested, "BRK.B", false).unwrap();
+    assert_eq!(short["action"], "ENTER");
+    assert_eq!(short["signals"], json!([{"value":2,"support":{}}]));
+    let long = LongTerm.project(&nested, "BRK.B", false).unwrap();
+    assert_eq!(long["action"], "AVOID");
+    assert_eq!(long["vetoes"], json!(["earnings"]));
+    assert!(LongTerm.project(&nested, "SPY", true).is_none());
+    for payload in [
+        json!({"policy_id":"vos_core_v1"}),
+        json!({"model":"TOS-1","horizon":"long_term"}),
+        json!({"action":"BUY","value":{"action":"BUY"}}),
+    ] {
+        assert!(ShortTerm.project(&payload, "SPY", true).is_none());
+    }
+    assert!(LongTerm
+        .project(&json!({"strategy":"short_term_alpha"}), "SPY", true)
+        .is_none());
+    assert!(ShortTerm.embedded("{", "SPY").is_empty());
+    assert!(ShortTerm.embedded(r#"{"action":"BUY"}"#, "SPY").is_empty());
+}
+
+#[test]
+fn replay_retains_dated_observations_but_not_an_unscoped_verdict() {
+    let raw = json!({"bars_count":3,"symbol":"SPY","as_of_date":"2025-02-06", "action":"BUY", "metrics":{"return_1d_pct":1.0,"volume":2.0,"tos1.entry":3.0}});
+    let parse =
+        |m: Mandate| serde_json::from_str::<Value>(&m.embedded(&raw.to_string(), "SPY")).unwrap();
+    assert_eq!(parse(ShortTerm)["metrics"]["return_1d_pct"], 1.0);
+    assert_eq!(parse(LongTerm)["metrics"], json!({"volume":2.0}));
+    assert_eq!(parse(LongTerm)["as_of_date"], "2025-02-06");
+    assert!(parse(ShortTerm).get("action").is_none());
+    assert!(LongTerm.embedded(&raw.to_string(), "AAPL").is_empty());
+}
+
+#[tokio::test]
+async fn scoped_mcp_denies_the_other_desk_before_network_access() {
+    use crate::mcp_server::handle_scoped_request;
+    let client = QuantVibeClient::from_config(&AgentConfig::default(), None).unwrap();
+    for (desk, own, other) in [
+        (
+            ShortTerm,
+            "quantvibe_get_tactical_card",
+            "quantvibe_get_desk_card",
+        ),
+        (
+            LongTerm,
+            "quantvibe_get_desk_card",
+            "quantvibe_get_tactical_card",
+        ),
+    ] {
+        let list = handle_scoped_request(
+            json!({"jsonrpc":"2.0", "id":1, "method":"tools/list"}),
+            &client,
+            Some(desk),
+        )
+        .await
+        .unwrap();
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|t| t["name"] == own));
+        assert!(!tools.iter().any(|t| t["name"] == other));
+        assert_eq!(
+            tools
+                .iter()
+                .any(|t| t["name"] == "quantvibe_get_options_chain"),
+            desk == ShortTerm
+        );
+        let denied = handle_scoped_request(json!({"jsonrpc":"2.0", "id":2, "method":"tools/call", "params":{"name":other,"arguments":{"symbol":"SPY"}}}), &client, Some(desk)).await.unwrap();
+        assert_eq!(denied["error"]["code"], -32601);
+        assert!(denied["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("mandate"));
+    }
+}
+
+fn fd(number: &str) -> FixedDecimal {
+    FixedDecimal::from_str_exact(number).unwrap()
+}
+fn entry() -> OrderIntent {
+    OrderIntent {
+        client_order_id: "mandate-check".into(),
+        symbol: "BRK.B".into(),
+        asset_type: AssetType::Equity,
+        side: OrderSide::Buy,
+        order_type: OrderType::Limit,
+        quantity: FixedDecimal::ONE,
+        limit_price: Some(fd("100")),
+        stop_price: None,
+        option_type: None,
+        strike: None,
+        expiration: None,
+        position_intent: None,
+        extended_hours: false,
+        time_in_force: Some("gtc".into()),
+        order_class: Some(OrderClass::Bracket),
+        take_profit_price: Some(fd("102")),
+        stop_loss_price: Some(fd("99")),
+        stop_loss_limit_price: None,
+        invalidation_reason: None,
+        reduce_only: false,
+        rationale: "Payoff boundary".into(),
+    }
+}
+
+#[test]
+fn spread_hurdle_is_directional_and_checked_on_both_sides() {
+    let mut order = entry();
+    let mut quote = LiveQuote {
+        symbol: "BRK-B".into(),
+        bid_price: Some(fd("99.9")),
+        ask_price: Some(fd("100.1")),
+        last_price: None,
+        timestamp_utc: None,
+    };
+    let veto = |order: &OrderIntent, q: &LiveQuote| {
+        let quotes = BTreeMap::from([(q.symbol.clone(), q.clone())]);
+        let ctx = RiskEvalContext {
+            live_quotes: &quotes,
+            ..Default::default()
+        };
+        ShortTerm
+            .entry_veto(order, fd("100"), fd("1.5"), &ctx)
+            .map(|(code, _)| code)
+    };
+    // Exactly (2 - .2) / (1 + .2) = 1.5. One cent less fails.
+    assert!(veto(&order, &quote).is_none());
+    order.take_profit_price = Some(fd("101.99"));
+    assert_eq!(veto(&order, &quote), Some("TACTICAL_NET_PAYOFF"));
+    order.side = OrderSide::Sell;
+    order.take_profit_price = Some(fd("98"));
+    order.stop_loss_price = Some(fd("101"));
+    assert!(veto(&order, &quote).is_none());
+    order.stop_loss_price = Some(fd("99.99"));
+    assert_eq!(veto(&order, &quote), Some("TACTICAL_PLAN_INVALID"));
+    order.stop_loss_price = None;
+    assert_eq!(veto(&order, &quote), Some("TACTICAL_PLAN_REQUIRED"));
+    order.stop_loss_price = Some(fd("101"));
+    for bid in [None, Some(fd("101")), Some(FixedDecimal::ZERO)] {
+        quote.bid_price = bid;
+        assert_eq!(veto(&order, &quote), Some("TACTICAL_SPREAD_UNAVAILABLE"));
+    }
+}
+
+#[test]
+fn long_term_underwriting_rejects_vetoes_and_missing_live_coverage() {
+    let mut o = entry();
+    let check = |order: &OrderIntent, cards: BTreeMap<String, Value>| {
+        let ctx = RiskEvalContext {
+            is_live: true,
+            desk_cards: Some(&cards),
+            ..Default::default()
+        };
+        LongTerm
+            .entry_veto(order, fd("100"), fd("1.5"), &ctx)
+            .map(|(code, _)| code)
+    };
+    assert_eq!(check(&o, BTreeMap::new()), Some("LONG_TERM_CARD_CONFLICT"));
+    let card = |v: Value| BTreeMap::from([("BRK-B".into(), v)]);
+    assert_eq!(
+        check(&o, card(json!({"model":"TOS-1","action":"ENTER"}))),
+        Some("LONG_TERM_CARD_CONFLICT")
+    );
+    for margin in [json!(0), json!(-1), json!("missing"), Value::Null] {
+        assert_eq!(
+            check(
+                &o,
+                card(json!({"valuation":{"margin_of_safety_pct":margin}}))
+            ),
+            Some("LONG_TERM_MARGIN_OF_SAFETY")
+        );
+    }
+    assert!(check(
+        &o,
+        card(json!({"policy_id":"vos_core_v1", "margin_of_safety_pct":1.0}))
+    )
+    .is_none());
+    o.asset_type = AssetType::Etf;
+    assert_eq!(
+        check(&o, card(json!({"model":"VOS-1"}))),
+        Some("LONG_TERM_MARGIN_OF_SAFETY")
+    );
+    assert!(check(&o, card(json!({"kind":"ETF"}))).is_none());
+    let options = BTreeMap::from([(
+        "NVDA".into(),
+        json!({"model":"VOS-1", "margin_of_safety_pct":5}),
+    )]);
+    let ctx = RiskEvalContext {
+        now_utc: "2026-07-01T14:00:00Z".parse().unwrap(),
+        is_live: true,
+        desk_cards: Some(&options),
+        ..Default::default()
+    };
+    o.asset_type = AssetType::Option;
+    o.symbol = "NVDA260717C00150000".into();
+    assert_eq!(
+        LongTerm
+            .entry_veto(&o, fd("100"), fd("1.5"), &ctx)
+            .unwrap()
+            .0,
+        "LONG_TERM_EXPIRY"
+    );
+    o.symbol = "NVDA290119C00150000".into();
+    assert!(LongTerm
+        .entry_veto(&o, fd("100"), fd("1.5"), &ctx)
+        .is_none());
+    o.asset_type = AssetType::Option;
+    let cards = BTreeMap::from([(
+        "NVDA".into(),
+        json!({"verdict":"AVOID","margin_of_safety_pct":10}),
+    )]);
+    assert_eq!(check(&o, cards), Some("LONG_TERM_DESK_VETO"));
+}
+
+#[test]
+fn persisted_review_is_bound_to_the_original_horizon() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("queue.json");
+    let queue = ApprovalQueue::new(&path);
+    let now = chrono::Utc::now();
+    let order = entry();
+    let rec = queue
+        .enqueue_with_metadata(
+            "desk",
+            ExecutionEnv::Paper,
+            order.clone(),
+            fd("100"),
+            fd("100"),
+            vec![],
+            "Review".into(),
+            60,
+            now,
+            ApprovalMetadata {
+                mandate: Some(ShortTerm),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let loaded = ApprovalQueue::new(path).list(now).unwrap().pop().unwrap();
+    assert_eq!(loaded.mandate, Some(ShortTerm));
+    assert_eq!(loaded.intent_sha256, rec.intent_sha256);
+    for alternate in [None, Some(LongTerm)] {
+        assert_ne!(
+            rec.intent_sha256,
+            scoped_intent_sha256("desk", ExecutionEnv::Paper, &order, alternate)
+        );
+    }
+}
+
+#[test]
+fn research_pack_and_watchlist_match_the_decision_view() {
+    let mut pack = GroundTruthPackProto {
+        symbol: "SPY".into(),
+        hydrated_options: vec![crate::wire::HydratedOptionContract {
+            occ_symbol: "SPY270115C00600000".into(),
+            dte: 14,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    ShortTerm.scope_pack("SPY", &mut pack);
+    assert_eq!(pack.hydrated_options.len(), 1);
+    LongTerm.scope_pack("SPY", &mut pack);
+    assert!(pack.hydrated_options.is_empty());
+    for desk in [ShortTerm, LongTerm] {
+        let mut payload = json!({
+            "symbols": ["SPY"], "focus_strategy": "all",
+            "strategy_pool_items": [{"score": 1}], "bound_strategies": ["combined"]
+        });
+        desk.clean(&mut payload);
+        assert_eq!(payload, json!({"symbols": ["SPY"]}));
+    }
+}

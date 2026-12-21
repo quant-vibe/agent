@@ -13,7 +13,7 @@ use crate::permission::{
 };
 use crate::quantvibe_client::{is_loopback_host, QuantVibeClient};
 use crate::risk::{
-    compute_order_exposure_notional, evaluate_order_batch_with_context, symbol_underlying_root,
+    compute_order_exposure_notional, evaluate_for_mandate, symbol_underlying_root,
     AssetType, OrderClass, OrderIntent, OrderSide, RiskEvalContext, RiskPolicy,
 };
 use crate::state::{
@@ -142,6 +142,9 @@ pub enum PendingApprovalStatus {
 pub struct PendingApprovalRecord {
     pub intent_id: String,
     pub intent_sha256: String,
+    /// Resolved system-trader scope at enqueue time, bound to the reviewed intent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mandate: Option<crate::mandate::Mandate>,
     pub agent_id: String,
     pub execution_env: ExecutionEnv,
     pub order: OrderIntent,
@@ -184,6 +187,15 @@ pub fn compute_intent_sha256(
     agent_id: &str,
     execution_env: ExecutionEnv,
     order: &OrderIntent,
+) -> String {
+    scoped_intent_sha256(agent_id, execution_env, order, None)
+}
+
+pub(crate) fn scoped_intent_sha256(
+    agent_id: &str,
+    execution_env: ExecutionEnv,
+    order: &OrderIntent,
+    mandate: Option<crate::mandate::Mandate>,
 ) -> String {
     let mut canonical = format!(
         "v2|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
@@ -242,6 +254,9 @@ pub fn compute_intent_sha256(
             order.reduce_only,
         ));
     }
+    if let Some(desk) = mandate {
+        canonical.push_str(&format!("|mandate={desk}"));
+    }
     let mut h = Sha256::new();
     h.update(canonical.as_bytes());
     hex::encode(h.finalize())
@@ -256,6 +271,7 @@ pub fn resolve_approval_queue_path(config: &AgentConfig) -> PathBuf {
 /// still match sector/industry rules when fresh metadata is unavailable.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ApprovalMetadata {
+    pub mandate: Option<crate::mandate::Mandate>,
     pub sector: Option<String>,
     pub industry: Option<String>,
 }
@@ -347,11 +363,12 @@ impl ApprovalQueue {
         metadata: ApprovalMetadata,
     ) -> Result<PendingApprovalRecord, ApprovalError> {
         let intent_id = format!("appr-{}", &Uuid::new_v4().simple().to_string()[..12]);
-        let intent_sha256 = compute_intent_sha256(agent_id, execution_env, &order);
+        let intent_sha256 = scoped_intent_sha256(agent_id, execution_env, &order, metadata.mandate);
         let expires_at = now_utc + ChronoDuration::seconds(ttl_seconds.max(1) as i64);
         let record = PendingApprovalRecord {
             intent_id,
             intent_sha256,
+            mandate: metadata.mandate,
             agent_id: agent_id.to_string(),
             execution_env,
             order,
@@ -611,7 +628,13 @@ impl ApprovalQueue {
         }
 
         // 1. Constant-time tamper & operator-confirmation SHA-256 verification
-        let recomputed_sha = compute_intent_sha256(&rec.agent_id, rec.execution_env, &rec.order);
+        let slug = crate::mandate::Mandate::configured_slug(config)
+            .map_err(|_| ApprovalError::ScopeMismatch("cannot resolve active strategy".into()))?;
+        let mandate = crate::mandate::Mandate::from_slug(&slug);
+        if rec.mandate.is_some() && rec.mandate != mandate {
+            return Err(ApprovalError::ScopeMismatch("trader mandate changed; request a fresh review".into()));
+        }
+        let recomputed_sha = scoped_intent_sha256(&rec.agent_id, rec.execution_env, &rec.order, rec.mandate);
         let supplied = expected_sha256.trim().to_ascii_lowercase();
         let stored_matches = bool::from(
             recomputed_sha
@@ -790,7 +813,7 @@ impl ApprovalQueue {
         let mut gt_fetch_failed = false;
         if client.allows_platform_reads() {
             for s in &related_syms {
-                if let Ok(card) = client.get_desk_card(s).await {
+                if let Ok(card) = crate::mandate::fetch_card(client, &slug, s).await {
                     desk_cards.insert(s.clone(), card);
                 }
                 match client.get_ground_truth(s).await {
@@ -1090,12 +1113,13 @@ impl ApprovalQueue {
             ..Default::default()
         };
 
-        let eval = evaluate_order_batch_with_context(
+        let eval = evaluate_for_mandate(
             risk_policy,
             &snapshot,
             &spot_prices,
             vec![rec.order.clone()],
             &risk_ctx,
+            mandate,
         );
         if let Some(rej) = eval.rejected.into_iter().next() {
             return Err(ApprovalError::StageARejected {
@@ -1618,6 +1642,7 @@ mod tests {
         let mk_rec = |id: &str, status: PendingApprovalStatus, ts: DateTime<Utc>| PendingApprovalRecord {
             intent_id: id.into(),
             intent_sha256: h1.clone(),
+            mandate: None,
             agent_id: "bot".into(),
             execution_env: ExecutionEnv::Paper,
             order: o1.clone(),

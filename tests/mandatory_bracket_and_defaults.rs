@@ -604,7 +604,8 @@ impl DecisionAdapter for StandaloneBracketAdapter {
                 time_in_force: Some("gtc".into()),
                 extended_hours: false,
                 order_class: Some(OrderClass::Bracket),
-                take_profit_price: Some(fd("140")),
+                // Clear the net 1.5x hurdle after the quoted spread.
+                take_profit_price: Some(fd("141")),
                 stop_loss_price: Some(fd("115")),
                 stop_loss_limit_price: None,
                 invalidation_reason: None,

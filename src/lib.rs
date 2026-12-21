@@ -1,5 +1,6 @@
 pub mod adapters;
 pub mod approvals;
+pub mod benchmark;
 pub mod broker;
 pub mod cedar_guard;
 pub mod cli;
@@ -13,6 +14,7 @@ pub mod dlp;
 pub mod engine;
 pub mod exit_manager;
 pub mod exit_oco_upgrade;
+pub mod mandate;
 pub mod mcp_server;
 pub mod mirror_evaluator;
 pub mod notify;
