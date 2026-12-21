@@ -6,7 +6,7 @@ use quant_agent::benchmark::{
 };
 
 // Dimensionless, closed-form test vectors for the arithmetic. Never performance evidence.
-fn calculation(desk: Mandate, count: usize) -> Study {
+pub(super) fn calculation(desk: Mandate, count: usize) -> Study {
     let first = NaiveDate::from_ymd_opt(2020, 1, 2).unwrap();
     let dates: Vec<_> = (0..)
         .map(|i| first + Duration::days(i))
@@ -55,7 +55,7 @@ fn calculation(desk: Mandate, count: usize) -> Study {
     }
 }
 
-fn cutoff() -> NaiveDate {
+pub(super) fn cutoff() -> NaiveDate {
     NaiveDate::from_ymd_opt(2022, 1, 1).unwrap()
 }
 

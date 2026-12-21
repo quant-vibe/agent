@@ -1,6 +1,8 @@
 //! Repository research tool, deliberately not part of the trading binary.
+mod archive;
 mod attribution;
 mod paired;
+mod replication;
 #[path = "../shared/sign.rs"]
 mod sign;
 #[cfg(test)]
@@ -58,6 +60,18 @@ enum Action {
         input: PathBuf,
         #[arg(long)]
         trader: String,
+    },
+    /// Recompute both archived historical screens twice using the private frozen inputs.
+    Reproduce {
+        #[arg(long)]
+        inputs: PathBuf,
+    },
+    /// Output a redacted receipt for one independently regenerated, paired strategy run.
+    Receipt {
+        #[arg(long)]
+        run_dir: PathBuf,
+        #[arg(long)]
+        inputs: PathBuf,
     },
     /// Require both passing studies and independent approval of this evidence bundle.
     Release,
@@ -203,7 +217,13 @@ impl Row {
 
     fn evaluate(&self, bundle: &mut Sha256) -> Result<Option<ResultRow>> {
         let path = Path::new("docs/studies").join(format!("{}.json", self.id));
+        let replication = Path::new("docs/studies/reproductions").join(format!("{}.json", self.id));
         if !path.try_exists()? {
+            ensure!(
+                !replication.try_exists()?,
+                "{}: receipts without a study",
+                self.id
+            );
             return Ok(None);
         }
         let bytes = fs::read(&path)?;
@@ -216,7 +236,9 @@ impl Row {
             "{}: study belongs to another strategy",
             self.id
         );
-        Ok(Some(study.evaluate(self.mandate, Utc::now().date_naive())?))
+        let mut result = study.evaluate(self.mandate, Utc::now().date_naive())?;
+        replication::require_pair(&replication, &bytes, &mut result, bundle)?;
+        Ok(Some(result))
     }
 
     fn markdown(&self, result: Option<&ResultRow>) -> String {
@@ -344,9 +366,12 @@ fn ledger(current: &str, base: Option<&str>, tests: bool) -> Result<Ledger> {
     }
     let mut markdown = format!("{BEGIN}\n");
     let mut bundle = Sha256::new();
+    archive::verify(base, &mut bundle)?;
     // A previous approval cannot certify changes to the evidence rules themselves.
     for file in [
         include_bytes!("main.rs").as_slice(),
+        include_bytes!("archive.rs").as_slice(),
+        include_bytes!("replication.rs").as_slice(),
         include_bytes!("paired.rs").as_slice(),
         include_bytes!("../shared/sign.rs").as_slice(),
         include_bytes!("attribution.rs").as_slice(),
@@ -403,10 +428,13 @@ fn main() -> Result<()> {
     let args = Args::parse();
     match args.action {
         Action::Fingerprint { base } => println!("{}", fingerprint(base.as_deref())?),
+        Action::Reproduce { inputs } => archive::reproduce(&inputs)?,
+        Action::Receipt { run_dir, inputs } => replication::emit(&run_dir, &inputs)?,
         Action::Compare { input, trader } => {
             let desk = Mandate::from_slug(&trader).context("unrecognized trader")?;
             let study: Study = serde_json::from_slice(&fs::read(input)?)?;
             let report = study.evaluate(desk, Utc::now().date_naive())?;
+            eprintln!("Single-run diagnostics only; no replication or promotion approval.");
             println!("{}", serde_json::to_string_pretty(&report)?);
             ensure!(
                 report.blockers.is_empty(),

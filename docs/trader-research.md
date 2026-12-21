@@ -1,5 +1,7 @@
 # AI trader research protocol
 
+**Mandatory companion:** [Reproducibility and independent replay](reproducibility.md). Every strategy change must preserve immutable inputs and outputs. A qualifying paired report also needs matching independent receipts; a single comparison is diagnostic only.
+
 A rule test proves a property of the code. A paired experiment estimates an economic effect. Neither promises future returns. Do not substitute an attractive chart, source accuracy check, high win rate, or an existing gross replay for the experiment.
 
 ## Before changing any decision

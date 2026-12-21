@@ -4,6 +4,8 @@ Open-source (**Apache-2.0**), zero-custody **Bring-Your-Own-Agent (BYOA)** tradi
 
 ## AI trader · evidence ledger
 
+**Reproduce, don’t just report.** [Frozen results and input fingerprints](docs/evidence/2026-12-21/) · [Offline replay and independent verification](docs/reproducibility.md) · [Rules for every strategy change](AGENTS.md#required-before-every-ai-trader-change). The archive includes all 5,244 dated fresh-start comparisons, failures included. CI checks the retained files; the full calculation also requires the private input bundle. A future improvement needs independent regeneration of both strategy versions and two matching receipts, not two scores of one return file.
+
 A rule can be mathematically correct and still lose money. **Unproven** means we have no qualifying paired performance record, not a return of zero. The counts below are exact rule-boundary tests, not trades. Each desk must separately beat its prior version and SPY total return after costs and under doubled costs, without a deeper drawdown than its predecessor. See the [research protocol](docs/trader-research.md) and [versioned ledger](docs/studies/ledger.json).
 
 <!-- trader-studies:begin -->
