@@ -50,5 +50,31 @@
     "news_to_rule": "No article was used for tuning. An alert prompts review, not an order.",
     "trap_and_tradeoff": "Churning investments on short-lived headlines.",
     "regression": "adapters::tests::news_mandates::ownership_news_preserves_valuation_veto_and_desk"
+  },
+  {
+    "id": "tactical-003",
+    "mandate": "short_term",
+    "before_source": "17762a1fdb631a3d799ae729916b835489cc753833470b6c15efdb99028441c9",
+    "after_source": "fb0993b90a0aa70a7a10fc937068d34c41ab9ff928f9b21c3c8d3d19d5d5a9bb",
+    "theory": "Momentum and market microstructure: trading costs erode small edges.",
+    "algorithm": "Tactical evidence only. Require (reward − spread) / (risk + spread) ≥ the configured hurdle.",
+    "before": "Quote timestamps were checked without the mandate-specific spread hurdle.",
+    "after": "The payoff hurdle distinguishes one cent at the boundary. Expired and future books cannot supply a spread.",
+    "news_to_rule": "No news-derived signal. Integration with the broker quote freshness rule only.",
+    "trap_and_tradeoff": "Underestimating costs from stale books.",
+    "regression": "mandate::tests::tactical_payoff_uses_only_a_fresh_broker_book"
+  },
+  {
+    "id": "ownership-003",
+    "mandate": "long_term",
+    "before_source": "17762a1fdb631a3d799ae729916b835489cc753833470b6c15efdb99028441c9",
+    "after_source": "fb0993b90a0aa70a7a10fc937068d34c41ab9ff928f9b21c3c8d3d19d5d5a9bb",
+    "theory": "Margin of safety, durable cash flows and the opportunity cost of active ownership.",
+    "algorithm": "For live company entries, require positive valuation margin and no desk veto. Preserve protective exits.",
+    "before": "Quote timestamps were checked without a separate live ownership evidence veto.",
+    "after": "A fresh quote alone cannot clear the live company entry veto. Zero margin fails; positive margin clears this check alone.",
+    "news_to_rule": "No news-derived signal. Integration with the broker quote freshness rule only.",
+    "trap_and_tradeoff": "Mistaking price freshness for evidence of value.",
+    "regression": "mandate::tests::fresh_broker_quote_cannot_replace_live_ownership_evidence"
   }
 ]

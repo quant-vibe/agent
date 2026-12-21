@@ -373,3 +373,68 @@ fn ownership_margin_sign_and_independent_veto_dominate_the_entry() {
         }
     }
 }
+
+#[test]
+fn tactical_payoff_uses_only_a_fresh_broker_book() {
+    use crate::engine::{parse_live_quotes, quote_freshness_tests::apply};
+    let mut order = entry();
+    order.limit_price = Some(fd("576.42"));
+    order.stop_loss_price = Some(fd("566.42"));
+    for (stamp, fresh) in [
+        ("2026-12-21T15:36:44.424796805Z", true),
+        ("2026-12-21T15:36:44.424796804Z", false),
+        ("2026-12-21T15:41:44.424796806Z", false),
+    ] {
+        let (quote, _) = apply(Some(stamp), None);
+        let quotes = quote
+            .into_iter()
+            .map(|q| (order.symbol.clone(), q))
+            .collect();
+        let book = parse_live_quotes(&quotes);
+        let ctx = RiskEvalContext {
+            live_quotes: &book,
+            ..Default::default()
+        };
+        // Spread 27.14, risk 10.00: reward must cover 1.5 * 10 + 2.5 * 27.14.
+        for (target, expected) in [("659.26", Some("TACTICAL_NET_PAYOFF")), ("659.27", None)] {
+            order.take_profit_price = Some(fd(target));
+            let veto = ShortTerm.entry_veto(&order, fd("576.42"), fd("1.5"), &ctx);
+            assert_eq!(
+                veto.map(|v| v.0),
+                if fresh {
+                    expected
+                } else {
+                    Some("TACTICAL_SPREAD_UNAVAILABLE")
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn fresh_broker_quote_cannot_replace_live_ownership_evidence() {
+    let order = entry();
+    let (_, truth) =
+        crate::engine::quote_freshness_tests::apply(Some("2026-12-21T15:36:44.424796805Z"), None);
+    let packs = BTreeMap::from([(order.symbol.clone(), truth.unwrap())]);
+    for (margin, expected) in [
+        (None, Some("LONG_TERM_CARD_CONFLICT")),
+        (Some(0.0), Some("LONG_TERM_MARGIN_OF_SAFETY")),
+        (Some(0.01), None),
+    ] {
+        let cards = margin.map(|v| {
+            BTreeMap::from([(
+                order.symbol.clone(),
+                json!({"model":"VOS-1", "margin_of_safety_pct":v}),
+            )])
+        });
+        let ctx = RiskEvalContext {
+            is_live: true,
+            ground_truth: Some(&packs),
+            desk_cards: cards.as_ref(),
+            ..Default::default()
+        };
+        let veto = LongTerm.entry_veto(&order, fd("100"), fd("1.5"), &ctx);
+        assert_eq!(veto.map(|v| v.0), expected);
+    }
+}
