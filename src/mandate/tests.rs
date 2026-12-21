@@ -302,3 +302,74 @@ fn research_pack_and_watchlist_match_the_decision_view() {
         assert_eq!(payload, json!({"symbols": ["SPY"]}));
     }
 }
+
+// These are algebraic checks in cents, not observations of market returns.
+#[test]
+fn tactical_spread_hurdle_is_stricter_than_gross_payoff_on_the_exact_grid() {
+    let cents = |v: i128| FixedDecimal::from_scaled_nanos(v * 10_000_000);
+    let mut o = entry();
+    let mut false_accepts = 0;
+    for direction in [1_i128, -1] {
+        o.side = if direction > 0 {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
+        for spread in [0_i128, 1, 5, 20] {
+            let quotes = BTreeMap::from([(
+                o.symbol.clone(),
+                LiveQuote {
+                    symbol: o.symbol.clone(),
+                    bid_price: Some(cents(10_000 - spread)),
+                    ask_price: Some(cents(10_000)),
+                    last_price: None,
+                    timestamp_utc: None,
+                },
+            )]);
+            let ctx = RiskEvalContext {
+                live_quotes: &quotes,
+                ..Default::default()
+            };
+            for risk in [20_i128, 50, 100, 150] {
+                o.stop_loss_price = Some(cents(10_000 - direction * risk));
+                for reward in 1..=300 {
+                    o.take_profit_price = Some(cents(10_000 + direction * reward));
+                    let gross_ok = 2 * reward >= 3 * risk;
+                    let after = ShortTerm
+                        .entry_veto(&o, cents(10_000), fd("1.5"), &ctx)
+                        .is_none();
+                    // Independent cross-multiplication: R >= 1.5 D + 2.5 S.
+                    assert_eq!(after, 2 * reward >= 3 * risk + 5 * spread);
+                    assert!(!after || gross_ok);
+                    if spread == 0 {
+                        assert_eq!(after, gross_ok);
+                    }
+                    false_accepts += usize::from(gross_ok && !after);
+                }
+            }
+        }
+    }
+    // Per risk and direction, the gross rule accepts 3 + 13 + 50 sub-hurdle plans.
+    assert_eq!(false_accepts, 2 * 4 * (3 + 13 + 50));
+}
+
+#[test]
+fn ownership_margin_sign_and_independent_veto_dominate_the_entry() {
+    let o = entry();
+    for i in -100..=100 {
+        for veto in [false, true] {
+            let card = json!({"symbol":o.symbol,"model":"VOS-1", "margin_of_safety_pct":f64::from(i)/100.0,
+                "vetoes":if veto {vec!["accounting"]} else {vec![]}});
+            let cards = BTreeMap::from([(o.symbol.clone(), card)]);
+            let ctx = RiskEvalContext {
+                is_live: true,
+                desk_cards: Some(&cards),
+                ..Default::default()
+            };
+            let no_veto = LongTerm
+                .entry_veto(&o, fd("100"), fd("1.5"), &ctx)
+                .is_none();
+            assert_eq!(no_veto, i > 0 && !veto);
+        }
+    }
+}

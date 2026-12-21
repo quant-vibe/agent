@@ -25,6 +25,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -36,6 +39,16 @@ jobs:
 
       - name: Run unit and integration tests
         run: cargo test --locked -j 4
+
+      - name: Validate both trader studies and mathematical regressions
+        env:
+          BASE_COMMIT: ${{ github.event.pull_request.base.sha || '' }}
+        run: |
+          set -euo pipefail
+          cargo test --locked --example trader_evidence -j 4
+          args=(check)
+          if [[ -n "$BASE_COMMIT" ]]; then args+=(--base "$BASE_COMMIT"); fi
+          cargo run --locked --example trader_evidence -j 4 -- "${args[@]}"
 
       - name: Compile live-harness-e2e feature target and run offline canary probes
         run: |
@@ -96,6 +109,19 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Block publishing without independently approved paired results
+        env:
+          APPROVED_TRADER_EVIDENCE: ${{ vars.APPROVED_TRADER_EVIDENCE }}
+        run: cargo run --locked --example trader_evidence -j 4 -- release
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3

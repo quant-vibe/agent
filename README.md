@@ -2,12 +2,32 @@
 
 Open-source (**Apache-2.0**), zero-custody **Bring-Your-Own-Agent (BYOA)** trading runtime, fixed-point Stage A pre-trade risk engine, mandatory broker-native GTC bracket guardrails, Stage B fine-grained trade permission policy engine, local Dexter numerical grounding verifier, and strictly read-only MCP bridge.
 
+## AI trader · evidence ledger
+
+A rule can be mathematically correct and still lose money. **Unproven** means we have no qualifying paired performance record, not a return of zero. The counts below are exact rule-boundary tests, not trades. Each desk must separately beat its prior version and SPY total return after costs and under doubled costs, without a deeper drawdown than its predecessor. See the [research protocol](docs/trader-research.md) and [versioned ledger](docs/studies/ledger.json).
+
+<!-- trader-studies:begin -->
+
+### Short-term · tactical
+
+| Study | Economic theory | Mathematical rule | Before | After | Historical gain & evidence | News → rule | Trap & opportunity cost |
+|---|---|---|---|---|---|---|---|
+| `tactical-001` | Momentum and market microstructure: trading costs erode small edges. | Tactical evidence only. Require (reward − spread) / (risk + spread) ≥ the configured hurdle. | Gross 1.5× could pass; the trader requested a value card. | At 1.5×, rejected 528 additional below-hurdle plans on a 9,600-case arithmetic grid. No change at zero spread. | **Unproven** · gain not measured | No article drove this fix. A dated catalyst needs independent price or volume confirmation. | Targets that look profitable before costs. Losses avoided and gains missed: unknown. |
+
+### Long-term · ownership
+
+| Study | Economic theory | Mathematical rule | Before | After | Historical gain & evidence | News → rule | Trap & opportunity cost |
+|---|---|---|---|---|---|---|---|
+| `ownership-001` | Margin of safety, durable cash flows and the opportunity cost of active ownership. | For live company entries, require positive valuation margin and no desk veto. Preserve protective exits. | Mixed discovery and generic rotation guidance; no independent mandate veto. | 100 of 402 margin/veto combinations cleared this check alone. Positive margin cannot override a veto. | **Unproven** · gain not measured | No article drove this fix. Material dated filings trigger re-underwriting, not a headline trade. | Value traps and short-term churn. Losses avoided and gains missed: unknown. |
+
+<!-- trader-studies:end -->
+
 ## Standalone Local Independence (Apache-2.0 — Optional Platform Subscription)
 
 `quant-agent` is a **100% self-contained open-source trading runtime** with its own built-in `900s` local scheduler daemon, bundled strategy templates, custom local `strategy_file` support, and direct connection to `quantvibe-trade-gateway` (broker execution & live quotes).
 
 - **Platform subscription (`QUANTVIBE_API_KEY`) is strictly OPTIONAL:** Without `QUANTVIBE_API_KEY`, `quant-agent` makes **zero calls** to `api.quantvibe.app`, fetches live bid/ask quotes directly from `quantvibe-trade-gateway`, grounds Stage A collars/brackets and Dexter `<= 1.0%` verification against live broker quotes, and executes trades independently on your local machine/NAS/server.
-- **Offline / Outage Resilient:** Even when `QUANTVIBE_API_KEY` *is* configured (to opt into QuantVibe Platform Desk Cards, GroundTruthPacks, remote templates, and Arena leaderboard telemetry), if `api.quantvibe.app` is temporarily unreachable, returns `5xx`, or times out, every platform call degrades gracefully with a warning — **your local agent never stops or blocks trading**!
+- **Offline / Outage Resilient:** Even when `QUANTVIBE_API_KEY` *is* configured (to opt into QuantVibe Platform Desk Cards, GroundTruthPacks, remote templates, and Arena leaderboard telemetry), if `api.quantvibe.app` is temporarily unreachable, returns `5xx`, or times out, the runtime can continue managing existing positions. Missing evidence can block new entries; in particular the long-term mandate does not permit a new live company purchase from broker quotes alone.
 - **Setup UI (`QUANTVIBE_UI_WAIT_FOR_SETUP=1`):** Only `TRADE_GATEWAY_TOKEN` (when routing through `quantvibe-trade-gateway`) is required to start; `QUANTVIBE_API_KEY` is labeled optional and never blocks startup.
 
 ## Full Suite Setup on a NAS (Just Works — Step-by-Step)

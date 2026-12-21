@@ -1,0 +1,28 @@
+[
+  {
+    "id": "tactical-001",
+    "mandate": "short_term",
+    "before_source": "1e051f58d0a8673894771e7507935750492f41786b9a41f435cb0bbd5b3f659e",
+    "after_source": "8eee1c56ac5867f6ba4cff4e60f98a1a9a27f2e729257a25efe32c6870109f4e",
+    "theory": "Momentum and market microstructure: trading costs erode small edges.",
+    "algorithm": "Tactical evidence only. Require (reward − spread) / (risk + spread) ≥ the configured hurdle.",
+    "before": "Gross 1.5× could pass; the trader requested a value card.",
+    "after": "At 1.5×, rejected 528 additional below-hurdle plans on a 9,600-case arithmetic grid. No change at zero spread.",
+    "news_to_rule": "No article drove this fix. A dated catalyst needs independent price or volume confirmation.",
+    "trap_and_tradeoff": "Targets that look profitable before costs.",
+    "regression": "mandate::tests::tactical_spread_hurdle_is_stricter_than_gross_payoff_on_the_exact_grid"
+  },
+  {
+    "id": "ownership-001",
+    "mandate": "long_term",
+    "before_source": "1e051f58d0a8673894771e7507935750492f41786b9a41f435cb0bbd5b3f659e",
+    "after_source": "8eee1c56ac5867f6ba4cff4e60f98a1a9a27f2e729257a25efe32c6870109f4e",
+    "theory": "Margin of safety, durable cash flows and the opportunity cost of active ownership.",
+    "algorithm": "For live company entries, require positive valuation margin and no desk veto. Preserve protective exits.",
+    "before": "Mixed discovery and generic rotation guidance; no independent mandate veto.",
+    "after": "100 of 402 margin/veto combinations cleared this check alone. Positive margin cannot override a veto.",
+    "news_to_rule": "No article drove this fix. Material dated filings trigger re-underwriting, not a headline trade.",
+    "trap_and_tradeoff": "Value traps and short-term churn.",
+    "regression": "mandate::tests::ownership_margin_sign_and_independent_veto_dominate_the_entry"
+  }
+]
