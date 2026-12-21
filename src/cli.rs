@@ -1140,6 +1140,8 @@ async fn run_daemon_loop(
     }
 
     let mut last_review_check_at: Option<std::time::Instant> = None;
+    let mut news = crate::news_review::Watcher::default();
+    let mut pending_news = Vec::new();
 
     loop {
         if *shutdown_rx.borrow() {
@@ -1150,6 +1152,7 @@ async fn run_daemon_loop(
         let (cfg, overrides) = control.effective_config_and_overrides();
 
         if overrides.paused {
+            pending_news.clear();
             {
                 let mut rt = control.runtime_status.write().await;
                 rt.state = "paused".to_string();
@@ -1184,14 +1187,26 @@ async fn run_daemon_loop(
             Ok((client, broker, adapter))
         })();
 
+        let mut news_source = None;
+        let headlines = std::mem::take(&mut pending_news);
         match ready {
             Ok((client, broker, adapter)) => {
                 {
                     let mut rt = control.runtime_status.write().await;
                     rt.state = "running_cycle".to_string();
                 }
-                match run_once_cycle(&cfg, &client, broker.as_ref(), adapter.as_ref(), opts).await {
+                match crate::engine::run_cycle_with_news(
+                    &cfg,
+                    &client,
+                    broker.as_ref(),
+                    adapter.as_ref(),
+                    opts,
+                    headlines,
+                )
+                .await
+                {
                     Ok(summary) => {
+                        news_source = summary.news_scope.map(|scope| (client.clone(), scope));
                         if !summary.telemetry_errors.is_empty() {
                             tracing::warn!(
                                 run_id = %summary.run_id,
@@ -1308,6 +1323,13 @@ async fn run_daemon_loop(
             crate::cycle_guards::compute_session_aware_sleep_duration(&cfg, Utc::now());
         tokio::select! {
             _ = tokio::time::sleep(sleep_dur) => {}
+            batch = news.wait(
+                news_source.as_ref().map(|(client, scope)| (client, scope)),
+                &control.overrides_store,
+                &overrides.updated_at_utc,
+            ) => {
+                pending_news = batch;
+            }
             _ = control.run_now_notify.notified() => {
                 tracing::info!("received immediate cycle trigger from local Web UI");
             }

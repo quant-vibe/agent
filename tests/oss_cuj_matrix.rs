@@ -85,6 +85,7 @@ fn minimal_context() -> CycleContext {
         watched_symbols: Vec::new(),
         strategy_pool_items: Vec::new(),
         option_chains: BTreeMap::new(),
+        news_review: Vec::new(),
         market_cycle: None,
         effective_regime_guidance: None,
     }

@@ -423,6 +423,7 @@ fn irs_30_day_wash_sale_policy_block_warn_off_call_equivalence_profit_exempt_and
             watched_symbols: vec![],
             strategy_pool_items: vec![],
             option_chains: BTreeMap::new(),
+            news_review: Vec::new(),
             market_cycle: None,
             effective_regime_guidance: None,
         };

@@ -121,6 +121,9 @@ struct ChatCompletionRequest {
 /// plus proactive Stage B permission bounds and any bounded-retry permission feedback (`#333`).
 pub fn build_openai_system_prompt(ctx: &CycleContext) -> String {
     let mut sections = vec![ctx.template.body_markdown.clone()];
+    if !ctx.news_review.is_empty() {
+        sections.push(crate::news_review::guidance(&ctx.news_review).to_owned());
+    }
     if let Some(ref ms) = ctx.market_session {
         sections.push(ms.prompt_guidance_with_bracket(
             ctx.risk_policy.allow_extended_hours,
@@ -232,6 +235,7 @@ impl DecisionAdapter for OpenAiCompatibleAdapter {
             "symbols": ctx.symbols,
             "risk_policy": ctx.risk_policy,
             "regime_policy": ctx.risk_policy.regime_policy,
+            "news_review": ctx.news_review,
             "market_cycle": ctx.market_cycle,
             "effective_regime_guidance": ctx.effective_regime_guidance,
             "market_session": ctx.market_session,
@@ -251,7 +255,7 @@ impl DecisionAdapter for OpenAiCompatibleAdapter {
             "option_chains": ctx.option_chains,
             "desk_cards": compact_cards,
         });
-        // Preserve deterministic alphabetical top-level key ordering even when transitive
+        // Preserve deterministic sorted top-level key ordering even when transitive
         // dependencies enable `serde_json/preserve_order`.
         let ordered_payload: std::collections::BTreeMap<&str, &serde_json::Value> = raw_payload
             .as_object()
@@ -410,6 +414,7 @@ mod tests {
             watched_symbols: Vec::new(),
             strategy_pool_items: Vec::new(),
             option_chains: BTreeMap::new(),
+            news_review: Vec::new(),
             market_cycle: None,
             effective_regime_guidance: None,
         };
@@ -496,6 +501,7 @@ mod tests {
             watched_symbols: vec!["NVDA".to_string()],
             strategy_pool_items: Vec::new(),
             option_chains,
+            news_review: Vec::new(),
             market_cycle: None,
             effective_regime_guidance: None,
         };
@@ -654,6 +660,7 @@ mod tests {
             watched_symbols: Vec::new(),
             strategy_pool_items: Vec::new(),
             option_chains: BTreeMap::new(),
+            news_review: Vec::new(),
             market_cycle: None,
             effective_regime_guidance: None,
         };
