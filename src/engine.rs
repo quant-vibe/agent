@@ -1363,16 +1363,17 @@ fn quote_needs_broker_refresh(
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
-    if ts_raw.is_empty() {
-        return true;
-    }
-    match chrono::DateTime::parse_from_rfc3339(ts_raw) {
-        Ok(parsed) => {
-            let age_secs = (now_utc - parsed.with_timezone(&Utc)).num_seconds();
-            age_secs > max_quote_age_secs.max(60)
-        }
-        Err(_) => true,
-    }
+    !quote_time_is_fresh(ts_raw, now_utc, max_quote_age_secs)
+}
+
+fn quote_time_is_fresh(raw: &str, now: DateTime<Utc>, max_age_secs: i64) -> bool {
+    let Some(limit) = chrono::Duration::try_seconds(max_age_secs) else {
+        return false;
+    };
+    DateTime::parse_from_rfc3339(raw.trim()).is_ok_and(|at| {
+        let age = now - at.with_timezone(&Utc);
+        age >= chrono::Duration::zero() && age <= limit
+    })
 }
 
 fn quote_missing_two_sided_book(q: &Value) -> bool {
@@ -1381,34 +1382,14 @@ fn quote_missing_two_sided_book(q: &Value) -> bool {
     !(has_bid && has_ask)
 }
 
-fn broker_quote_is_fresh_two_sided(
-    lq: &LiveQuote,
-    now_utc: chrono::DateTime<Utc>,
-    max_quote_age_secs: i64,
-) -> bool {
+fn broker_quote_is_two_sided(lq: &LiveQuote) -> bool {
     let (Some(bid), Some(ask)) = (
         lq.bid_price.filter(|p| p.is_positive()),
         lq.ask_price.filter(|p| p.is_positive()),
     ) else {
         return false;
     };
-    if ask < bid {
-        return false;
-    }
-    let Some(ts_raw) = lq
-        .timestamp_utc
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return false;
-    };
-    chrono::DateTime::parse_from_rfc3339(ts_raw)
-        .map(|parsed| {
-            let age_secs = (now_utc - parsed.with_timezone(&Utc)).num_seconds();
-            age_secs <= max_quote_age_secs.max(60)
-        })
-        .unwrap_or(false)
+    ask >= bid
 }
 
 /// Hydrates missing OR stale (`daily_parquet` / age > `max_quote_age_secs`) `quotes` and
@@ -1562,10 +1543,11 @@ async fn hydrate_from_broker_quotes(
     quotes: &mut BTreeMap<String, Value>,
     ground_truth: &mut BTreeMap<String, GroundTruthPackProto>,
     position_marks: &BTreeMap<String, FixedDecimal>,
-    now_utc: chrono::DateTime<Utc>,
+    as_of: Option<DateTime<Utc>>,
     max_quote_age_secs: i64,
     sync_existing_gt_spot: bool,
 ) {
+    let now_utc = as_of.unwrap_or_else(Utc::now);
     let hydrated_occ_syms: BTreeSet<String> = ground_truth
         .values()
         .flat_map(|p| p.hydrated_options.iter())
@@ -1605,6 +1587,33 @@ async fn hydrate_from_broker_quotes(
     let Ok(broker_quotes) = broker.get_latest_quotes(&needs_refresh).await else {
         return;
     };
+    // A quote produced during the request is valid at receipt.
+    apply_broker_quotes(
+        broker_quotes,
+        quotes,
+        ground_truth,
+        position_marks,
+        hydrated_occ_syms,
+        as_of.unwrap_or_else(Utc::now),
+        max_quote_age_secs,
+        sync_existing_gt_spot,
+    );
+}
+
+#[cfg(test)]
+mod quote_freshness_tests;
+
+#[allow(clippy::too_many_arguments)]
+fn apply_broker_quotes(
+    broker_quotes: BTreeMap<String, LiveQuote>,
+    quotes: &mut BTreeMap<String, Value>,
+    ground_truth: &mut BTreeMap<String, GroundTruthPackProto>,
+    position_marks: &BTreeMap<String, FixedDecimal>,
+    hydrated_occ_syms: BTreeSet<String>,
+    now_utc: DateTime<Utc>,
+    max_quote_age_secs: i64,
+    sync_existing_gt_spot: bool,
+) {
     let expires_at_utc = (now_utc + chrono::Duration::minutes(15)).to_rfc3339();
     for (raw_sym, lq) in broker_quotes {
         let sym = canonicalize_symbol(&raw_sym);
@@ -1614,11 +1623,14 @@ async fn hydrate_from_broker_quotes(
         let Some(px) = effective_broker_spot(&lq, position_marks.get(&sym).copied()) else {
             continue;
         };
-        let as_of = lq
+        let Some(as_of) = lq
             .timestamp_utc
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| now_utc.to_rfc3339());
+            .as_deref()
+            .filter(|ts| quote_time_is_fresh(ts, now_utc, max_quote_age_secs))
+        else {
+            continue;
+        };
+        let as_of = as_of.trim().to_owned();
         let px_f64 = px.to_f64();
         let bid_f64 = lq.bid_price.filter(|p| p.is_positive()).map(|p| p.to_f64());
         let ask_f64 = lq.ask_price.filter(|p| p.is_positive()).map(|p| p.to_f64());
@@ -1651,8 +1663,7 @@ async fn hydrate_from_broker_quotes(
                 }
             }
             Some(existing)
-                if quote_missing_two_sided_book(existing)
-                    && broker_quote_is_fresh_two_sided(&lq, now_utc, max_quote_age_secs) =>
+                if quote_missing_two_sided_book(existing) && broker_quote_is_two_sided(&lq) =>
             {
                 let ex_lq = existing_live_quote(existing);
                 if should_prefer_broker_quote(Some(&ex_lq), &lq) {
@@ -2305,7 +2316,7 @@ pub(crate) async fn run_cycle_with_news(
         &mut quotes,
         &mut ground_truth,
         &pre_position_marks,
-        Utc::now(),
+        None,
         risk_policy.max_quote_age_seconds as i64,
         true,
     )
@@ -4075,18 +4086,18 @@ async fn evaluate_decision_pipeline(
     }
     let decision_syms_vec: Vec<String> = decision_syms.into_iter().collect();
     let dec_position_marks = position_marks_map(&pre_snapshot);
-    let post_turn_now = Utc::now();
     hydrate_from_broker_quotes(
         broker,
         &decision_syms_vec,
         &mut temp_ctx.quotes,
         &mut temp_ctx.ground_truth,
         &dec_position_marks,
-        post_turn_now,
+        None,
         risk_policy.max_quote_age_seconds as i64,
         false,
     )
     .await;
+    let post_turn_now = Utc::now();
     // Reconcile only packs fetched AFTER the model turn (never shifting pre-turn packs):
     // prefer the fresh quote already present pre-turn, falling back to post-turn hydrated quotes.
     let newly_fetched_gt_syms: BTreeSet<String> = temp_ctx
@@ -10251,7 +10262,7 @@ mod tests {
             &mut quotes,
             &mut ground_truth,
             &BTreeMap::new(),
-            now,
+            Some(now),
             300,
             true,
         )
