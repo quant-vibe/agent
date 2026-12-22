@@ -1,0 +1,2773 @@
+{
+  "classification": "retrospective_components_only",
+  "eligible_for_promotion": false,
+  "spec_sha256": "1b9b4900d315991de1bc381a860b3d81c1a342ebfe0a33b3537e986a99bbfdf9",
+  "benchmark": "SPY",
+  "benchmark_export_sha256": "125060c24dd39026cdb6a41af6f219ceb69097534fe5cb8e54805f725fe4b509",
+  "benchmark_captured_at": "2026-12-21T03:42:35.137877303Z",
+  "observed_paper": {
+    "scope": "earlier paper portfolios; descriptive only",
+    "quality": [
+      {
+        "id": "ag_short-term-alpha",
+        "agent_version": "1.3.0",
+        "last_run_versions": [
+          "1.4.0"
+        ],
+        "local_version": "1.6.0",
+        "snapshots": 1795,
+        "bad_snapshots": 0,
+        "fill_count": 105,
+        "fill_records": 105,
+        "distinct_fill_versions": 3,
+        "verified_fill_count": 30,
+        "export_sha256": "2339d2e405dbbd9f3575022722bba6a40fe3bc09467890c6ab2898de7bab590b"
+      },
+      {
+        "id": "ag_long-term-player",
+        "agent_version": "1.0.0",
+        "last_run_versions": [
+          "1.0.0"
+        ],
+        "local_version": "1.1.0",
+        "snapshots": 351,
+        "bad_snapshots": 1,
+        "fill_count": 36,
+        "fill_records": 36,
+        "distinct_fill_versions": 1,
+        "verified_fill_count": 1,
+        "export_sha256": "999d282771342b7ede4a5d6d6f12a71404cfebfa991a9f0c9b138e98047b3c7e"
+      }
+    ],
+    "unmatched": [
+      "2026-12-18"
+    ],
+    "daily_pct": [
+      {
+        "date": "2026-12-07",
+        "short_lag_seconds": 440,
+        "long_lag_seconds": 1437
+      },
+      {
+        "date": "2026-12-08",
+        "short_lag_seconds": 100,
+        "long_lag_seconds": 3647,
+        "short": 1.4089819720869867,
+        "long": 0.25914155156798735,
+        "spy": 0.4465102431634005
+      },
+      {
+        "date": "2026-12-09",
+        "short_lag_seconds": 174,
+        "long_lag_seconds": 3593,
+        "short": -4.863836550057621,
+        "long": -0.21804559697956583,
+        "spy": 0.05384996800581465
+      },
+      {
+        "date": "2026-12-10",
+        "short_lag_seconds": 393,
+        "long_lag_seconds": 3545,
+        "short": -0.35653432608336866,
+        "long": -2.2156891625298214,
+        "spy": -2.932053220759623
+      },
+      {
+        "date": "2026-12-11",
+        "short_lag_seconds": 442,
+        "long_lag_seconds": 3687,
+        "short": 1.4735761250063817,
+        "long": 0.6536798437168923,
+        "spy": 0.25444450750971015
+      },
+      {
+        "date": "2026-12-14",
+        "short_lag_seconds": 289,
+        "long_lag_seconds": 1733,
+        "short": -3.3982096461863343,
+        "long": -1.2646799103981365,
+        "spy": -1.114427068071333
+      },
+      {
+        "date": "2026-12-15",
+        "short_lag_seconds": 164,
+        "long_lag_seconds": 2756,
+        "short": 0.4065394939277933,
+        "long": -1.311346382409484,
+        "spy": -1.270391602782417
+      },
+      {
+        "date": "2026-12-16",
+        "short_lag_seconds": 289,
+        "long_lag_seconds": 1374,
+        "short": 1.3824978691695522,
+        "long": 1.5729221061395515,
+        "spy": 1.10085158457498
+      },
+      {
+        "date": "2026-12-17",
+        "short_lag_seconds": 479,
+        "long_lag_seconds": 3026,
+        "short": 0.19101367484262166,
+        "long": 2.0248877190921055,
+        "spy": 3.3024359269611114
+      }
+    ],
+    "tactical": {
+      "from": "2026-12-07",
+      "to": "2026-12-17",
+      "intervals": 8,
+      "full": {
+        "return_pct": -3.8912830609259763,
+        "spy_pct": -0.27733857913888604,
+        "excess_pp": -3.6139444817870903,
+        "drawdown_pct": 7.074993676310958,
+        "spy_drawdown_pct": 4.992076354923924
+      },
+      "rolling": {
+        "1": {
+          "wins": 5,
+          "ties": 0,
+          "losses": 3,
+          "total": 8,
+          "worst_excess_pp": -4.9176865180634355,
+          "worst_from": "2026-12-08",
+          "worst_to": "2026-12-09"
+        },
+        "5": {
+          "wins": 1,
+          "ties": 0,
+          "losses": 3,
+          "total": 4,
+          "worst_excess_pp": -2.4778541466190185,
+          "worst_from": "2026-12-07",
+          "worst_to": "2026-12-14"
+        }
+      }
+    },
+    "ownership": {
+      "from": "2026-12-07",
+      "to": "2026-12-17",
+      "intervals": 8,
+      "full": {
+        "return_pct": -0.5742996406272849,
+        "spy_pct": -0.27733857913888604,
+        "excess_pp": -0.29696106148839885,
+        "drawdown_pct": 4.304700725204535,
+        "spy_drawdown_pct": 4.992076354923924
+      },
+      "rolling": {
+        "1": {
+          "wins": 3,
+          "ties": 0,
+          "losses": 5,
+          "total": 8,
+          "worst_excess_pp": -1.277548207869006,
+          "worst_from": "2026-12-16",
+          "worst_to": "2026-12-17"
+        },
+        "5": {
+          "wins": 3,
+          "ties": 0,
+          "losses": 1,
+          "total": 4,
+          "worst_excess_pp": -0.5857864699948756,
+          "worst_from": "2026-12-10",
+          "worst_to": "2026-12-17"
+        }
+      }
+    }
+  },
+  "inputs": {
+    "QQQ": {
+      "capture": "2026-12-21T03:42:35.137877303Z",
+      "sha256": "6eb2b1bccb06af7fa8da921fab57886f03522f8ba5b7a5e578cad99977ae1d08"
+    },
+    "SPY": {
+      "capture": "2026-12-21T03:42:35.137877303Z",
+      "sha256": "125060c24dd39026cdb6a41af6f219ceb69097534fe5cb8e54805f725fe4b509"
+    },
+    "VTV": {
+      "capture": "2026-12-18T20:59:59Z",
+      "sha256": "4a5c5c0dfc0abe3edbfa394173a916e9f740c2206953771c62ea10b41c0ac61d"
+    },
+    "XLB": {
+      "capture": "2026-12-21T03:42:35.137877303Z",
+      "sha256": "9dee8557eba21ea0afd04731530184f32a8365427e259a2f964c5ecfc41f309e"
+    },
+    "XLE": {
+      "capture": "2026-12-21T03:42:35.137877303Z",
+      "sha256": "eb12c7a8490dc643e34ba362153359fc0a82ed2714c3f41a87cf5fb2dce1ff0c"
+    },
+    "XLF": {
+      "capture": "2026-12-21T03:42:35.137877303Z",
+      "sha256": "f0f9909f1af50632b9154240851af434fa9aae34438e5576a5f3cd724d8df7f7"
+    },
+    "XLI": {
+      "capture": "2026-12-21T03:42:35.137877303Z",
+      "sha256": "a9824345ecd5435d0d3e0b61ef8e7e05ba35c3b17b37ad18868b6224636fc6de"
+    },
+    "XLK": {
+      "capture": "2026-12-21T03:42:35.137877303Z",
+      "sha256": "7dc6473e7dabdb4c0454fa735dbe839ddafe59a9730e7a335c3b4ac31e6c007e"
+    },
+    "XLP": {
+      "capture": "2026-12-21T03:42:35.137877303Z",
+      "sha256": "8413b56e26dc2afe28bbc199bcef6313b2105286f853d61c58a9ccbef27ae8bf"
+    },
+    "XLU": {
+      "capture": "2026-12-21T03:42:35.137877303Z",
+      "sha256": "06591ad0ea6cf266dca98b70d903e306507314a10d588485b96011f6ffd95790"
+    },
+    "XLV": {
+      "capture": "2026-12-21T03:42:35.137877303Z",
+      "sha256": "2cc90dc42f42ad38bcf6c4b7b1abb9ad4db984d14f9b747488d0dfe711486276"
+    },
+    "XLY": {
+      "capture": "2026-12-21T03:42:35.137877303Z",
+      "sha256": "dffe74ae91a91c54812ed04206f614f5bc49cdac4f5df0399cdc798f4c913d1f"
+    }
+  },
+  "etf_experiments": [
+    {
+      "from": "2017-01-03",
+      "to": "2026-12-17",
+      "intervals": 2503,
+      "full": {
+        "return_pct": 137.12476902852367,
+        "spy_pct": 264.90751358627904,
+        "excess_pp": -127.78274455775536,
+        "drawdown_pct": 23.749241633830774,
+        "spy_drawdown_pct": 32.03121016360135
+      },
+      "rolling": {
+        "1": {
+          "wins": 1155,
+          "ties": 0,
+          "losses": 1348,
+          "total": 2503,
+          "worst_excess_pp": -3.6252007345197175,
+          "worst_from": "2020-06-10",
+          "worst_to": "2020-06-11"
+        },
+        "5": {
+          "wins": 1093,
+          "ties": 0,
+          "losses": 1406,
+          "total": 2499,
+          "worst_excess_pp": -6.530158101729178,
+          "worst_from": "2020-03-19",
+          "worst_to": "2020-03-26"
+        },
+        "21": {
+          "wins": 984,
+          "ties": 0,
+          "losses": 1499,
+          "total": 2483,
+          "worst_excess_pp": -12.731623666087156,
+          "worst_from": "2020-03-18",
+          "worst_to": "2020-04-17"
+        },
+        "63": {
+          "wins": 868,
+          "ties": 0,
+          "losses": 1573,
+          "total": 2441,
+          "worst_excess_pp": -14.136935348793877,
+          "worst_from": "2020-06-05",
+          "worst_to": "2020-09-03"
+        },
+        "252": {
+          "wins": 620,
+          "ties": 0,
+          "losses": 1632,
+          "total": 2252,
+          "worst_excess_pp": -28.685279461327973,
+          "worst_from": "2023-03-13",
+          "worst_to": "2024-03-13"
+        }
+      },
+      "rule": "T0",
+      "prefix_intervals_checked": 753,
+      "vs_spy": {
+        "wins": 212,
+        "blocks": 500,
+        "diagnostic_one_sided_p": 0.9997195301790464,
+        "lift_pp": -127.78274455775536
+      },
+      "bps_per_side": 10,
+      "traded_opens": 502,
+      "annual_traded_notional_nav": 20.87189153713617,
+      "cagr_pct": 9.06300102404003,
+      "spy_cagr_pct": 13.890571597606627,
+      "later": {
+        "return_pct": 84.01251271504005,
+        "spy_pct": 139.77517852115375,
+        "excess_pp": -55.7626658061137,
+        "drawdown_pct": 23.749241633830774,
+        "spy_drawdown_pct": 32.03121016360135
+      },
+      "annual": [
+        {
+          "return_pct": 13.324135515511637,
+          "spy_pct": 21.327705622309743,
+          "excess_pp": -8.003570106798106,
+          "drawdown_pct": 1.89912460328292,
+          "spy_drawdown_pct": 2.763029057323796,
+          "from": "2017-01-03",
+          "to": "2018-01-02"
+        },
+        {
+          "return_pct": -3.0189782047610914,
+          "spy_pct": -6.405462707356735,
+          "excess_pp": 3.3864845025956436,
+          "drawdown_pct": 13.988944177058372,
+          "spy_drawdown_pct": 19.00878174903652,
+          "from": "2018-01-02",
+          "to": "2019-01-02"
+        },
+        {
+          "return_pct": 17.252036587105234,
+          "spy_pct": 34.019531752017286,
+          "excess_pp": -16.767495164912052,
+          "drawdown_pct": 7.110722329663077,
+          "spy_drawdown_pct": 6.585918319258754,
+          "from": "2019-01-02",
+          "to": "2020-01-02"
+        },
+        {
+          "return_pct": 12.979138370753663,
+          "spy_pct": 18.208935868888254,
+          "excess_pp": -5.229797498134591,
+          "drawdown_pct": 23.749241633830774,
+          "spy_drawdown_pct": 32.03121016360135,
+          "from": "2020-01-02",
+          "to": "2021-01-04"
+        },
+        {
+          "return_pct": 32.47611984597858,
+          "spy_pct": 28.616365455644566,
+          "excess_pp": 3.8597543903340146,
+          "drawdown_pct": 5.218389054182538,
+          "spy_drawdown_pct": 4.998906576001527,
+          "from": "2021-01-04",
+          "to": "2022-01-03"
+        },
+        {
+          "return_pct": -4.49181891119943,
+          "spy_pct": -17.987968979720094,
+          "excess_pp": 13.496150068520663,
+          "drawdown_pct": 18.028393890148976,
+          "spy_drawdown_pct": 26.28764587683157,
+          "from": "2022-01-03",
+          "to": "2023-01-03"
+        },
+        {
+          "return_pct": 5.1282076632189755,
+          "spy_pct": 24.720568597983593,
+          "excess_pp": -19.592360934764617,
+          "drawdown_pct": 13.35227127564309,
+          "spy_drawdown_pct": 9.581986065444015,
+          "from": "2023-01-03",
+          "to": "2024-01-02"
+        },
+        {
+          "return_pct": 9.660833022545123,
+          "spy_pct": 26.433419084399823,
+          "excess_pp": -16.7725860618547,
+          "drawdown_pct": 5.354679967943865,
+          "spy_drawdown_pct": 9.100761567326964,
+          "from": "2024-01-02",
+          "to": "2025-01-02"
+        },
+        {
+          "return_pct": 0.8130213231499317,
+          "spy_pct": 17.708563848279212,
+          "excess_pp": -16.89554252512928,
+          "drawdown_pct": 14.885283465098997,
+          "spy_drawdown_pct": 19.766232792981832,
+          "from": "2025-01-02",
+          "to": "2026-01-02"
+        },
+        {
+          "return_pct": 10.760139106951105,
+          "spy_pct": 3.60294232573255,
+          "excess_pp": 7.157196781218555,
+          "drawdown_pct": 9.986606879767878,
+          "spy_drawdown_pct": 11.155901996420726,
+          "from": "2026-01-02",
+          "to": "2026-12-17"
+        }
+      ]
+    },
+    {
+      "from": "2017-01-03",
+      "to": "2026-12-17",
+      "intervals": 2503,
+      "full": {
+        "return_pct": 143.97349070501275,
+        "spy_pct": 264.90751358627904,
+        "excess_pp": -120.93402288126629,
+        "drawdown_pct": 23.749241633830763,
+        "spy_drawdown_pct": 32.03121016360135
+      },
+      "rolling": {
+        "1": {
+          "wins": 1155,
+          "ties": 0,
+          "losses": 1348,
+          "total": 2503,
+          "worst_excess_pp": -2.956537509961954,
+          "worst_from": "2020-11-03",
+          "worst_to": "2020-11-04"
+        },
+        "5": {
+          "wins": 1090,
+          "ties": 0,
+          "losses": 1409,
+          "total": 2499,
+          "worst_excess_pp": -6.530158101729134,
+          "worst_from": "2020-03-19",
+          "worst_to": "2020-03-26"
+        },
+        "21": {
+          "wins": 975,
+          "ties": 0,
+          "losses": 1508,
+          "total": 2483,
+          "worst_excess_pp": -11.837051240158726,
+          "worst_from": "2020-03-18",
+          "worst_to": "2020-04-17"
+        },
+        "63": {
+          "wins": 842,
+          "ties": 0,
+          "losses": 1599,
+          "total": 2441,
+          "worst_excess_pp": -13.96802837798632,
+          "worst_from": "2025-04-07",
+          "worst_to": "2025-07-09"
+        },
+        "252": {
+          "wins": 546,
+          "ties": 0,
+          "losses": 1706,
+          "total": 2252,
+          "worst_excess_pp": -28.685279461327887,
+          "worst_from": "2023-03-13",
+          "worst_to": "2024-03-13"
+        }
+      },
+      "rule": "T1",
+      "prefix_intervals_checked": 753,
+      "vs_spy": {
+        "wins": 209,
+        "blocks": 500,
+        "diagnostic_one_sided_p": 0.9999003323647168,
+        "lift_pp": -120.93402288126629
+      },
+      "control": "T0",
+      "vs_control": {
+        "wins": 46,
+        "blocks": 500,
+        "diagnostic_one_sided_p": 1.0,
+        "lift_pp": 6.8487216764890775
+      },
+      "bps_per_side": 10,
+      "traded_opens": 502,
+      "annual_traded_notional_nav": 19.40502631723802,
+      "cagr_pct": 9.375472802938178,
+      "spy_cagr_pct": 13.890571597606627,
+      "later": {
+        "return_pct": 91.3204373431572,
+        "spy_pct": 139.77517852115375,
+        "excess_pp": -48.45474117799655,
+        "drawdown_pct": 23.749241633830763,
+        "spy_drawdown_pct": 32.03121016360135
+      },
+      "annual": [
+        {
+          "return_pct": 14.186569052733722,
+          "spy_pct": 21.327705622309743,
+          "excess_pp": -7.141136569576021,
+          "drawdown_pct": 1.899124603282909,
+          "spy_drawdown_pct": 2.763029057323796,
+          "from": "2017-01-03",
+          "to": "2018-01-02"
+        },
+        {
+          "return_pct": -4.231551371791753,
+          "spy_pct": -6.405462707356735,
+          "excess_pp": 2.1739113355649824,
+          "drawdown_pct": 13.988944177058304,
+          "spy_drawdown_pct": 19.00878174903652,
+          "from": "2018-01-02",
+          "to": "2019-01-02"
+        },
+        {
+          "return_pct": 16.612148985532095,
+          "spy_pct": 34.019531752017286,
+          "excess_pp": -17.407382766485192,
+          "drawdown_pct": 7.110722329663066,
+          "spy_drawdown_pct": 6.585918319258754,
+          "from": "2019-01-02",
+          "to": "2020-01-02"
+        },
+        {
+          "return_pct": 15.499151603006966,
+          "spy_pct": 18.208935868888254,
+          "excess_pp": -2.7097842658812876,
+          "drawdown_pct": 23.749241633830763,
+          "spy_drawdown_pct": 32.03121016360135,
+          "from": "2020-01-02",
+          "to": "2021-01-04"
+        },
+        {
+          "return_pct": 30.32356293208447,
+          "spy_pct": 28.616365455644566,
+          "excess_pp": 1.7071974764399052,
+          "drawdown_pct": 5.218389054182582,
+          "spy_drawdown_pct": 4.998906576001527,
+          "from": "2021-01-04",
+          "to": "2022-01-03"
+        },
+        {
+          "return_pct": -3.051183463510454,
+          "spy_pct": -17.987968979720094,
+          "excess_pp": 14.936785516209639,
+          "drawdown_pct": 18.288284269095413,
+          "spy_drawdown_pct": 26.28764587683157,
+          "from": "2022-01-03",
+          "to": "2023-01-03"
+        },
+        {
+          "return_pct": 5.3556530853964945,
+          "spy_pct": 24.720568597983593,
+          "excess_pp": -19.3649155125871,
+          "drawdown_pct": 13.352271275643046,
+          "spy_drawdown_pct": 9.581986065444015,
+          "from": "2023-01-03",
+          "to": "2024-01-02"
+        },
+        {
+          "return_pct": 8.325990561296258,
+          "spy_pct": 26.433419084399823,
+          "excess_pp": -18.107428523103565,
+          "drawdown_pct": 5.354679967943832,
+          "spy_drawdown_pct": 9.100761567326964,
+          "from": "2024-01-02",
+          "to": "2025-01-02"
+        },
+        {
+          "return_pct": 3.079132855788913,
+          "spy_pct": 17.708563848279212,
+          "excess_pp": -14.629430992490299,
+          "drawdown_pct": 12.537404252604867,
+          "spy_drawdown_pct": 19.766232792981832,
+          "from": "2025-01-02",
+          "to": "2026-01-02"
+        },
+        {
+          "return_pct": 11.443782787650015,
+          "spy_pct": 3.60294232573255,
+          "excess_pp": 7.840840461917465,
+          "drawdown_pct": 8.811974131366018,
+          "spy_drawdown_pct": 11.155901996420726,
+          "from": "2026-01-02",
+          "to": "2026-12-17"
+        }
+      ]
+    },
+    {
+      "from": "2017-01-03",
+      "to": "2026-12-17",
+      "intervals": 2503,
+      "full": {
+        "return_pct": 89.55849910835232,
+        "spy_pct": 264.90751358627904,
+        "excess_pp": -175.34901447792672,
+        "drawdown_pct": 19.644128004233398,
+        "spy_drawdown_pct": 32.03121016360135
+      },
+      "rolling": {
+        "1": {
+          "wins": 1153,
+          "ties": 0,
+          "losses": 1350,
+          "total": 2503,
+          "worst_excess_pp": -7.8489692158905555,
+          "worst_from": "2025-04-09",
+          "worst_to": "2025-04-10"
+        },
+        "5": {
+          "wins": 1063,
+          "ties": 0,
+          "losses": 1436,
+          "total": 2499,
+          "worst_excess_pp": -13.210129496505928,
+          "worst_from": "2020-04-02",
+          "worst_to": "2020-04-09"
+        },
+        "21": {
+          "wins": 923,
+          "ties": 0,
+          "losses": 1560,
+          "total": 2483,
+          "worst_excess_pp": -21.98170747835102,
+          "worst_from": "2020-03-23",
+          "worst_to": "2020-04-22"
+        },
+        "63": {
+          "wins": 762,
+          "ties": 0,
+          "losses": 1679,
+          "total": 2441,
+          "worst_excess_pp": -36.87868146550786,
+          "worst_from": "2020-03-23",
+          "worst_to": "2020-06-22"
+        },
+        "252": {
+          "wins": 489,
+          "ties": 0,
+          "losses": 1763,
+          "total": 2252,
+          "worst_excess_pp": -54.14521198163423,
+          "worst_from": "2020-03-23",
+          "worst_to": "2021-03-23"
+        }
+      },
+      "rule": "T2",
+      "prefix_intervals_checked": 753,
+      "vs_spy": {
+        "wins": 212,
+        "blocks": 500,
+        "diagnostic_one_sided_p": 0.9997195301790464,
+        "lift_pp": -175.34901447792672
+      },
+      "control": "T0",
+      "vs_control": {
+        "wins": 36,
+        "blocks": 500,
+        "diagnostic_one_sided_p": 1.0,
+        "lift_pp": -47.56626992017135
+      },
+      "bps_per_side": 10,
+      "traded_opens": 431,
+      "annual_traded_notional_nav": 18.78786732857273,
+      "cagr_pct": 6.63688914254652,
+      "spy_cagr_pct": 13.890571597606627,
+      "later": {
+        "return_pct": 51.79773325953985,
+        "spy_pct": 139.77517852115375,
+        "excess_pp": -87.9774452616139,
+        "drawdown_pct": 19.644128004233398,
+        "spy_drawdown_pct": 32.03121016360135
+      },
+      "annual": [
+        {
+          "return_pct": 13.324135515511637,
+          "spy_pct": 21.327705622309743,
+          "excess_pp": -8.003570106798106,
+          "drawdown_pct": 1.89912460328292,
+          "spy_drawdown_pct": 2.763029057323796,
+          "from": "2017-01-03",
+          "to": "2018-01-02"
+        },
+        {
+          "return_pct": 3.3299263901707565,
+          "spy_pct": -6.405462707356735,
+          "excess_pp": 9.735389097527491,
+          "drawdown_pct": 7.6824444549805975,
+          "spy_drawdown_pct": 19.00878174903652,
+          "from": "2018-01-02",
+          "to": "2019-01-02"
+        },
+        {
+          "return_pct": 6.642284538839105,
+          "spy_pct": 34.019531752017286,
+          "excess_pp": -27.37724721317818,
+          "drawdown_pct": 7.110722329663077,
+          "spy_drawdown_pct": 6.585918319258754,
+          "from": "2019-01-02",
+          "to": "2020-01-02"
+        },
+        {
+          "return_pct": 7.130608662797222,
+          "spy_pct": 18.208935868888254,
+          "excess_pp": -11.078327206091032,
+          "drawdown_pct": 13.205026306231149,
+          "spy_drawdown_pct": 32.03121016360135,
+          "from": "2020-01-02",
+          "to": "2021-01-04"
+        },
+        {
+          "return_pct": 32.47611984597849,
+          "spy_pct": 28.616365455644566,
+          "excess_pp": 3.859754390333922,
+          "drawdown_pct": 5.218389054182559,
+          "spy_drawdown_pct": 4.998906576001527,
+          "from": "2021-01-04",
+          "to": "2022-01-03"
+        },
+        {
+          "return_pct": -12.400317072253275,
+          "spy_pct": -17.987968979720094,
+          "excess_pp": 5.587651907466819,
+          "drawdown_pct": 12.703356714201064,
+          "spy_drawdown_pct": 26.28764587683157,
+          "from": "2022-01-03",
+          "to": "2023-01-03"
+        },
+        {
+          "return_pct": 0.9965159820789049,
+          "spy_pct": 24.720568597983593,
+          "excess_pp": -23.72405261590469,
+          "drawdown_pct": 12.71261203636348,
+          "spy_drawdown_pct": 9.581986065444015,
+          "from": "2023-01-03",
+          "to": "2024-01-02"
+        },
+        {
+          "return_pct": 9.660833022545345,
+          "spy_pct": 26.433419084399823,
+          "excess_pp": -16.772586061854476,
+          "drawdown_pct": 5.354679967943832,
+          "spy_drawdown_pct": 9.100761567326964,
+          "from": "2024-01-02",
+          "to": "2025-01-02"
+        },
+        {
+          "return_pct": -1.4225932126162744,
+          "spy_pct": 17.708563848279212,
+          "excess_pp": -19.131157060895486,
+          "drawdown_pct": 7.338680607681203,
+          "spy_drawdown_pct": 19.766232792981832,
+          "from": "2025-01-02",
+          "to": "2026-01-02"
+        },
+        {
+          "return_pct": 11.834617879580023,
+          "spy_pct": 3.60294232573255,
+          "excess_pp": 8.231675553847474,
+          "drawdown_pct": 6.361566232703608,
+          "spy_drawdown_pct": 11.155901996420726,
+          "from": "2026-01-02",
+          "to": "2026-12-17"
+        }
+      ]
+    },
+    {
+      "from": "2017-01-03",
+      "to": "2026-12-17",
+      "intervals": 2503,
+      "full": {
+        "return_pct": 192.43925419227818,
+        "spy_pct": 264.90751358627904,
+        "excess_pp": -72.46825939400085,
+        "drawdown_pct": 28.955847319418837,
+        "spy_drawdown_pct": 32.03121016360135
+      },
+      "rolling": {
+        "1": {
+          "wins": 1178,
+          "ties": 0,
+          "losses": 1325,
+          "total": 2503,
+          "worst_excess_pp": -3.4369925499750043,
+          "worst_from": "2022-02-24",
+          "worst_to": "2022-02-25"
+        },
+        "5": {
+          "wins": 1129,
+          "ties": 0,
+          "losses": 1370,
+          "total": 2499,
+          "worst_excess_pp": -5.180006722635944,
+          "worst_from": "2026-07-29",
+          "worst_to": "2026-08-05"
+        },
+        "21": {
+          "wins": 1020,
+          "ties": 0,
+          "losses": 1463,
+          "total": 2483,
+          "worst_excess_pp": -8.791814535194863,
+          "worst_from": "2026-03-31",
+          "worst_to": "2026-04-30"
+        },
+        "63": {
+          "wins": 947,
+          "ties": 0,
+          "losses": 1494,
+          "total": 2441,
+          "worst_excess_pp": -11.417404553699928,
+          "worst_from": "2026-03-02",
+          "worst_to": "2026-06-01"
+        },
+        "252": {
+          "wins": 677,
+          "ties": 0,
+          "losses": 1575,
+          "total": 2252,
+          "worst_excess_pp": -23.81758291837033,
+          "worst_from": "2023-03-13",
+          "worst_to": "2024-03-13"
+        }
+      },
+      "rule": "T3",
+      "prefix_intervals_checked": 753,
+      "vs_spy": {
+        "wins": 223,
+        "blocks": 500,
+        "diagnostic_one_sided_p": 0.9930870168486116,
+        "lift_pp": -72.46825939400085
+      },
+      "control": "T1",
+      "vs_control": {
+        "wins": 245,
+        "blocks": 500,
+        "diagnostic_one_sided_p": 0.6885952840101067,
+        "lift_pp": 48.465763487265434
+      },
+      "bps_per_side": 10,
+      "traded_opens": 502,
+      "annual_traded_notional_nav": 10.949553323069868,
+      "cagr_pct": 11.385066637016106,
+      "spy_cagr_pct": 13.890571597606627,
+      "later": {
+        "return_pct": 135.20483212795554,
+        "spy_pct": 139.77517852115375,
+        "excess_pp": -4.570346393198207,
+        "drawdown_pct": 28.955847319418837,
+        "spy_drawdown_pct": 32.03121016360135
+      },
+      "annual": [
+        {
+          "return_pct": 12.627507804366411,
+          "spy_pct": 21.327705622309743,
+          "excess_pp": -8.700197817943332,
+          "drawdown_pct": 3.0890264307706583,
+          "spy_drawdown_pct": 2.763029057323796,
+          "from": "2017-01-03",
+          "to": "2018-01-02"
+        },
+        {
+          "return_pct": -7.9207376610002544,
+          "spy_pct": -6.405462707356735,
+          "excess_pp": -1.5152749536435195,
+          "drawdown_pct": 19.66087824100692,
+          "spy_drawdown_pct": 19.00878174903652,
+          "from": "2018-01-02",
+          "to": "2019-01-02"
+        },
+        {
+          "return_pct": 19.89004471549334,
+          "spy_pct": 34.019531752017286,
+          "excess_pp": -14.129487036523948,
+          "drawdown_pct": 8.871656214478774,
+          "spy_drawdown_pct": 6.585918319258754,
+          "from": "2019-01-02",
+          "to": "2020-01-02"
+        },
+        {
+          "return_pct": 26.798577994608742,
+          "spy_pct": 18.208935868888254,
+          "excess_pp": 8.589642125720488,
+          "drawdown_pct": 28.955847319418837,
+          "spy_drawdown_pct": 32.03121016360135,
+          "from": "2020-01-02",
+          "to": "2021-01-04"
+        },
+        {
+          "return_pct": 28.198344147188603,
+          "spy_pct": 28.616365455644566,
+          "excess_pp": -0.4180213084559625,
+          "drawdown_pct": 5.297673962054372,
+          "spy_drawdown_pct": 4.998906576001527,
+          "from": "2021-01-04",
+          "to": "2022-01-03"
+        },
+        {
+          "return_pct": -2.02652546539851,
+          "spy_pct": -17.987968979720094,
+          "excess_pp": 15.961443514321584,
+          "drawdown_pct": 16.745540817238325,
+          "spy_drawdown_pct": 26.28764587683157,
+          "from": "2022-01-03",
+          "to": "2023-01-03"
+        },
+        {
+          "return_pct": 5.340108694794954,
+          "spy_pct": 24.720568597983593,
+          "excess_pp": -19.38045990318864,
+          "drawdown_pct": 13.292706704329404,
+          "spy_drawdown_pct": 9.581986065444015,
+          "from": "2023-01-03",
+          "to": "2024-01-02"
+        },
+        {
+          "return_pct": 13.902382161786097,
+          "spy_pct": 26.433419084399823,
+          "excess_pp": -12.531036922613726,
+          "drawdown_pct": 5.047187804576215,
+          "spy_drawdown_pct": 9.100761567326964,
+          "from": "2024-01-02",
+          "to": "2025-01-02"
+        },
+        {
+          "return_pct": 9.5839684542516,
+          "spy_pct": 17.708563848279212,
+          "excess_pp": -8.124595394027612,
+          "drawdown_pct": 12.717771860907279,
+          "spy_drawdown_pct": 19.766232792981832,
+          "from": "2025-01-02",
+          "to": "2026-01-02"
+        },
+        {
+          "return_pct": 12.322649138875219,
+          "spy_pct": 3.60294232573255,
+          "excess_pp": 8.719706813142668,
+          "drawdown_pct": 8.019736134869826,
+          "spy_drawdown_pct": 11.155901996420726,
+          "from": "2026-01-02",
+          "to": "2026-12-17"
+        }
+      ]
+    },
+    {
+      "from": "2017-01-03",
+      "to": "2026-12-17",
+      "intervals": 2503,
+      "full": {
+        "return_pct": 252.3362500522682,
+        "spy_pct": 264.90751358627904,
+        "excess_pp": -12.571263534010825,
+        "drawdown_pct": 28.88609198799066,
+        "spy_drawdown_pct": 32.03121016360135
+      },
+      "rolling": {
+        "1": {
+          "wins": 1211,
+          "ties": 0,
+          "losses": 1292,
+          "total": 2503,
+          "worst_excess_pp": -1.5023205735273493,
+          "worst_from": "2020-03-24",
+          "worst_to": "2020-03-25"
+        },
+        "5": {
+          "wins": 1188,
+          "ties": 0,
+          "losses": 1311,
+          "total": 2499,
+          "worst_excess_pp": -3.3927801448482287,
+          "worst_from": "2020-03-19",
+          "worst_to": "2020-03-26"
+        },
+        "21": {
+          "wins": 1118,
+          "ties": 0,
+          "losses": 1365,
+          "total": 2483,
+          "worst_excess_pp": -3.919331687645778,
+          "worst_from": "2025-04-21",
+          "worst_to": "2025-05-20"
+        },
+        "63": {
+          "wins": 941,
+          "ties": 0,
+          "losses": 1500,
+          "total": 2441,
+          "worst_excess_pp": -6.5760767958314545,
+          "worst_from": "2020-03-18",
+          "worst_to": "2020-06-17"
+        },
+        "252": {
+          "wins": 933,
+          "ties": 0,
+          "losses": 1319,
+          "total": 2252,
+          "worst_excess_pp": -10.616371490292622,
+          "worst_from": "2020-03-18",
+          "worst_to": "2021-03-18"
+        }
+      },
+      "rule": "L0",
+      "prefix_intervals_checked": 753,
+      "vs_spy": {
+        "wins": 60,
+        "blocks": 119,
+        "diagnostic_one_sided_p": 0.5000000000000069,
+        "lift_pp": -12.571263534010825
+      },
+      "bps_per_side": 10,
+      "traded_opens": 41,
+      "annual_traded_notional_nav": 0.3192859374233135,
+      "cagr_pct": 13.490086288982962,
+      "spy_cagr_pct": 13.890571597606627,
+      "later": {
+        "return_pct": 132.94637352028187,
+        "spy_pct": 139.77517852115375,
+        "excess_pp": -6.828805000871881,
+        "drawdown_pct": 28.88609198799066,
+        "spy_drawdown_pct": 32.03121016360135
+      },
+      "annual": [
+        {
+          "return_pct": 20.642995158260735,
+          "spy_pct": 21.327705622309743,
+          "excess_pp": -0.684710464049008,
+          "drawdown_pct": 2.124604574150446,
+          "spy_drawdown_pct": 2.763029057323796,
+          "from": "2017-01-03",
+          "to": "2018-01-02"
+        },
+        {
+          "return_pct": -6.180592853417544,
+          "spy_pct": -6.405462707356735,
+          "excess_pp": 0.22486985393919134,
+          "drawdown_pct": 16.938239322396054,
+          "spy_drawdown_pct": 19.00878174903652,
+          "from": "2018-01-02",
+          "to": "2019-01-02"
+        },
+        {
+          "return_pct": 33.63080326603427,
+          "spy_pct": 34.019531752017286,
+          "excess_pp": -0.388728485983016,
+          "drawdown_pct": 6.389116033277231,
+          "spy_drawdown_pct": 6.585918319258754,
+          "from": "2019-01-02",
+          "to": "2020-01-02"
+        },
+        {
+          "return_pct": 19.323968567017502,
+          "spy_pct": 18.208935868888254,
+          "excess_pp": 1.115032698129248,
+          "drawdown_pct": 28.88609198799066,
+          "spy_drawdown_pct": 32.03121016360135,
+          "from": "2020-01-02",
+          "to": "2021-01-04"
+        },
+        {
+          "return_pct": 24.73539419714166,
+          "spy_pct": 28.616365455644566,
+          "excess_pp": -3.880971258502907,
+          "drawdown_pct": 5.076530817317304,
+          "spy_drawdown_pct": 4.998906576001527,
+          "from": "2021-01-04",
+          "to": "2022-01-03"
+        },
+        {
+          "return_pct": -13.710380435220593,
+          "spy_pct": -17.987968979720094,
+          "excess_pp": 4.277588544499501,
+          "drawdown_pct": 22.75430091508779,
+          "spy_drawdown_pct": 26.28764587683157,
+          "from": "2022-01-03",
+          "to": "2023-01-03"
+        },
+        {
+          "return_pct": 20.05976428406877,
+          "spy_pct": 24.720568597983593,
+          "excess_pp": -4.660804313914824,
+          "drawdown_pct": 9.941704286926335,
+          "spy_drawdown_pct": 9.581986065444015,
+          "from": "2023-01-03",
+          "to": "2024-01-02"
+        },
+        {
+          "return_pct": 21.10384842625985,
+          "spy_pct": 26.433419084399823,
+          "excess_pp": -5.329570658139971,
+          "drawdown_pct": 6.0172334321599745,
+          "spy_drawdown_pct": 9.100761567326964,
+          "from": "2024-01-02",
+          "to": "2025-01-02"
+        },
+        {
+          "return_pct": 14.117954015055956,
+          "spy_pct": 17.708563848279212,
+          "excess_pp": -3.5906098332232563,
+          "drawdown_pct": 15.567174643662597,
+          "spy_drawdown_pct": 19.766232792981832,
+          "from": "2025-01-02",
+          "to": "2026-01-02"
+        },
+        {
+          "return_pct": 9.312694413176681,
+          "spy_pct": 3.60294232573255,
+          "excess_pp": 5.709752087444131,
+          "drawdown_pct": 7.834899838552634,
+          "spy_drawdown_pct": 11.155901996420726,
+          "from": "2026-01-02",
+          "to": "2026-12-17"
+        }
+      ]
+    },
+    {
+      "from": "2017-01-03",
+      "to": "2026-12-17",
+      "intervals": 2503,
+      "full": {
+        "return_pct": 250.13429414472034,
+        "spy_pct": 264.90751358627904,
+        "excess_pp": -14.773219441558695,
+        "drawdown_pct": 28.754014513401028,
+        "spy_drawdown_pct": 32.03121016360135
+      },
+      "rolling": {
+        "1": {
+          "wins": 1215,
+          "ties": 0,
+          "losses": 1288,
+          "total": 2503,
+          "worst_excess_pp": -1.5519629153995629,
+          "worst_from": "2020-03-24",
+          "worst_to": "2020-03-25"
+        },
+        "5": {
+          "wins": 1193,
+          "ties": 0,
+          "losses": 1306,
+          "total": 2499,
+          "worst_excess_pp": -3.500249722954085,
+          "worst_from": "2020-03-19",
+          "worst_to": "2020-03-26"
+        },
+        "21": {
+          "wins": 1111,
+          "ties": 0,
+          "losses": 1372,
+          "total": 2483,
+          "worst_excess_pp": -4.337392697239697,
+          "worst_from": "2025-04-21",
+          "worst_to": "2025-05-20"
+        },
+        "63": {
+          "wins": 927,
+          "ties": 0,
+          "losses": 1514,
+          "total": 2441,
+          "worst_excess_pp": -7.140101897875681,
+          "worst_from": "2025-04-21",
+          "worst_to": "2025-07-22"
+        },
+        "252": {
+          "wins": 930,
+          "ties": 0,
+          "losses": 1322,
+          "total": 2252,
+          "worst_excess_pp": -10.653321168592058,
+          "worst_from": "2020-03-18",
+          "worst_to": "2021-03-18"
+        }
+      },
+      "rule": "L1",
+      "prefix_intervals_checked": 753,
+      "vs_spy": {
+        "wins": 61,
+        "blocks": 119,
+        "diagnostic_one_sided_p": 0.4273150210898892,
+        "lift_pp": -14.773219441558695
+      },
+      "control": "L0",
+      "vs_control": {
+        "wins": 59,
+        "blocks": 119,
+        "diagnostic_one_sided_p": 0.5726849789101107,
+        "lift_pp": -2.2019559075478696
+      },
+      "bps_per_side": 10,
+      "traded_opens": 5,
+      "annual_traded_notional_nav": 0.23332884302236603,
+      "cagr_pct": 13.41861856414248,
+      "spy_cagr_pct": 13.890571597606627,
+      "later": {
+        "return_pct": 130.38593043073394,
+        "spy_pct": 139.77517852115375,
+        "excess_pp": -9.389248090419812,
+        "drawdown_pct": 28.754014513401028,
+        "spy_drawdown_pct": 32.03121016360135
+      },
+      "annual": [
+        {
+          "return_pct": 20.75664716873127,
+          "spy_pct": 21.327705622309743,
+          "excess_pp": -0.5710584535784733,
+          "drawdown_pct": 2.130857442902878,
+          "spy_drawdown_pct": 2.763029057323796,
+          "from": "2017-01-03",
+          "to": "2018-01-02"
+        },
+        {
+          "return_pct": -5.61171358984609,
+          "spy_pct": -6.405462707356735,
+          "excess_pp": 0.7937491175106448,
+          "drawdown_pct": 16.86243285529273,
+          "spy_drawdown_pct": 19.00878174903652,
+          "from": "2018-01-02",
+          "to": "2019-01-02"
+        },
+        {
+          "return_pct": 33.336652841953175,
+          "spy_pct": 34.019531752017286,
+          "excess_pp": -0.6828789100641117,
+          "drawdown_pct": 6.3584846761042035,
+          "spy_drawdown_pct": 6.585918319258754,
+          "from": "2019-01-02",
+          "to": "2020-01-02"
+        },
+        {
+          "return_pct": 19.52963184994616,
+          "spy_pct": 18.208935868888254,
+          "excess_pp": 1.3206959810579058,
+          "drawdown_pct": 28.754014513401028,
+          "spy_drawdown_pct": 32.03121016360135,
+          "from": "2020-01-02",
+          "to": "2021-01-04"
+        },
+        {
+          "return_pct": 24.782425261071307,
+          "spy_pct": 28.616365455644566,
+          "excess_pp": -3.833940194573259,
+          "drawdown_pct": 5.087570916243777,
+          "spy_drawdown_pct": 4.998906576001527,
+          "from": "2021-01-04",
+          "to": "2022-01-03"
+        },
+        {
+          "return_pct": -13.582071605226965,
+          "spy_pct": -17.987968979720094,
+          "excess_pp": 4.405897374493129,
+          "drawdown_pct": 22.828604814836673,
+          "spy_drawdown_pct": 26.28764587683157,
+          "from": "2022-01-03",
+          "to": "2023-01-03"
+        },
+        {
+          "return_pct": 18.87414642217533,
+          "spy_pct": 24.720568597983593,
+          "excess_pp": -5.846422175808264,
+          "drawdown_pct": 9.927482260435582,
+          "spy_drawdown_pct": 9.581986065444015,
+          "from": "2023-01-03",
+          "to": "2024-01-02"
+        },
+        {
+          "return_pct": 21.298675039632876,
+          "spy_pct": 26.433419084399823,
+          "excess_pp": -5.134744044766947,
+          "drawdown_pct": 6.70359812449417,
+          "spy_drawdown_pct": 9.100761567326964,
+          "from": "2024-01-02",
+          "to": "2025-01-02"
+        },
+        {
+          "return_pct": 13.825061906258917,
+          "spy_pct": 17.708563848279212,
+          "excess_pp": -3.8835019420202954,
+          "drawdown_pct": 15.567174643662584,
+          "spy_drawdown_pct": 19.766232792981832,
+          "from": "2025-01-02",
+          "to": "2026-01-02"
+        },
+        {
+          "return_pct": 8.903474096757602,
+          "spy_pct": 3.60294232573255,
+          "excess_pp": 5.300531771025052,
+          "drawdown_pct": 7.878526141280384,
+          "spy_drawdown_pct": 11.155901996420726,
+          "from": "2026-01-02",
+          "to": "2026-12-17"
+        }
+      ]
+    },
+    {
+      "from": "2017-01-03",
+      "to": "2026-12-17",
+      "intervals": 2503,
+      "full": {
+        "return_pct": 273.6807417771756,
+        "spy_pct": 264.90751358627904,
+        "excess_pp": 8.773228190896589,
+        "drawdown_pct": 29.04958675474071,
+        "spy_drawdown_pct": 32.03121016360135
+      },
+      "rolling": {
+        "1": {
+          "wins": 1244,
+          "ties": 0,
+          "losses": 1259,
+          "total": 2503,
+          "worst_excess_pp": -1.4087441895967556,
+          "worst_from": "2020-03-24",
+          "worst_to": "2020-03-25"
+        },
+        "5": {
+          "wins": 1209,
+          "ties": 0,
+          "losses": 1290,
+          "total": 2499,
+          "worst_excess_pp": -2.722710006790119,
+          "worst_from": "2020-03-19",
+          "worst_to": "2020-03-26"
+        },
+        "21": {
+          "wins": 1161,
+          "ties": 0,
+          "losses": 1322,
+          "total": 2483,
+          "worst_excess_pp": -2.6860818166139175,
+          "worst_from": "2025-04-21",
+          "worst_to": "2025-05-20"
+        },
+        "63": {
+          "wins": 1057,
+          "ties": 0,
+          "losses": 1384,
+          "total": 2441,
+          "worst_excess_pp": -4.4860644072388425,
+          "worst_from": "2025-04-21",
+          "worst_to": "2025-07-22"
+        },
+        "252": {
+          "wins": 1118,
+          "ties": 0,
+          "losses": 1134,
+          "total": 2252,
+          "worst_excess_pp": -6.9592449501405795,
+          "worst_from": "2020-03-18",
+          "worst_to": "2021-03-18"
+        }
+      },
+      "rule": "L2",
+      "prefix_intervals_checked": 753,
+      "vs_spy": {
+        "wins": 63,
+        "blocks": 119,
+        "diagnostic_one_sided_p": 0.2912468955786165,
+        "lift_pp": 8.773228190896589
+      },
+      "control": "L0",
+      "vs_control": {
+        "wins": 69,
+        "blocks": 119,
+        "diagnostic_one_sided_p": 0.0492618137011294,
+        "lift_pp": 21.344491724907414
+      },
+      "bps_per_side": 10,
+      "traded_opens": 41,
+      "annual_traded_notional_nav": 0.3135913065802582,
+      "cagr_pct": 14.162773142979068,
+      "spy_cagr_pct": 13.890571597606627,
+      "later": {
+        "return_pct": 141.95351091801243,
+        "spy_pct": 139.77517852115375,
+        "excess_pp": 2.1783323968586785,
+        "drawdown_pct": 29.04958675474071,
+        "spy_drawdown_pct": 32.03121016360135
+      },
+      "annual": [
+        {
+          "return_pct": 21.834007347982197,
+          "spy_pct": 21.327705622309743,
+          "excess_pp": 0.5063017256724542,
+          "drawdown_pct": 2.1977601333788677,
+          "spy_drawdown_pct": 2.763029057323796,
+          "from": "2017-01-03",
+          "to": "2018-01-02"
+        },
+        {
+          "return_pct": -5.8321958339559,
+          "spy_pct": -6.405462707356735,
+          "excess_pp": 0.5732668734008346,
+          "drawdown_pct": 17.576043262824502,
+          "spy_drawdown_pct": 19.00878174903652,
+          "from": "2018-01-02",
+          "to": "2019-01-02"
+        },
+        {
+          "return_pct": 34.61635135155896,
+          "spy_pct": 34.019531752017286,
+          "excess_pp": 0.596819599541675,
+          "drawdown_pct": 6.67804567280813,
+          "spy_drawdown_pct": 6.585918319258754,
+          "from": "2019-01-02",
+          "to": "2020-01-02"
+        },
+        {
+          "return_pct": 21.941725529046497,
+          "spy_pct": 18.208935868888254,
+          "excess_pp": 3.732789660158243,
+          "drawdown_pct": 29.04958675474071,
+          "spy_drawdown_pct": 32.03121016360135,
+          "from": "2020-01-02",
+          "to": "2021-01-04"
+        },
+        {
+          "return_pct": 25.38209006791825,
+          "spy_pct": 28.616365455644566,
+          "excess_pp": -3.234275387726317,
+          "drawdown_pct": 5.282272457364479,
+          "spy_drawdown_pct": 4.998906576001527,
+          "from": "2021-01-04",
+          "to": "2022-01-03"
+        },
+        {
+          "return_pct": -16.11600909397324,
+          "spy_pct": -17.987968979720094,
+          "excess_pp": 1.871959885746854,
+          "drawdown_pct": 24.528279073317314,
+          "spy_drawdown_pct": 26.28764587683157,
+          "from": "2022-01-03",
+          "to": "2023-01-03"
+        },
+        {
+          "return_pct": 23.533453314297148,
+          "spy_pct": 24.720568597983593,
+          "excess_pp": -1.1871152836864454,
+          "drawdown_pct": 9.816535321846033,
+          "spy_drawdown_pct": 9.581986065444015,
+          "from": "2023-01-03",
+          "to": "2024-01-02"
+        },
+        {
+          "return_pct": 22.305144213994765,
+          "spy_pct": 26.433419084399823,
+          "excess_pp": -4.128274870405058,
+          "drawdown_pct": 7.1804369097957625,
+          "spy_drawdown_pct": 9.100761567326964,
+          "from": "2024-01-02",
+          "to": "2025-01-02"
+        },
+        {
+          "return_pct": 15.240729686599952,
+          "spy_pct": 17.708563848279212,
+          "excess_pp": -2.46783416167926,
+          "drawdown_pct": 16.807229240281696,
+          "spy_drawdown_pct": 19.766232792981832,
+          "from": "2025-01-02",
+          "to": "2026-01-02"
+        },
+        {
+          "return_pct": 8.350194941187294,
+          "spy_pct": 3.60294232573255,
+          "excess_pp": 4.747252615454744,
+          "drawdown_pct": 8.106203900674469,
+          "spy_drawdown_pct": 11.155901996420726,
+          "from": "2026-01-02",
+          "to": "2026-12-17"
+        }
+      ]
+    },
+    {
+      "from": "2017-01-03",
+      "to": "2026-12-17",
+      "intervals": 2503,
+      "full": {
+        "return_pct": 92.62120798255884,
+        "spy_pct": 264.90751358627904,
+        "excess_pp": -172.2863056037202,
+        "drawdown_pct": 23.94606751410977,
+        "spy_drawdown_pct": 32.03121016360135
+      },
+      "rolling": {
+        "1": {
+          "wins": 1136,
+          "ties": 0,
+          "losses": 1367,
+          "total": 2503,
+          "worst_excess_pp": -3.625200734519707,
+          "worst_from": "2020-06-10",
+          "worst_to": "2020-06-11"
+        },
+        "5": {
+          "wins": 1044,
+          "ties": 0,
+          "losses": 1455,
+          "total": 2499,
+          "worst_excess_pp": -6.569812403875874,
+          "worst_from": "2020-03-19",
+          "worst_to": "2020-03-26"
+        },
+        "21": {
+          "wins": 910,
+          "ties": 0,
+          "losses": 1573,
+          "total": 2483,
+          "worst_excess_pp": -12.973887095852454,
+          "worst_from": "2020-03-18",
+          "worst_to": "2020-04-17"
+        },
+        "63": {
+          "wins": 740,
+          "ties": 0,
+          "losses": 1701,
+          "total": 2441,
+          "worst_excess_pp": -14.61548173349918,
+          "worst_from": "2020-06-05",
+          "worst_to": "2020-09-03"
+        },
+        "252": {
+          "wins": 460,
+          "ties": 0,
+          "losses": 1792,
+          "total": 2252,
+          "worst_excess_pp": -31.07155262524595,
+          "worst_from": "2023-03-13",
+          "worst_to": "2024-03-13"
+        }
+      },
+      "rule": "T0",
+      "prefix_intervals_checked": 753,
+      "vs_spy": {
+        "wins": 197,
+        "blocks": 500,
+        "diagnostic_one_sided_p": 0.9999992182583305,
+        "lift_pp": -172.2863056037202
+      },
+      "bps_per_side": 20,
+      "traded_opens": 502,
+      "annual_traded_notional_nav": 20.869040728759686,
+      "cagr_pct": 6.808763664251161,
+      "spy_cagr_pct": 13.890571597606627,
+      "later": {
+        "return_pct": 59.782664900941995,
+        "spy_pct": 139.77517852115375,
+        "excess_pp": -79.99251362021175,
+        "drawdown_pct": 23.94606751410977,
+        "spy_drawdown_pct": 32.03121016360135
+      },
+      "annual": [
+        {
+          "return_pct": 10.947029502200456,
+          "spy_pct": 21.327705622309743,
+          "excess_pp": -10.380676120109287,
+          "drawdown_pct": 2.3358705513625067,
+          "spy_drawdown_pct": 2.763029057323796,
+          "from": "2017-01-03",
+          "to": "2018-01-02"
+        },
+        {
+          "return_pct": -5.151542984248136,
+          "spy_pct": -6.405462707356735,
+          "excess_pp": 1.2539197231085986,
+          "drawdown_pct": 14.14465987225908,
+          "spy_drawdown_pct": 19.00878174903652,
+          "from": "2018-01-02",
+          "to": "2019-01-02"
+        },
+        {
+          "return_pct": 14.558809770022375,
+          "spy_pct": 34.019531752017286,
+          "excess_pp": -19.46072198199491,
+          "drawdown_pct": 7.5794028904883515,
+          "spy_drawdown_pct": 6.585918319258754,
+          "from": "2019-01-02",
+          "to": "2020-01-02"
+        },
+        {
+          "return_pct": 10.556126172657265,
+          "spy_pct": 18.208935868888254,
+          "excess_pp": -7.652809696230989,
+          "drawdown_pct": 23.94606751410977,
+          "spy_drawdown_pct": 32.03121016360135,
+          "from": "2020-01-02",
+          "to": "2021-01-04"
+        },
+        {
+          "return_pct": 30.252083988567,
+          "spy_pct": 28.616365455644566,
+          "excess_pp": 1.6357185329224357,
+          "drawdown_pct": 5.241218245525214,
+          "spy_drawdown_pct": 4.998906576001527,
+          "from": "2021-01-04",
+          "to": "2022-01-03"
+        },
+        {
+          "return_pct": -6.324826798170024,
+          "spy_pct": -17.987968979720094,
+          "excess_pp": 11.66314218155007,
+          "drawdown_pct": 18.762090136447995,
+          "spy_drawdown_pct": 26.28764587683157,
+          "from": "2022-01-03",
+          "to": "2023-01-03"
+        },
+        {
+          "return_pct": 2.92462087361105,
+          "spy_pct": 24.720568597983593,
+          "excess_pp": -21.795947724372542,
+          "drawdown_pct": 14.079072217494371,
+          "spy_drawdown_pct": 9.581986065444015,
+          "from": "2023-01-03",
+          "to": "2024-01-02"
+        },
+        {
+          "return_pct": 7.294391842914805,
+          "spy_pct": 26.433419084399823,
+          "excess_pp": -19.139027241485017,
+          "drawdown_pct": 5.525754262979843,
+          "spy_drawdown_pct": 9.100761567326964,
+          "from": "2024-01-02",
+          "to": "2025-01-02"
+        },
+        {
+          "return_pct": -1.3080944852610354,
+          "spy_pct": 17.708563848279212,
+          "excess_pp": -19.01665833354025,
+          "drawdown_pct": 15.335663811022348,
+          "spy_drawdown_pct": 19.766232792981832,
+          "from": "2025-01-02",
+          "to": "2026-01-02"
+        },
+        {
+          "return_pct": 8.68255241029936,
+          "spy_pct": 3.60294232573255,
+          "excess_pp": 5.07961008456681,
+          "drawdown_pct": 10.586178302821015,
+          "spy_drawdown_pct": 11.155901996420726,
+          "from": "2026-01-02",
+          "to": "2026-12-17"
+        }
+      ]
+    },
+    {
+      "from": "2017-01-03",
+      "to": "2026-12-17",
+      "intervals": 2503,
+      "full": {
+        "return_pct": 101.10023384749832,
+        "spy_pct": 264.90751358627904,
+        "excess_pp": -163.80727973878072,
+        "drawdown_pct": 23.94606751410978,
+        "spy_drawdown_pct": 32.03121016360135
+      },
+      "rolling": {
+        "1": {
+          "wins": 1138,
+          "ties": 0,
+          "losses": 1365,
+          "total": 2503,
+          "worst_excess_pp": -2.956537509961954,
+          "worst_from": "2020-11-03",
+          "worst_to": "2020-11-04"
+        },
+        "5": {
+          "wins": 1046,
+          "ties": 0,
+          "losses": 1453,
+          "total": 2499,
+          "worst_excess_pp": -6.569812403875863,
+          "worst_from": "2020-03-19",
+          "worst_to": "2020-03-26"
+        },
+        "21": {
+          "wins": 897,
+          "ties": 0,
+          "losses": 1586,
+          "total": 2483,
+          "worst_excess_pp": -12.037620042437004,
+          "worst_from": "2020-03-18",
+          "worst_to": "2020-04-17"
+        },
+        "63": {
+          "wins": 744,
+          "ties": 0,
+          "losses": 1697,
+          "total": 2441,
+          "worst_excess_pp": -14.47554139274765,
+          "worst_from": "2025-04-07",
+          "worst_to": "2025-07-09"
+        },
+        "252": {
+          "wins": 395,
+          "ties": 0,
+          "losses": 1857,
+          "total": 2252,
+          "worst_excess_pp": -31.071552625245815,
+          "worst_from": "2023-03-13",
+          "worst_to": "2024-03-13"
+        }
+      },
+      "rule": "T1",
+      "prefix_intervals_checked": 753,
+      "vs_spy": {
+        "wins": 195,
+        "blocks": 500,
+        "diagnostic_one_sided_p": 0.9999996885656564,
+        "lift_pp": -163.80727973878072
+      },
+      "control": "T0",
+      "vs_control": {
+        "wins": 49,
+        "blocks": 500,
+        "diagnostic_one_sided_p": 1.0,
+        "lift_pp": 8.479025864939473
+      },
+      "bps_per_side": 20,
+      "traded_opens": 502,
+      "annual_traded_notional_nav": 19.402658750342212,
+      "cagr_pct": 7.272080485562671,
+      "spy_cagr_pct": 13.890571597606627,
+      "later": {
+        "return_pct": 68.23592553542012,
+        "spy_pct": 139.77517852115375,
+        "excess_pp": -71.53925298573363,
+        "drawdown_pct": 23.94606751410978,
+        "spy_drawdown_pct": 32.03121016360135
+      },
+      "annual": [
+        {
+          "return_pct": 11.925234118039274,
+          "spy_pct": 21.327705622309743,
+          "excess_pp": -9.40247150427047,
+          "drawdown_pct": 1.997787550959751,
+          "spy_drawdown_pct": 2.763029057323796,
+          "from": "2017-01-03",
+          "to": "2018-01-02"
+        },
+        {
+          "return_pct": -6.3371988951855585,
+          "spy_pct": -6.405462707356735,
+          "excess_pp": 0.0682638121711765,
+          "drawdown_pct": 14.256458829226549,
+          "spy_drawdown_pct": 19.00878174903652,
+          "from": "2018-01-02",
+          "to": "2019-01-02"
+        },
+        {
+          "return_pct": 14.024632351778731,
+          "spy_pct": 34.019531752017286,
+          "excess_pp": -19.994899400238555,
+          "drawdown_pct": 7.579402890488318,
+          "spy_drawdown_pct": 6.585918319258754,
+          "from": "2019-01-02",
+          "to": "2020-01-02"
+        },
+        {
+          "return_pct": 13.247861492513845,
+          "spy_pct": 18.208935868888254,
+          "excess_pp": -4.961074376374409,
+          "drawdown_pct": 23.94606751410978,
+          "spy_drawdown_pct": 32.03121016360135,
+          "from": "2020-01-02",
+          "to": "2021-01-04"
+        },
+        {
+          "return_pct": 28.186971335406973,
+          "spy_pct": 28.616365455644566,
+          "excess_pp": -0.4293941202375926,
+          "drawdown_pct": 5.241218245525248,
+          "spy_drawdown_pct": 4.998906576001527,
+          "from": "2021-01-04",
+          "to": "2022-01-03"
+        },
+        {
+          "return_pct": -4.614722958198825,
+          "spy_pct": -17.987968979720094,
+          "excess_pp": 13.373246021521268,
+          "drawdown_pct": 18.953947080734114,
+          "spy_drawdown_pct": 26.28764587683157,
+          "from": "2022-01-03",
+          "to": "2023-01-03"
+        },
+        {
+          "return_pct": 3.1885256344253765,
+          "spy_pct": 24.720568597983593,
+          "excess_pp": -21.53204296355822,
+          "drawdown_pct": 14.079072217494392,
+          "spy_drawdown_pct": 9.581986065444015,
+          "from": "2023-01-03",
+          "to": "2024-01-02"
+        },
+        {
+          "return_pct": 6.0288445418394065,
+          "spy_pct": 26.433419084399823,
+          "excess_pp": -20.404574542560418,
+          "drawdown_pct": 5.525754262979843,
+          "spy_drawdown_pct": 9.100761567326964,
+          "from": "2024-01-02",
+          "to": "2025-01-02"
+        },
+        {
+          "return_pct": 1.2687376680077245,
+          "spy_pct": 17.708563848279212,
+          "excess_pp": -16.43982618027149,
+          "drawdown_pct": 12.691787871060233,
+          "spy_drawdown_pct": 19.766232792981832,
+          "from": "2025-01-02",
+          "to": "2026-01-02"
+        },
+        {
+          "return_pct": 9.656067600954255,
+          "spy_pct": 3.60294232573255,
+          "excess_pp": 6.0531252752217055,
+          "drawdown_pct": 9.239870386983451,
+          "spy_drawdown_pct": 11.155901996420726,
+          "from": "2026-01-02",
+          "to": "2026-12-17"
+        }
+      ]
+    },
+    {
+      "from": "2017-01-03",
+      "to": "2026-12-17",
+      "intervals": 2503,
+      "full": {
+        "return_pct": 57.21163397436686,
+        "spy_pct": 264.90751358627904,
+        "excess_pp": -207.69587961191218,
+        "drawdown_pct": 21.970307907996343,
+        "spy_drawdown_pct": 32.03121016360135
+      },
+      "rolling": {
+        "1": {
+          "wins": 1135,
+          "ties": 0,
+          "losses": 1368,
+          "total": 2503,
+          "worst_excess_pp": -7.8489692158905555,
+          "worst_from": "2025-04-09",
+          "worst_to": "2025-04-10"
+        },
+        "5": {
+          "wins": 1016,
+          "ties": 0,
+          "losses": 1483,
+          "total": 2499,
+          "worst_excess_pp": -13.210129496505928,
+          "worst_from": "2020-04-02",
+          "worst_to": "2020-04-09"
+        },
+        "21": {
+          "wins": 856,
+          "ties": 0,
+          "losses": 1627,
+          "total": 2483,
+          "worst_excess_pp": -21.98170747835102,
+          "worst_from": "2020-03-23",
+          "worst_to": "2020-04-22"
+        },
+        "63": {
+          "wins": 642,
+          "ties": 0,
+          "losses": 1799,
+          "total": 2441,
+          "worst_excess_pp": -37.057772523752114,
+          "worst_from": "2020-03-23",
+          "worst_to": "2020-06-22"
+        },
+        "252": {
+          "wins": 372,
+          "ties": 0,
+          "losses": 1880,
+          "total": 2252,
+          "worst_excess_pp": -56.161032546231844,
+          "worst_from": "2020-03-23",
+          "worst_to": "2021-03-23"
+        }
+      },
+      "rule": "T2",
+      "prefix_intervals_checked": 753,
+      "vs_spy": {
+        "wins": 197,
+        "blocks": 500,
+        "diagnostic_one_sided_p": 0.9999992182583305,
+        "lift_pp": -207.69587961191218
+      },
+      "control": "T0",
+      "vs_control": {
+        "wins": 36,
+        "blocks": 500,
+        "diagnostic_one_sided_p": 1.0,
+        "lift_pp": -35.40957400819198
+      },
+      "bps_per_side": 20,
+      "traded_opens": 431,
+      "annual_traded_notional_nav": 18.784800422551932,
+      "cagr_pct": 4.650825022063598,
+      "spy_cagr_pct": 13.890571597606627,
+      "later": {
+        "return_pct": 34.13034413591076,
+        "spy_pct": 139.77517852115375,
+        "excess_pp": -105.64483438524299,
+        "drawdown_pct": 21.970307907996343,
+        "spy_drawdown_pct": 32.03121016360135
+      },
+      "annual": [
+        {
+          "return_pct": 10.947029502200456,
+          "spy_pct": 21.327705622309743,
+          "excess_pp": -10.380676120109287,
+          "drawdown_pct": 2.3358705513625067,
+          "spy_drawdown_pct": 2.763029057323796,
+          "from": "2017-01-03",
+          "to": "2018-01-02"
+        },
+        {
+          "return_pct": 1.3675258144061786,
+          "spy_pct": -6.405462707356735,
+          "excess_pp": 7.7729885217629135,
+          "drawdown_pct": 7.719366903804348,
+          "spy_drawdown_pct": 19.00878174903652,
+          "from": "2018-01-02",
+          "to": "2019-01-02"
+        },
+        {
+          "return_pct": 4.218091881499664,
+          "spy_pct": 34.019531752017286,
+          "excess_pp": -29.801439870517623,
+          "drawdown_pct": 7.579402890488341,
+          "spy_drawdown_pct": 6.585918319258754,
+          "from": "2019-01-02",
+          "to": "2020-01-02"
+        },
+        {
+          "return_pct": 5.221380951464938,
+          "spy_pct": 18.208935868888254,
+          "excess_pp": -12.987554917423317,
+          "drawdown_pct": 13.516243021103126,
+          "spy_drawdown_pct": 32.03121016360135,
+          "from": "2020-01-02",
+          "to": "2021-01-04"
+        },
+        {
+          "return_pct": 30.25208398856698,
+          "spy_pct": 28.616365455644566,
+          "excess_pp": 1.6357185329224144,
+          "drawdown_pct": 5.241218245525269,
+          "spy_drawdown_pct": 4.998906576001527,
+          "from": "2021-01-04",
+          "to": "2022-01-03"
+        },
+        {
+          "return_pct": -13.380713416834967,
+          "spy_pct": -17.987968979720094,
+          "excess_pp": 4.607255562885127,
+          "drawdown_pct": 13.628722140781557,
+          "spy_drawdown_pct": 26.28764587683157,
+          "from": "2022-01-03",
+          "to": "2023-01-03"
+        },
+        {
+          "return_pct": -1.0580913584715135,
+          "spy_pct": 24.720568597983593,
+          "excess_pp": -25.778659956455108,
+          "drawdown_pct": 13.42736701686177,
+          "spy_drawdown_pct": 9.581986065444015,
+          "from": "2023-01-03",
+          "to": "2024-01-02"
+        },
+        {
+          "return_pct": 7.294391842914716,
+          "spy_pct": 26.433419084399823,
+          "excess_pp": -19.139027241485106,
+          "drawdown_pct": 5.525754262979843,
+          "spy_drawdown_pct": 9.100761567326964,
+          "from": "2024-01-02",
+          "to": "2025-01-02"
+        },
+        {
+          "return_pct": -3.0986118393510065,
+          "spy_pct": 17.708563848279212,
+          "excess_pp": -20.80717568763022,
+          "drawdown_pct": 8.248564207457676,
+          "spy_drawdown_pct": 19.766232792981832,
+          "from": "2025-01-02",
+          "to": "2026-01-02"
+        },
+        {
+          "return_pct": 9.833912318749372,
+          "spy_pct": 3.60294232573255,
+          "excess_pp": 6.230969993016822,
+          "drawdown_pct": 6.96295498346865,
+          "spy_drawdown_pct": 11.155901996420726,
+          "from": "2026-01-02",
+          "to": "2026-12-17"
+        }
+      ]
+    },
+    {
+      "from": "2017-01-03",
+      "to": "2026-12-17",
+      "intervals": 2503,
+      "full": {
+        "return_pct": 162.22673131362845,
+        "spy_pct": 264.90751358627904,
+        "excess_pp": -102.68078227265059,
+        "drawdown_pct": 28.99025055779445,
+        "spy_drawdown_pct": 32.03121016360135
+      },
+      "rolling": {
+        "1": {
+          "wins": 1166,
+          "ties": 0,
+          "losses": 1337,
+          "total": 2503,
+          "worst_excess_pp": -3.439296318931473,
+          "worst_from": "2022-02-24",
+          "worst_to": "2022-02-25"
+        },
+        "5": {
+          "wins": 1102,
+          "ties": 0,
+          "losses": 1397,
+          "total": 2499,
+          "worst_excess_pp": -5.1817494428237465,
+          "worst_from": "2026-07-29",
+          "worst_to": "2026-08-05"
+        },
+        "21": {
+          "wins": 971,
+          "ties": 0,
+          "losses": 1512,
+          "total": 2483,
+          "worst_excess_pp": -8.921144868823605,
+          "worst_from": "2026-03-31",
+          "worst_to": "2026-04-30"
+        },
+        "63": {
+          "wins": 889,
+          "ties": 0,
+          "losses": 1552,
+          "total": 2441,
+          "worst_excess_pp": -11.75429480409511,
+          "worst_from": "2026-03-02",
+          "worst_to": "2026-06-01"
+        },
+        "252": {
+          "wins": 579,
+          "ties": 0,
+          "losses": 1673,
+          "total": 2252,
+          "worst_excess_pp": -25.128206456776716,
+          "worst_from": "2023-03-13",
+          "worst_to": "2024-03-13"
+        }
+      },
+      "rule": "T3",
+      "prefix_intervals_checked": 753,
+      "vs_spy": {
+        "wins": 220,
+        "blocks": 500,
+        "diagnostic_one_sided_p": 0.9968423703631155,
+        "lift_pp": -102.68078227265059
+      },
+      "control": "T1",
+      "vs_control": {
+        "wins": 252,
+        "blocks": 500,
+        "diagnostic_one_sided_p": 0.4466451218913212,
+        "lift_pp": 61.12649746613013
+      },
+      "bps_per_side": 20,
+      "traded_opens": 502,
+      "annual_traded_notional_nav": 10.949320819363184,
+      "cagr_pct": 10.171280243929704,
+      "spy_cagr_pct": 13.890571597606627,
+      "later": {
+        "return_pct": 117.9394424797525,
+        "spy_pct": 139.77517852115375,
+        "excess_pp": -21.835736041401248,
+        "drawdown_pct": 28.99025055779445,
+        "spy_drawdown_pct": 32.03121016360135
+      },
+      "annual": [
+        {
+          "return_pct": 11.361504129816336,
+          "spy_pct": 21.327705622309743,
+          "excess_pp": -9.966201492493408,
+          "drawdown_pct": 3.365905930230284,
+          "spy_drawdown_pct": 2.763029057323796,
+          "from": "2017-01-03",
+          "to": "2018-01-02"
+        },
+        {
+          "return_pct": -8.690450564487062,
+          "spy_pct": -6.405462707356735,
+          "excess_pp": -2.284987857130327,
+          "drawdown_pct": 19.829416853381442,
+          "spy_drawdown_pct": 19.00878174903652,
+          "from": "2018-01-02",
+          "to": "2019-01-02"
+        },
+        {
+          "return_pct": 18.328630433610236,
+          "spy_pct": 34.019531752017286,
+          "excess_pp": -15.69090131840705,
+          "drawdown_pct": 9.46445801114708,
+          "spy_drawdown_pct": 6.585918319258754,
+          "from": "2019-01-02",
+          "to": "2020-01-02"
+        },
+        {
+          "return_pct": 25.36283057909443,
+          "spy_pct": 18.208935868888254,
+          "excess_pp": 7.153894710206178,
+          "drawdown_pct": 28.99025055779445,
+          "spy_drawdown_pct": 32.03121016360135,
+          "from": "2020-01-02",
+          "to": "2021-01-04"
+        },
+        {
+          "return_pct": 26.855616703922202,
+          "spy_pct": 28.616365455644566,
+          "excess_pp": -1.760748751722364,
+          "drawdown_pct": 5.301682428514109,
+          "spy_drawdown_pct": 4.998906576001527,
+          "from": "2021-01-04",
+          "to": "2022-01-03"
+        },
+        {
+          "return_pct": -2.9361099098448085,
+          "spy_pct": -17.987968979720094,
+          "excess_pp": 15.051859069875285,
+          "drawdown_pct": 17.16252000645794,
+          "spy_drawdown_pct": 26.28764587683157,
+          "from": "2022-01-03",
+          "to": "2023-01-03"
+        },
+        {
+          "return_pct": 4.165421792801882,
+          "spy_pct": 24.720568597983593,
+          "excess_pp": -20.55514680518171,
+          "drawdown_pct": 13.578598142461274,
+          "spy_drawdown_pct": 9.581986065444015,
+          "from": "2023-01-03",
+          "to": "2024-01-02"
+        },
+        {
+          "return_pct": 12.716225564200933,
+          "spy_pct": 26.433419084399823,
+          "excess_pp": -13.71719352019889,
+          "drawdown_pct": 5.164112966480328,
+          "spy_drawdown_pct": 9.100761567326964,
+          "from": "2024-01-02",
+          "to": "2025-01-02"
+        },
+        {
+          "return_pct": 8.308410849624437,
+          "spy_pct": 17.708563848279212,
+          "excess_pp": -9.400152998654775,
+          "drawdown_pct": 12.833736474298052,
+          "spy_drawdown_pct": 19.766232792981832,
+          "from": "2025-01-02",
+          "to": "2026-01-02"
+        },
+        {
+          "return_pct": 11.026705785918844,
+          "spy_pct": 3.60294232573255,
+          "excess_pp": 7.4237634601862945,
+          "drawdown_pct": 8.062055138845336,
+          "spy_drawdown_pct": 11.155901996420726,
+          "from": "2026-01-02",
+          "to": "2026-12-17"
+        }
+      ]
+    },
+    {
+      "from": "2017-01-03",
+      "to": "2026-12-17",
+      "intervals": 2503,
+      "full": {
+        "return_pct": 251.2180185351224,
+        "spy_pct": 264.90751358627904,
+        "excess_pp": -13.689495051156626,
+        "drawdown_pct": 28.88609198799066,
+        "spy_drawdown_pct": 32.03121016360135
+      },
+      "rolling": {
+        "1": {
+          "wins": 1211,
+          "ties": 0,
+          "losses": 1292,
+          "total": 2503,
+          "worst_excess_pp": -1.5023205735273493,
+          "worst_from": "2020-03-24",
+          "worst_to": "2020-03-25"
+        },
+        "5": {
+          "wins": 1187,
+          "ties": 0,
+          "losses": 1312,
+          "total": 2499,
+          "worst_excess_pp": -3.3927801448482287,
+          "worst_from": "2020-03-19",
+          "worst_to": "2020-03-26"
+        },
+        "21": {
+          "wins": 1118,
+          "ties": 0,
+          "losses": 1365,
+          "total": 2483,
+          "worst_excess_pp": -3.919331687645778,
+          "worst_from": "2025-04-21",
+          "worst_to": "2025-05-20"
+        },
+        "63": {
+          "wins": 937,
+          "ties": 0,
+          "losses": 1504,
+          "total": 2441,
+          "worst_excess_pp": -6.585347780938978,
+          "worst_from": "2020-03-18",
+          "worst_to": "2020-06-17"
+        },
+        "252": {
+          "wins": 929,
+          "ties": 0,
+          "losses": 1323,
+          "total": 2252,
+          "worst_excess_pp": -10.646997375933665,
+          "worst_from": "2020-03-18",
+          "worst_to": "2021-03-18"
+        }
+      },
+      "rule": "L0",
+      "prefix_intervals_checked": 753,
+      "vs_spy": {
+        "wins": 60,
+        "blocks": 119,
+        "diagnostic_one_sided_p": 0.5000000000000069,
+        "lift_pp": -13.689495051156626
+      },
+      "bps_per_side": 20,
+      "traded_opens": 41,
+      "annual_traded_notional_nav": 0.31919090904470454,
+      "cagr_pct": 13.453842804089122,
+      "spy_cagr_pct": 13.890571597606627,
+      "later": {
+        "return_pct": 132.49114648677732,
+        "spy_pct": 139.77517852115375,
+        "excess_pp": -7.284032034376423,
+        "drawdown_pct": 28.88609198799066,
+        "spy_drawdown_pct": 32.03121016360135
+      },
+      "annual": [
+        {
+          "return_pct": 20.51619565012568,
+          "spy_pct": 21.327705622309743,
+          "excess_pp": -0.8115099721840622,
+          "drawdown_pct": 2.1246045741504127,
+          "spy_drawdown_pct": 2.763029057323796,
+          "from": "2017-01-03",
+          "to": "2018-01-02"
+        },
+        {
+          "return_pct": -6.186712557073715,
+          "spy_pct": -6.405462707356735,
+          "excess_pp": 0.2187501502830198,
+          "drawdown_pct": 16.938862130639208,
+          "spy_drawdown_pct": 19.00878174903652,
+          "from": "2018-01-02",
+          "to": "2019-01-02"
+        },
+        {
+          "return_pct": 33.61665661174549,
+          "spy_pct": 34.019531752017286,
+          "excess_pp": -0.40287514027179583,
+          "drawdown_pct": 6.3891160332772206,
+          "spy_drawdown_pct": 6.585918319258754,
+          "from": "2019-01-02",
+          "to": "2020-01-02"
+        },
+        {
+          "return_pct": 19.300609093875522,
+          "spy_pct": 18.208935868888254,
+          "excess_pp": 1.091673224987268,
+          "drawdown_pct": 28.88609198799066,
+          "spy_drawdown_pct": 32.03121016360135,
+          "from": "2020-01-02",
+          "to": "2021-01-04"
+        },
+        {
+          "return_pct": 24.724141404501367,
+          "spy_pct": 28.616365455644566,
+          "excess_pp": -3.8922240511431987,
+          "drawdown_pct": 5.077312347527707,
+          "spy_drawdown_pct": 4.998906576001527,
+          "from": "2021-01-04",
+          "to": "2022-01-03"
+        },
+        {
+          "return_pct": -13.720903260828477,
+          "spy_pct": -17.987968979720094,
+          "excess_pp": 4.267065718891617,
+          "drawdown_pct": 22.763720854873426,
+          "spy_drawdown_pct": 26.28764587683157,
+          "from": "2022-01-03",
+          "to": "2023-01-03"
+        },
+        {
+          "return_pct": 20.037071145587593,
+          "spy_pct": 24.720568597983593,
+          "excess_pp": -4.683497452396001,
+          "drawdown_pct": 9.94363135080829,
+          "spy_drawdown_pct": 9.581986065444015,
+          "from": "2023-01-03",
+          "to": "2024-01-02"
+        },
+        {
+          "return_pct": 21.09130612623129,
+          "spy_pct": 26.433419084399823,
+          "excess_pp": -5.342112958168531,
+          "drawdown_pct": 6.017233432159951,
+          "spy_drawdown_pct": 9.100761567326964,
+          "from": "2024-01-02",
+          "to": "2025-01-02"
+        },
+        {
+          "return_pct": 14.096540439965066,
+          "spy_pct": 17.708563848279212,
+          "excess_pp": -3.612023408314146,
+          "drawdown_pct": 15.567174643662597,
+          "spy_drawdown_pct": 19.766232792981832,
+          "from": "2025-01-02",
+          "to": "2026-01-02"
+        },
+        {
+          "return_pct": 9.196021470191717,
+          "spy_pct": 3.60294232573255,
+          "excess_pp": 5.593079144459167,
+          "drawdown_pct": 7.834899838552634,
+          "spy_drawdown_pct": 11.155901996420726,
+          "from": "2026-01-02",
+          "to": "2026-12-17"
+        }
+      ]
+    },
+    {
+      "from": "2017-01-03",
+      "to": "2026-12-17",
+      "intervals": 2503,
+      "full": {
+        "return_pct": 249.32180442525896,
+        "spy_pct": 264.90751358627904,
+        "excess_pp": -15.585709161020077,
+        "drawdown_pct": 28.75401451340104,
+        "spy_drawdown_pct": 32.03121016360135
+      },
+      "rolling": {
+        "1": {
+          "wins": 1215,
+          "ties": 0,
+          "losses": 1288,
+          "total": 2503,
+          "worst_excess_pp": -1.5519629153995629,
+          "worst_from": "2020-03-24",
+          "worst_to": "2020-03-25"
+        },
+        "5": {
+          "wins": 1193,
+          "ties": 0,
+          "losses": 1306,
+          "total": 2499,
+          "worst_excess_pp": -3.500249722954063,
+          "worst_from": "2020-03-19",
+          "worst_to": "2020-03-26"
+        },
+        "21": {
+          "wins": 1111,
+          "ties": 0,
+          "losses": 1372,
+          "total": 2483,
+          "worst_excess_pp": -4.3373926972396735,
+          "worst_from": "2025-04-21",
+          "worst_to": "2025-05-20"
+        },
+        "63": {
+          "wins": 927,
+          "ties": 0,
+          "losses": 1514,
+          "total": 2441,
+          "worst_excess_pp": -7.140101897875615,
+          "worst_from": "2025-04-21",
+          "worst_to": "2025-07-22"
+        },
+        "252": {
+          "wins": 929,
+          "ties": 0,
+          "losses": 1323,
+          "total": 2252,
+          "worst_excess_pp": -10.670872175162962,
+          "worst_from": "2020-03-18",
+          "worst_to": "2021-03-18"
+        }
+      },
+      "rule": "L1",
+      "prefix_intervals_checked": 753,
+      "vs_spy": {
+        "wins": 61,
+        "blocks": 119,
+        "diagnostic_one_sided_p": 0.4273150210898892,
+        "lift_pp": -15.585709161020077
+      },
+      "control": "L0",
+      "vs_control": {
+        "wins": 60,
+        "blocks": 119,
+        "diagnostic_one_sided_p": 0.5000000000000069,
+        "lift_pp": -1.8962141098634504
+      },
+      "bps_per_side": 20,
+      "traded_opens": 5,
+      "annual_traded_notional_nav": 0.23322829560649574,
+      "cagr_pct": 13.392145868864436,
+      "spy_cagr_pct": 13.890571597606627,
+      "later": {
+        "return_pct": 130.10635424224412,
+        "spy_pct": 139.77517852115375,
+        "excess_pp": -9.668824278909625,
+        "drawdown_pct": 28.75401451340104,
+        "spy_drawdown_pct": 32.03121016360135
+      },
+      "annual": [
+        {
+          "return_pct": 20.63613155279458,
+          "spy_pct": 21.327705622309743,
+          "excess_pp": -0.6915740695151626,
+          "drawdown_pct": 2.130857442902878,
+          "spy_drawdown_pct": 2.763029057323796,
+          "from": "2017-01-03",
+          "to": "2018-01-02"
+        },
+        {
+          "return_pct": -5.622138551798517,
+          "spy_pct": -6.405462707356735,
+          "excess_pp": 0.7833241555582182,
+          "drawdown_pct": 16.871615202035773,
+          "spy_drawdown_pct": 19.00878174903652,
+          "from": "2018-01-02",
+          "to": "2019-01-02"
+        },
+        {
+          "return_pct": 33.33665284195311,
+          "spy_pct": 34.019531752017286,
+          "excess_pp": -0.6828789100641757,
+          "drawdown_pct": 6.358484676104181,
+          "spy_drawdown_pct": 6.585918319258754,
+          "from": "2019-01-02",
+          "to": "2020-01-02"
+        },
+        {
+          "return_pct": 19.516478943568227,
+          "spy_pct": 18.208935868888254,
+          "excess_pp": 1.3075430746799732,
+          "drawdown_pct": 28.75401451340104,
+          "spy_drawdown_pct": 32.03121016360135,
+          "from": "2020-01-02",
+          "to": "2021-01-04"
+        },
+        {
+          "return_pct": 24.78242526107104,
+          "spy_pct": 28.616365455644566,
+          "excess_pp": -3.8339401945735254,
+          "drawdown_pct": 5.087570916243789,
+          "spy_drawdown_pct": 4.998906576001527,
+          "from": "2021-01-04",
+          "to": "2022-01-03"
+        },
+        {
+          "return_pct": -13.58207160522702,
+          "spy_pct": -17.987968979720094,
+          "excess_pp": 4.405897374493074,
+          "drawdown_pct": 22.828604814836684,
+          "spy_drawdown_pct": 26.28764587683157,
+          "from": "2022-01-03",
+          "to": "2023-01-03"
+        },
+        {
+          "return_pct": 18.874146422175176,
+          "spy_pct": 24.720568597983593,
+          "excess_pp": -5.846422175808417,
+          "drawdown_pct": 9.92748226043566,
+          "spy_drawdown_pct": 9.581986065444015,
+          "from": "2023-01-03",
+          "to": "2024-01-02"
+        },
+        {
+          "return_pct": 21.298675039632762,
+          "spy_pct": 26.433419084399823,
+          "excess_pp": -5.134744044767061,
+          "drawdown_pct": 6.703598124494226,
+          "spy_drawdown_pct": 9.100761567326964,
+          "from": "2024-01-02",
+          "to": "2025-01-02"
+        },
+        {
+          "return_pct": 13.813372438594218,
+          "spy_pct": 17.708563848279212,
+          "excess_pp": -3.895191409684994,
+          "drawdown_pct": 15.567174643662563,
+          "spy_drawdown_pct": 19.766232792981832,
+          "from": "2025-01-02",
+          "to": "2026-01-02"
+        },
+        {
+          "return_pct": 8.794461610174409,
+          "spy_pct": 3.60294232573255,
+          "excess_pp": 5.191519284441859,
+          "drawdown_pct": 7.878526141280384,
+          "spy_drawdown_pct": 11.155901996420726,
+          "from": "2026-01-02",
+          "to": "2026-12-17"
+        }
+      ]
+    },
+    {
+      "from": "2017-01-03",
+      "to": "2026-12-17",
+      "intervals": 2503,
+      "full": {
+        "return_pct": 272.5159032657415,
+        "spy_pct": 264.90751358627904,
+        "excess_pp": 7.608389679462448,
+        "drawdown_pct": 29.049586754740673,
+        "spy_drawdown_pct": 32.03121016360135
+      },
+      "rolling": {
+        "1": {
+          "wins": 1243,
+          "ties": 0,
+          "losses": 1260,
+          "total": 2503,
+          "worst_excess_pp": -1.4087441895967778,
+          "worst_from": "2020-03-24",
+          "worst_to": "2020-03-25"
+        },
+        "5": {
+          "wins": 1209,
+          "ties": 0,
+          "losses": 1290,
+          "total": 2499,
+          "worst_excess_pp": -2.722710006790141,
+          "worst_from": "2020-03-19",
+          "worst_to": "2020-03-26"
+        },
+        "21": {
+          "wins": 1159,
+          "ties": 0,
+          "losses": 1324,
+          "total": 2483,
+          "worst_excess_pp": -2.686081816613939,
+          "worst_from": "2025-04-21",
+          "worst_to": "2025-05-20"
+        },
+        "63": {
+          "wins": 1056,
+          "ties": 0,
+          "losses": 1385,
+          "total": 2441,
+          "worst_excess_pp": -4.4925431767359285,
+          "worst_from": "2025-04-21",
+          "worst_to": "2025-07-22"
+        },
+        "252": {
+          "wins": 1112,
+          "ties": 0,
+          "losses": 1140,
+          "total": 2252,
+          "worst_excess_pp": -6.988210546961888,
+          "worst_from": "2020-03-18",
+          "worst_to": "2021-03-18"
+        }
+      },
+      "rule": "L2",
+      "prefix_intervals_checked": 753,
+      "vs_spy": {
+        "wins": 63,
+        "blocks": 119,
+        "diagnostic_one_sided_p": 0.2912468955786165,
+        "lift_pp": 7.608389679462448
+      },
+      "control": "L0",
+      "vs_control": {
+        "wins": 69,
+        "blocks": 119,
+        "diagnostic_one_sided_p": 0.0492618137011294,
+        "lift_pp": 21.297884730619074
+      },
+      "bps_per_side": 20,
+      "traded_opens": 41,
+      "annual_traded_notional_nav": 0.3134933835000295,
+      "cagr_pct": 14.126965473163455,
+      "spy_cagr_pct": 13.890571597606627,
+      "later": {
+        "return_pct": 141.49169920361695,
+        "spy_pct": 139.77517852115375,
+        "excess_pp": 1.716520682463198,
+        "drawdown_pct": 29.049586754740673,
+        "spy_drawdown_pct": 32.03121016360135
+      },
+      "annual": [
+        {
+          "return_pct": 21.706060668320504,
+          "spy_pct": 21.327705622309743,
+          "excess_pp": 0.37835504601076053,
+          "drawdown_pct": 2.1977601333788788,
+          "spy_drawdown_pct": 2.763029057323796,
+          "from": "2017-01-03",
+          "to": "2018-01-02"
+        },
+        {
+          "return_pct": -5.838108850384516,
+          "spy_pct": -6.405462707356735,
+          "excess_pp": 0.5673538569722192,
+          "drawdown_pct": 17.57657904787554,
+          "spy_drawdown_pct": 19.00878174903652,
+          "from": "2018-01-02",
+          "to": "2019-01-02"
+        },
+        {
+          "return_pct": 34.603152950355835,
+          "spy_pct": 34.019531752017286,
+          "excess_pp": 0.5836211983385482,
+          "drawdown_pct": 6.678045672808109,
+          "spy_drawdown_pct": 6.585918319258754,
+          "from": "2019-01-02",
+          "to": "2020-01-02"
+        },
+        {
+          "return_pct": 21.91959748805501,
+          "spy_pct": 18.208935868888254,
+          "excess_pp": 3.710661619166757,
+          "drawdown_pct": 29.049586754740673,
+          "spy_drawdown_pct": 32.03121016360135,
+          "from": "2020-01-02",
+          "to": "2021-01-04"
+        },
+        {
+          "return_pct": 25.371666479543787,
+          "spy_pct": 28.616365455644566,
+          "excess_pp": -3.2446989761007785,
+          "drawdown_pct": 5.283127122757792,
+          "spy_drawdown_pct": 4.998906576001527,
+          "from": "2021-01-04",
+          "to": "2022-01-03"
+        },
+        {
+          "return_pct": -16.125841890020574,
+          "spy_pct": -17.987968979720094,
+          "excess_pp": 1.86212708969952,
+          "drawdown_pct": 24.5371257916386,
+          "spy_drawdown_pct": 26.28764587683157,
+          "from": "2022-01-03",
+          "to": "2023-01-03"
+        },
+        {
+          "return_pct": 23.510692854083203,
+          "spy_pct": 24.720568597983593,
+          "excess_pp": -1.2098757439003904,
+          "drawdown_pct": 9.818192397947046,
+          "spy_drawdown_pct": 9.581986065444015,
+          "from": "2023-01-03",
+          "to": "2024-01-02"
+        },
+        {
+          "return_pct": 22.293090930272164,
+          "spy_pct": 26.433419084399823,
+          "excess_pp": -4.140328154127658,
+          "drawdown_pct": 7.180436909795773,
+          "spy_drawdown_pct": 9.100761567326964,
+          "from": "2024-01-02",
+          "to": "2025-01-02"
+        },
+        {
+          "return_pct": 15.220071782414312,
+          "spy_pct": 17.708563848279212,
+          "excess_pp": -2.4884920658649,
+          "drawdown_pct": 16.807229240281696,
+          "spy_drawdown_pct": 19.766232792981832,
+          "from": "2025-01-02",
+          "to": "2026-01-02"
+        },
+        {
+          "return_pct": 8.234693899932433,
+          "spy_pct": 3.60294232573255,
+          "excess_pp": 4.631751574199883,
+          "drawdown_pct": 8.106687357522846,
+          "spy_drawdown_pct": 11.155901996420726,
+          "from": "2026-01-02",
+          "to": "2026-12-17"
+        }
+      ]
+    }
+  ],
+  "hindsight_bound": [
+    {
+      "basket": "tactical",
+      "includes_spy": false,
+      "sessions": 1,
+      "full_blocks": 2503,
+      "with_target_cap_impossible_at_least": null,
+      "strict_win_impossible_at_least": 2,
+      "example": {
+        "from": "2026-02-20",
+        "to": "2026-02-23",
+        "spy_pct": 0.8075345589819483,
+        "best_non_spy_or_cash_pct": 0.7040390137829977,
+        "fund_returns_pct": {
+          "XLB": -0.2471474107266669,
+          "XLE": 0.07268519892009717,
+          "XLF": 0.2882640358520927,
+          "XLI": 0.1589828758617129,
+          "XLK": 0.7040390137829977,
+          "XLP": 0.011393639791235088,
+          "XLU": 0.36733820912702164,
+          "XLV": 0.08279747119499525,
+          "XLY": 0.6124271679496474
+        }
+      }
+    },
+    {
+      "basket": "tactical",
+      "includes_spy": false,
+      "sessions": 5,
+      "full_blocks": 500,
+      "with_target_cap_impossible_at_least": 14,
+      "strict_win_impossible_at_least": 0,
+      "example": null
+    },
+    {
+      "basket": "ownership",
+      "includes_spy": true,
+      "sessions": 1,
+      "full_blocks": 2503,
+      "with_target_cap_impossible_at_least": null,
+      "strict_win_impossible_at_least": 73,
+      "example": {
+        "from": "2026-11-03",
+        "to": "2026-11-04",
+        "spy_pct": 1.3630442240656127,
+        "best_non_spy_or_cash_pct": 0.8326759575773446,
+        "fund_returns_pct": {
+          "QQQ": 0.5903066964742187,
+          "SPY": 1.3630442240656127,
+          "VTV": 0.8326759575773446,
+          "XLP": 0.6896551724137723
+        }
+      }
+    },
+    {
+      "basket": "ownership",
+      "includes_spy": true,
+      "sessions": 63,
+      "full_blocks": 39,
+      "with_target_cap_impossible_at_least": null,
+      "strict_win_impossible_at_least": 2,
+      "example": {
+        "from": "2026-07-15",
+        "to": "2026-10-13",
+        "spy_pct": 3.318617672900559,
+        "best_non_spy_or_cash_pct": 2.983393291907399,
+        "fund_returns_pct": {
+          "QQQ": 2.271273612858038,
+          "SPY": 3.318617672900559,
+          "VTV": 1.854339613975875,
+          "XLP": 2.983393291907399
+        }
+      }
+    }
+  ]
+}

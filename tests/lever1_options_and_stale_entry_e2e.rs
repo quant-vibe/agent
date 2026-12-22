@@ -381,7 +381,8 @@ async fn e2e_discover_50_focus_watchlist_query_params_and_prompt_context() {
                 json!({
                     "symbols": ["NVDA", "AMD"],
                     "focus_categories": ["semiconductors_ai", "leveraged_etfs"],
-                    "focus_strategy": "short_term_alpha"
+                    // An old preference must not change the short-term decision horizon.
+                    "focus_strategy": "value"
                 }),
             ),
             "/api/v1/platform/quotes" => (
@@ -416,7 +417,7 @@ async fn e2e_discover_50_focus_watchlist_query_params_and_prompt_context() {
                     }),
                 )
             }
-            p if p.starts_with("/api/v1/desk/cards/") => {
+            p if p.starts_with("/api/v1/platform/desk/tactical/cards/") => {
                 let sym = p.rsplit('/').next().unwrap_or("");
                 (
                     200,
@@ -491,6 +492,7 @@ async fn e2e_discover_50_focus_watchlist_query_params_and_prompt_context() {
             ctx.symbols
         );
     }
+    assert_eq!(ctx.desk_cards["SOXL"]["model"], "TOS-1");
     assert_eq!(
         ctx.desk_cards["SOXL"]["discovery_rank_bucket"],
         "Leveraged ETF Leaders"
@@ -597,7 +599,7 @@ async fn e2e_options_prehydration_prompt_adapters_dexter_grounding_and_graceful_
                     }),
                 )
             }
-            p if p.starts_with("/api/v1/desk/cards/") => {
+            p if p.starts_with("/api/v1/platform/desk/tactical/cards/") => {
                 let sym = p.rsplit('/').next().unwrap_or("NVDA");
                 (
                     200,
@@ -698,7 +700,7 @@ async fn e2e_options_prehydration_prompt_adapters_dexter_grounding_and_graceful_
                     time_in_force: Some("day".to_string()),
                     order_class: Some(OrderClass::Simple),
                     take_profit_price: Some(fd("7.00")),
-                    stop_loss_price: None,
+                    stop_loss_price: Some(fd("4.40")),
                     stop_loss_limit_price: None,
                     invalidation_reason: None,
                     reduce_only: false,
@@ -833,7 +835,7 @@ async fn e2e_options_prehydration_prompt_adapters_dexter_grounding_and_graceful_
                     time_in_force: Some("day".to_string()),
                     order_class: Some(OrderClass::Simple),
                     take_profit_price: Some(fd("5.20")),
-                    stop_loss_price: None,
+                    stop_loss_price: Some(fd("3.40")),
                     stop_loss_limit_price: None,
                     invalidation_reason: None,
                     reduce_only: false,
@@ -896,7 +898,7 @@ async fn e2e_options_prehydration_prompt_adapters_dexter_grounding_and_graceful_
                     time_in_force: Some("day".to_string()),
                     order_class: Some(OrderClass::Simple),
                     take_profit_price: Some(fd("7.00")),
-                    stop_loss_price: None,
+                    stop_loss_price: Some(fd("4.40")),
                     stop_loss_limit_price: None,
                     invalidation_reason: None,
                     reduce_only: false,

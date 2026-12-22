@@ -1949,6 +1949,17 @@ pub fn evaluate_order_batch_with_context(
     orders: Vec<OrderIntent>,
     ctx: &RiskEvalContext<'_>,
 ) -> RiskEvaluation {
+    evaluate_for_mandate(policy, snapshot, spot_prices, orders, ctx, None)
+}
+
+pub(crate) fn evaluate_for_mandate(
+    policy: &RiskPolicy,
+    snapshot: &AccountSnapshot,
+    spot_prices: &BTreeMap<String, FixedDecimal>,
+    orders: Vec<OrderIntent>,
+    ctx: &RiskEvalContext<'_>,
+    mandate: Option<crate::mandate::Mandate>,
+) -> RiskEvaluation {
     let mut approved = Vec::new();
     let mut rejected = Vec::new();
 
@@ -4963,6 +4974,11 @@ pub fn evaluate_order_batch_with_context(
                     }
                 }
             }
+            if post_err.is_none() {
+                post_err = mandate
+                    .and_then(|desk| desk.entry_veto(&order, effective_price, policy.min_reward_risk_ratio, ctx))
+                    .map(|(code, reason)| (code, reason.to_owned()));
+            }
             if let Some((code, msg)) = post_err {
                 spent_buy_funds = pre_match_spent;
                 remaining_buying_power = pre_match_bp;
@@ -5136,6 +5152,31 @@ mod tests {
             stop_loss_price: None,
             stop_loss_limit_price: None,
             ..limit_buy(id, sym, qty, px)
+        }
+    }
+
+    #[test]
+    fn horizon_checks_apply_only_to_new_risk_in_the_batch() {
+        use crate::mandate::Mandate;
+        let policy = RiskPolicy { min_reward_risk_ratio: fd("1.5"), ..Default::default() };
+        let spots = BTreeMap::from([("AAPL".to_string(), fd("100"))]);
+        let cards = BTreeMap::from([("AAPL".to_string(), serde_json::json!({"policy_id": "vos_core_v1", "margin_of_safety_pct": 0}))]);
+        let quotes = BTreeMap::from([("AAPL".to_string(), LiveQuote {
+            symbol: "AAPL".into(), bid_price: Some(fd("99.99")), ask_price: Some(fd("100.01")),
+            last_price: Some(fd("100")), timestamp_utc: Some(fixed_now().to_rfc3339()),
+        })]);
+        let mut snapshot = base_snapshot();
+        snapshot.positions[0].quantity = fd("1");
+        snapshot.positions[0].market_value = fd("100");
+        let mut exit = simple_limit_buy("exit", "AAPL", "1", "100");
+        exit.side = OrderSide::Sell;
+        let entry = limit_buy("entry", "AAPL", "1", "100");
+        for (mandate, code) in [(Mandate::LongTerm, "LONG_TERM_MARGIN_OF_SAFETY"), (Mandate::ShortTerm, "TACTICAL_NET_PAYOFF")] {
+            let ctx = RiskEvalContext { desk_cards: Some(&cards),
+                live_quotes: &quotes, now_utc: fixed_now(), ..Default::default() };
+            let run = |o| evaluate_for_mandate(&policy, &snapshot, &spots, vec![o], &ctx, Some(mandate));
+            assert_eq!(run(entry.clone()).rejected[0].code, code);
+            assert_eq!(run(exit.clone()).approved.len(), 1);
         }
     }
 
@@ -6135,7 +6176,7 @@ mod tests {
     fn short_term_alpha_post_mortem_guardrails_block_option_oversize_underlying_stack_spread_and_usd_daily_loss() {
         let tpl = crate::templates::get_bundled_template("system-short-term-alpha")
             .expect("bundled short-term-alpha template must exist");
-        assert_eq!(tpl.version, "1.5.0");
+        assert_eq!(tpl.version, "1.6.0");
         assert!(!tpl.body_markdown.contains("100% realized win rate"));
         assert!(tpl.body_markdown.contains(">= 1.5:1"));
         assert!(tpl.body_markdown.contains("RTH Anti-Panic-Sell Discipline"));

@@ -1,5 +1,5 @@
 use crate::adapters::{
-    capital_productivity_prompt_banner, compact_desk_cards_for_cycle,
+    compact_desk_cards_for_cycle,
     compact_ground_truth_for_prompt, compact_open_orders_for_prompt,
     daily_drawdown_prompt_banner, decision_output_contract_prompt,
     effective_buy_funds_prompt_banner, hydrated_options_prompt_banner,
@@ -299,7 +299,7 @@ pub(crate) fn build_codex_prompt_with_tools(
         .unwrap_or_default();
     let profit_mandate_block = format!(
         "{}\n\n",
-        capital_productivity_prompt_banner(invested_cap.as_ref(), &effective_buy_funds)
+        crate::mandate::productivity(ctx, invested_cap.as_ref(), &effective_buy_funds)
     );
     let buy_funds_block = format!(
         "{}\n\n",
@@ -746,13 +746,19 @@ impl DecisionAdapter for CodexCliAdapter {
             host_home.as_deref(),
             skills_dirs.as_deref(),
         )?;
-        let args = build_codex_exec_args_with_mcp_and_search(
+        let mut args = build_codex_exec_args_with_mcp_and_search(
             &mcp_cmd_cfg,
             self.model.as_deref(),
             !self.no_mcp,
             enable_web_search,
         );
 
+        if !self.no_mcp {
+            if let Some(desk) = crate::mandate::Mandate::from_slug(&ctx.template.slug) {
+                let setting = format!(r#"mcp_servers.quantvibe.env.QUANTVIBE_TEMPLATE_SLUG="{}""#, desk.canonical_slug());
+                args.splice(1..1, ["-c".to_string(), setting]);
+            }
+        }
         let extra_owned: Vec<String> = sanitized
             .iter()
             .filter(|(k, _)| k == "OPENAI_API_KEY" || k == "QUANTVIBE_API_KEY")

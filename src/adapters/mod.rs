@@ -664,7 +664,7 @@ pub fn watched_symbols_with_strategy_pool_prompt_banner(
         }
     }
     let mut lines = vec![format!(
-        "AI_TRADER_WATCHLIST (User-Assigned & Bound Quant Strategy Pool Tickers — MUST be analyzed explicitly in `reviewed_investments` ON TOP OF the top ranked stocks from market discovery): [{}]. Evaluate each watched symbol with the exact same risk, valuation/momentum, bracket, quote-freshness, and Dexter grounding discipline — never blindly buy; output BUY, WATCH, HOLD, AVOID, or SELL with clear reasoning.",
+        "AI_TRADER_WATCHLIST (User-Assigned & Bound Quant Strategy Pool Tickers — MUST be analyzed explicitly in `reviewed_investments` ON TOP OF the top ranked stocks from market discovery): [{}]. Evaluate each watched symbol with the active mandate’s own evidence, risk, bracket, quote-freshness, and Dexter grounding discipline — never blindly buy; output BUY, WATCH, HOLD, AVOID, or SELL with clear reasoning.",
         all_syms.join(", ")
     )];
     if !strategy_pool_items.is_empty() {
@@ -1879,7 +1879,7 @@ fn allow_tools_prompt_appendix_with_shell_readonly(
     };
     format!(
         "{required_tools_line}\
-         \n- Tool budget (strict quota discipline): Rely on the pre-loaded inline `quotes`, `ground_truth`, `option_chains`, and `desk_cards` FIRST. Do NOT fan out MCP calls (`get_candlestick_volume_analysis`, `get_latest_news`, `get_tactical_card`, `inspect_ticker`) across every symbol in the universe; call deep MCP tools ONLY for the 1–3 finalist symbols where you are actively considering opening, closing, or adjusting an order (or when a holding has a material move/catalyst gap). Target <= 6 tool calls per cycle (0–2 on stand-pat cycles).\
+         \n- Tool budget (strict quota discipline): Rely on the pre-loaded inline `quotes`, `ground_truth`, `option_chains`, and `desk_cards` FIRST. Do NOT fan out MCP calls (`get_candlestick_volume_analysis`, `get_latest_news`, horizon-matched desk cards, `inspect_ticker`) across every symbol in the universe; call deep MCP tools ONLY for the 1–3 finalist symbols where you are actively considering opening, closing, or adjusting an order (or when a holding has a material move/catalyst gap). Target <= 6 tool calls per cycle (0–2 on stand-pat cycles).\
          \n- News fallback: if `get_latest_news(symbol)` returns `items: []` for a finalist symbol with an active catalyst, earnings event, or notable price move, use `search_web` as a fallback to verify current news.\
          \n- Skills: if `<skills>` entries are present and you need strategy rule clarification (do NOT re-read `SKILL.md` on routine stand-pat/monitoring cycles), {skill_read_guidance}.\
          \n- Broker opposite-side leg rule: Alpaca rejects new same-symbol `BUY` orders while an opposite-side `SELL STOP` or `SELL STOP_LIMIT` leg is resting (FINRA 5210), so do not propose doomed add-on buys against resting stops."
@@ -2161,6 +2161,13 @@ pub(crate) fn compact_desk_cards_for_prompt(
         "codes",
         "price",
         "valuation",
+        "fair_value_base",
+        "margin_of_safety_pct",
+        "trend_template",
+        "relative_strength",
+        "setup",
+        "market",
+        "plan",
         "regime",
         "governor",
         "position_plan",
@@ -2509,6 +2516,37 @@ mod tests {
     use crate::decimal::DecimalValue;
     use crate::risk::{AccountSnapshot, RiskPolicy};
     use crate::templates::get_bundled_template;
+
+    mod news_mandates;
+
+    #[test]
+    fn mandate_scopes_each_prompt_without_changing_the_verified_snapshot() {
+        use crate::mandate::{decision_view, Mandate};
+        let mut ctx = sample_cycle_ctx();
+        let both = serde_json::json!({
+            "symbol": "AAPL", "action": "MIXED",
+            "tactical_card": {"model": "TOS-1", "action": "ENTER", "setup": {"pivot": 1}},
+            "value_card": {"model": "VOS-1", "action": "AVOID", "margin_of_safety_pct": -1}
+        });
+        ctx.desk_cards.insert("AAPL".into(), both.clone());
+        ctx.ground_truth.get_mut("AAPL").unwrap().decision_card_json = both.to_string();
+        for (desk, keep, drop, method, other) in [
+            (Mandate::ShortTerm, "TOS-1", "VOS-1", "Minervini", "Graham"),
+            (Mandate::LongTerm, "VOS-1", "TOS-1", "Graham", "Minervini"),
+        ] {
+            ctx.template = get_bundled_template(desk.canonical_slug()).unwrap();
+            let view = decision_view(&ctx);
+            assert_eq!(view.desk_cards["AAPL"]["model"], keep);
+            assert!(!view.ground_truth["AAPL"].decision_card_json.contains(drop));
+            for prompt in [build_codex_prompt(&view).unwrap(), agent_swarm::build_swarm_prompt(&view, "strict").unwrap(), build_openai_system_prompt(&view)] {
+                assert!(prompt.contains(method) && prompt.contains("Benchmark: SPY"));
+                assert!(!prompt.contains(other) && !prompt.contains(drop));
+                if desk == Mandate::LongTerm { assert!(!prompt.contains("Dead-money recycling")); }
+            }
+        }
+        assert_eq!(ctx.ground_truth["AAPL"].decision_card_json, both.to_string());
+        assert_eq!(ctx.desk_cards["AAPL"], both);
+    }
 
     #[test]
     fn news_review_is_data_in_the_decision_prompt() {

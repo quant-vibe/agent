@@ -2,12 +2,63 @@
 
 Open-source (**Apache-2.0**), zero-custody **Bring-Your-Own-Agent (BYOA)** trading runtime, fixed-point Stage A pre-trade risk engine, mandatory broker-native GTC bracket guardrails, Stage B fine-grained trade permission policy engine, local Dexter numerical grounding verifier, and strictly read-only MCP bridge.
 
+## AI trader · evidence ledger
+
+**Reproduce, don’t just report.** [Frozen results and input fingerprints](docs/evidence/2026-12-21/) · [Offline replay and independent verification](docs/reproducibility.md) · [Rules for every strategy change](AGENTS.md#required-before-every-ai-trader-change). The archive includes all 5,244 dated fresh-start comparisons, failures included. CI checks the retained files; the full calculation also requires the private input bundle. A future improvement needs independent regeneration of both strategy versions and two matching receipts, not two scores of one return file.
+
+A rule can be mathematically correct and still lose money. **Unproven** means we have no qualifying paired performance record, not a return of zero. The counts below are exact rule-boundary tests, not trades. Each desk must separately beat its prior version and SPY total return after costs and under doubled costs, without a deeper drawdown than its predecessor. See the [research protocol](docs/trader-research.md) and [versioned ledger](docs/studies/ledger.json).
+
+<!-- trader-studies:begin -->
+
+### Short-term · tactical
+
+| Study | Economic theory | Mathematical rule | Before | After | Historical gain & evidence | News → rule | Trap & opportunity cost |
+|---|---|---|---|---|---|---|---|
+| `tactical-003` | Momentum and market microstructure: trading costs erode small edges. | Tactical evidence only. Require (reward − spread) / (risk + spread) ≥ the configured hurdle. | Quote timestamps were checked without the mandate-specific spread hurdle. | The payoff hurdle distinguishes one cent at the boundary. Expired and future books cannot supply a spread. | **Unproven** · gain not measured | No news-derived signal. Integration with the broker quote freshness rule only. | Underestimating costs from stale books. Losses avoided and gains missed: unknown. |
+| `tactical-002` | Momentum and market microstructure: trading costs erode small edges. | Tactical evidence only. Require (reward − spread) / (risk + spread) ≥ the configured hurdle. | News could trigger a review without a tactical-only decision view. | News remains untrusted data. Tactical evidence and risk policy stay unchanged at all three tested scores. | **Unproven** · gain not measured | No article was used for tuning. An alert prompts review, not an order. | Acting on unconfirmed price-sensitive headlines. Losses avoided and gains missed: unknown. |
+| `tactical-001` | Momentum and market microstructure: trading costs erode small edges. | Tactical evidence only. Require (reward − spread) / (risk + spread) ≥ the configured hurdle. | Gross 1.5× could pass; the trader requested a value card. | At 1.5×, rejected 528 additional below-hurdle plans on a 9,600-case arithmetic grid. No change at zero spread. | **Unproven** · gain not measured | No article drove this fix. A dated catalyst needs independent price or volume confirmation. | Targets that look profitable before costs. Losses avoided and gains missed: unknown. |
+
+### Long-term · ownership
+
+| Study | Economic theory | Mathematical rule | Before | After | Historical gain & evidence | News → rule | Trap & opportunity cost |
+|---|---|---|---|---|---|---|---|
+| `ownership-003` | Margin of safety, durable cash flows and the opportunity cost of active ownership. | For live company entries, require positive valuation margin and no desk veto. Preserve protective exits. | Quote timestamps were checked without a separate live ownership evidence veto. | A fresh quote alone cannot clear the live company entry veto. Zero margin fails; positive margin clears this check alone. | **Unproven** · gain not measured | No news-derived signal. Integration with the broker quote freshness rule only. | Mistaking price freshness for evidence of value. Losses avoided and gains missed: unknown. |
+| `ownership-002` | Margin of safety, durable cash flows and the opportunity cost of active ownership. | For live company entries, require positive valuation margin and no desk veto. Preserve protective exits. | News could trigger a review without a separate valuation veto. | News remains untrusted data. The valuation veto and risk policy stay unchanged at all three tested scores. | **Unproven** · gain not measured | No article was used for tuning. An alert prompts review, not an order. | Churning investments on short-lived headlines. Losses avoided and gains missed: unknown. |
+| `ownership-001` | Margin of safety, durable cash flows and the opportunity cost of active ownership. | For live company entries, require positive valuation margin and no desk veto. Preserve protective exits. | Mixed discovery and generic rotation guidance; no independent mandate veto. | 100 of 402 margin/veto combinations cleared this check alone. Positive margin cannot override a veto. | **Unproven** · gain not measured | No article drove this fix. Material dated filings trigger re-underwriting, not a headline trade. | Value traps and short-term churn. Losses avoided and gains missed: unknown. |
+
+<!-- trader-studies:end -->
+
+### Historical falsification · not evidence for promotion
+
+[Historical observations, seven experiments and counterexamples](docs/historical-findings.md) · [Retrospective protocol](docs/historical-screen.md)
+
+| Separate study | Economic question and algorithm | Before → after | Difference vs SPY | Trap or tradeoff |
+|---|---|---|---|---|
+| Earlier paper portfolios, Dec 7–17, 2026 | Same-date NAV changes vs adjusted SPY closes | Earlier versions only; no candidate comparison | Tactical −3.61 pp; ownership −0.30 pp | Eight intervals only. Five tactical wins were outweighed by three losses. |
+| Tactical ETF study, 2017–2026 | Momentum, turnover and cash drag; rank buffer, then full exposure | Annualized 9.06% → 9.38% → 11.39% | Best rule trailed SPY (13.89%) | Higher exposure raised drawdown. No news input. |
+| Ownership ETF study, 2017–2026 | Diversification vs concentration; equal weights → market and growth tilt | Annualized 13.49% → 14.16% (14.13% at double costs) | Tilt +8.77 pp cumulative at normal cost | Post hoc; lost 1,134 of 2,252 rolling annual comparisons. No news input. |
+
+These fund rules are not the AI traders. No qualifying historical gain or avoided loss is attributed to the new trader logic.
+
+### Renewed SPY challenge · historical ETF rules only
+
+[Full results, losing periods and selection bias](docs/historical-challenge-results.md) · [Fixed scope and exact formulas](docs/historical-challenge.md). January 3, 2017 to December 17, 2026. Annualized returns use 10 bp per side, with 20 bp stress. SPY returned 13.89% annually without trading costs. No news or AI inputs.
+
+| Study | Economic theory and rule | Prior → new CAGR | Double-cost CAGR | Historical gain vs SPY (cumulative pp, 10 bp) | Trap and counterevidence |
+|---|---|---:|---:|---:|---|
+| T5 tactical | Relative momentum; every five sessions hold five of eight funds with rank-six retention | T3 11.39% → 15.54% | 14.83% | +56.17 | Underperformed equal weighting of its own universe. Other tactical rules T4 and T6 failed at double costs. |
+| L3 ownership | Capital investment; replace 10 points of QQQ with SMH every 63 sessions | L2 14.16% → 15.32% | 15.28% | +48.28 | Full-period lead disappeared without semiconductor exposure. |
+| L4 ownership | Growth plus defensive sectors, rebalanced every 63 sessions | L2 14.16% → 16.54% | 16.50% | +93.99 | Beat SPY in all three fixed segments, but not in 2021 or 2024. Drawdown worsened vs L2. |
+| Five-fund control | Equal 20% targets in SPY, VTV, QQQ, SMH and XLP every five sessions | SPY 13.89% → 16.97% | 16.88% | +110.78 | All 1,748 fresh 756-session starts won at both costs; three lost at 50 bp. Losing one-year windows remain. |
+
+The best result was an exposure control, not proof of trading skill. The tested baskets were selected on already inspected history. They do not establish independent outperformance of the pending AI traders and cannot authorize deployment.
+
 ## Standalone Local Independence (Apache-2.0 — Optional Platform Subscription)
 
 `quant-agent` is a **100% self-contained open-source trading runtime** with its own built-in `900s` local scheduler daemon, bundled strategy templates, custom local `strategy_file` support, and direct connection to `quantvibe-trade-gateway` (broker execution & live quotes).
 
 - **Platform subscription (`QUANTVIBE_API_KEY`) is strictly OPTIONAL:** Without `QUANTVIBE_API_KEY`, `quant-agent` makes **zero calls** to `api.quantvibe.app`, fetches live bid/ask quotes directly from `quantvibe-trade-gateway`, grounds Stage A collars/brackets and Dexter `<= 1.0%` verification against live broker quotes, and executes trades independently on your local machine/NAS/server.
-- **Offline / Outage Resilient:** Even when `QUANTVIBE_API_KEY` *is* configured (to opt into QuantVibe Platform Desk Cards, GroundTruthPacks, remote templates, and Arena leaderboard telemetry), if `api.quantvibe.app` is temporarily unreachable, returns `5xx`, or times out, every platform call degrades gracefully with a warning — **your local agent never stops or blocks trading**!
+- **Offline / Outage Resilient:** Even when `QUANTVIBE_API_KEY` *is* configured (to opt into QuantVibe Platform Desk Cards, GroundTruthPacks, remote templates, and Arena leaderboard telemetry), if `api.quantvibe.app` is temporarily unreachable, returns `5xx`, or times out, the runtime can continue managing existing positions. Missing evidence can block new entries; in particular the long-term mandate does not permit a new live company purchase from broker quotes alone.
 - **Setup UI (`QUANTVIBE_UI_WAIT_FOR_SETUP=1`):** Only `TRADE_GATEWAY_TOKEN` (when routing through `quantvibe-trade-gateway`) is required to start; `QUANTVIBE_API_KEY` is labeled optional and never blocks startup.
 
 ## Full Suite Setup on a NAS (Just Works — Step-by-Step)

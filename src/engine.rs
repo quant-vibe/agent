@@ -47,7 +47,7 @@ use crate::quantvibe_client::{
     compute_intent_commit_sha256, QuantVibeClient, QuantVibeClientError, MAX_FILLS_PER_BATCH,
 };
 use crate::risk::{
-    compute_order_exposure_notional, evaluate_order_batch_with_context, required_price_tick,
+    compute_order_exposure_notional, evaluate_for_mandate, required_price_tick,
     AccountSnapshot, AssetType, OrderClass, OrderIntent, OrderSide, OrderType, RejectedOrder,
     RiskEvalContext, RiskPolicy,
 };
@@ -1601,7 +1601,7 @@ async fn hydrate_from_broker_quotes(
 }
 
 #[cfg(test)]
-mod quote_freshness_tests;
+pub(crate) mod quote_freshness_tests;
 
 #[allow(clippy::too_many_arguments)]
 fn apply_broker_quotes(
@@ -2028,7 +2028,9 @@ pub(crate) async fn run_cycle_with_news(
         let discovery_cap = (symbols.len() + 20).clamp(25, 35);
         let mut discovered_count = 0usize;
         if platform_enabled && !platform_unreachable {
-            let eff_strategy = if !focus_strategy.trim().is_empty() {
+            let eff_strategy = if let Some(desk) = crate::mandate::Mandate::from_slug(&template.slug) {
+                desk.discovery().to_owned()
+            } else if !focus_strategy.trim().is_empty() {
                 focus_strategy.clone()
             } else {
                 default_discovery_strategy_for_template(&template.slug).to_string()
@@ -2198,18 +2200,7 @@ pub(crate) async fn run_cycle_with_news(
                 }
             }
             if !desk_card_sub_blocked && !platform_unreachable {
-                let is_tactical_tpl = template.slug.contains("tactical");
-                let card_res = if is_tactical_tpl {
-                    match client.get_tactical_card(&sym_upper).await {
-                        Ok(card) => Ok(card),
-                        Err(QuantVibeClientError::HttpStatus { status: 404, .. }) => {
-                            client.get_desk_card(&sym_upper).await
-                        }
-                        Err(err) => Err(err),
-                    }
-                } else {
-                    client.get_desk_card(&sym_upper).await
-                };
+                let card_res = crate::mandate::fetch_card(client, &template.slug, &sym_upper).await;
                 match card_res {
                     Ok(mut card) => {
                         dc_402_streak = 0;
@@ -2326,6 +2317,7 @@ pub(crate) async fn run_cycle_with_news(
     //     options are permitted (bounded attempts; graceful 404/402/empty skip; wired into both
     //     CycleContext.option_chains and GroundTruthPackProto.hydrated_options for Dexter grounding).
     let option_chains = if risk_policy.allow_options
+        && crate::mandate::Mandate::from_slug(&template.slug) != Some(crate::mandate::Mandate::LongTerm)
         && platform_enabled
         && !platform_unreachable
         && pre_snapshot.options_trading_level != Some(0)
@@ -2580,7 +2572,7 @@ pub(crate) async fn run_cycle_with_news(
         );
         closed_session_stand_pat_decision(active_session)
     } else {
-        adapter.decide(&temp_ctx).await?
+        adapter.decide(&crate::mandate::decision_view(&temp_ctx)).await?
     };
     let mut tool_calls_count = decision.tool_calls_count;
     let mut web_searches_count = decision.web_searches_count;
@@ -2666,7 +2658,7 @@ pub(crate) async fn run_cycle_with_news(
         retry_ctx.open_orders = eval.open_orders.clone();
         retry_ctx.permission_feedback = adaptable_feedback.clone();
 
-        let mut retry_decision = adapter.decide(&retry_ctx).await?;
+        let mut retry_decision = adapter.decide(&crate::mandate::decision_view(&retry_ctx)).await?;
         tool_calls_count = tool_calls_count.saturating_add(retry_decision.tool_calls_count);
         web_searches_count = web_searches_count.saturating_add(retry_decision.web_searches_count);
         for name in &retry_decision.tool_names {
@@ -2756,15 +2748,18 @@ pub(crate) async fn run_cycle_with_news(
             })
             .filter(|&t| t > 0)
             .unwrap_or(config.approval_ttl_seconds);
+        let mandate = crate::mandate::Mandate::from_slug(&template.slug);
         if opts.dry_run {
-            let sha = crate::approvals::compute_intent_sha256(
+            let sha = crate::approvals::scoped_intent_sha256(
                 &config.agent_id,
                 config.execution_env,
                 &item.order,
+                mandate,
             );
             orders_pending_approval.push(PendingApprovalRecord {
                 intent_id: format!("dryrun-appr-{}", &Uuid::new_v4().simple().to_string()[..8]),
                 intent_sha256: sha,
+                mandate,
                 agent_id: config.agent_id.clone(),
                 execution_env: config.execution_env,
                 order: item.order,
@@ -2793,6 +2788,7 @@ pub(crate) async fn run_cycle_with_news(
                 ttl_secs,
                 now_utc,
                 ApprovalMetadata {
+                    mandate,
                     sector: item.sector,
                     industry: item.industry,
                 },
@@ -2896,6 +2892,7 @@ pub(crate) async fn run_cycle_with_news(
         approved_orders,
         &mut rejected_orders,
         &risk_ctx,
+        crate::mandate::Mandate::from_slug(&temp_ctx.template.slug),
         opts.dry_run,
     )
     .await?;
@@ -3505,6 +3502,9 @@ pub(crate) async fn run_cycle_with_news(
         }
     }
 
+    if let Some(desk) = crate::mandate::Mandate::from_slug(&template.slug) {
+        telemetry_cited_metrics.retain(|key, _| desk.same_desk_field(key));
+    }
     if telemetry_enabled {
         let post_trade_open_orders = match broker.list_open_orders().await {
             Ok(orders) => Some(orders),
@@ -3995,7 +3995,11 @@ async fn evaluate_decision_pipeline(
     // Fetch verified GroundTruthPacks and desk cards (sector/industry metadata) for any
     // traded, reviewed, or cited symbols not yet fetched (skipped cleanly in standalone or
     // platform-offline mode, then hydrated directly from live broker quotes).
-    let decision_syms = collect_decision_symbols(decision);
+    let mut decision_syms = collect_decision_symbols(decision);
+    if crate::mandate::Mandate::from_slug(&temp_ctx.template.slug) == Some(crate::mandate::Mandate::LongTerm) {
+        decision_syms.extend(decision.orders.iter().filter(|o| o.asset_type == AssetType::Option)
+            .map(|o| crate::risk::symbol_underlying_root(&o.symbol)));
+    }
     let hydrated_occ_syms: BTreeSet<String> = temp_ctx
         .ground_truth
         .values()
@@ -4051,7 +4055,7 @@ async fn evaluate_decision_pipeline(
                     temp_ctx.desk_cards.entry(sym.clone())
                 {
                     let sym_ref = entry.key().clone();
-                    match client.get_desk_card(&sym_ref).await {
+                    match crate::mandate::fetch_card(client, &temp_ctx.template.slug, &sym_ref).await {
                         Ok(card) => {
                             entry.insert(card);
                         }
@@ -4363,12 +4367,13 @@ async fn evaluate_decision_pipeline(
     };
 
     // 5. Stage A — Hard Deterministic Risk & Preflight Gate
-    let risk_eval = evaluate_order_batch_with_context(
+    let risk_eval = evaluate_for_mandate(
         risk_policy,
         &pre_snapshot,
         &spot_prices,
         decision.orders.clone(),
         &risk_ctx,
+        crate::mandate::Mandate::from_slug(&temp_ctx.template.slug),
     );
     let mut approved_orders = Vec::with_capacity(risk_eval.approved.len());
     let mut rejected_orders = risk_eval.rejected;
@@ -5729,6 +5734,7 @@ async fn reconcile_open_orders(
     approved_orders: Vec<OrderIntent>,
     rejected_orders: &mut Vec<RejectedOrder>,
     base_risk_ctx: &RiskEvalContext<'_>,
+    mandate: Option<crate::mandate::Mandate>,
     dry_run: bool,
 ) -> Result<OpenOrderReconciliation, EngineError> {
     if open_orders.is_empty() || approved_orders.is_empty() {
@@ -6121,12 +6127,13 @@ async fn reconcile_open_orders(
             instrument_inverse_flags: base_risk_ctx.instrument_inverse_flags,
             ground_truth_unavailable: base_risk_ctx.ground_truth_unavailable,
         };
-        let re_eval = evaluate_order_batch_with_context(
+        let re_eval = evaluate_for_mandate(
             risk_policy,
             pre_snapshot,
             spot_prices,
             surviving_candidates,
             &refreshed_ctx,
+            mandate,
         );
         rejected_orders.extend(re_eval.rejected);
         re_eval.approved
@@ -9434,6 +9441,7 @@ mod tests {
             approved_orders,
             &mut rejected_orders,
             &risk_ctx,
+            None,
             false,
         )
         .await
@@ -9580,6 +9588,7 @@ mod tests {
                 vec![addon_buy.clone()],
                 &mut rejected,
                 &risk_ctx,
+                None,
                 false,
             )
             .await

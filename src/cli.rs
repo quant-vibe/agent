@@ -16,7 +16,7 @@ use crate::engine::{
 use crate::exit_manager::{
     spawn_callback_listener, spawn_exit_monitor_task, FillCallbackHandlerContext,
 };
-use crate::mcp_server::run_stdio_server;
+use crate::mcp_server::run_scoped_server;
 use crate::permission::{
     classify_policy_diff, compute_sliding_window_totals, PermissionPolicyConfig, PolicyDiffKind,
     VelocityLedger,
@@ -75,6 +75,8 @@ pub enum Commands {
     Policy(PolicyArgs),
     /// Strictly causal historical replay using real QuantVibe API bars/market-cycle and real LLM adapters
     Replay(crate::replay::ReplayArgs),
+    /// Compare aligned offline trader returns with SPY total returns at normal and doubled costs
+    Benchmark(crate::benchmark::BenchmarkArgs),
     /// Generate personalized portfolio (Layer 1) and crowdsourced ticker (Layer 2) reports
     Report(crate::crowdsource_report::ReportArgs),
 }
@@ -369,6 +371,7 @@ pub async fn dispatch(cli: Cli) -> Result<()> {
         Commands::KillSwitch(args) => handle_kill_switch(args),
         Commands::Policy(args) => handle_policy(args),
         Commands::Replay(args) => crate::replay::handle_replay(args).await,
+        Commands::Benchmark(args) => crate::benchmark::handle_benchmark(args),
         Commands::Report(args) => crate::crowdsource_report::handle_report(args).await,
     }
 }
@@ -1375,7 +1378,8 @@ async fn handle_mcp_serve(args: McpServeArgs) -> Result<()> {
     let (cfg, _) = load_effective_config(args.config.as_deref())?;
     let qv_key = resolve_secret_or_env(SecretKeyName::QuantvibeApiKey);
     let client = QuantVibeClient::from_config(&cfg, qv_key)?;
-    run_stdio_server(&client).await?;
+    let slug = crate::mandate::Mandate::configured_slug(&cfg)?;
+    run_scoped_server(&client, crate::mandate::Mandate::from_slug(&slug)).await?;
     Ok(())
 }
 

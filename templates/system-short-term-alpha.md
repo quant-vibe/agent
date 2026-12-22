@@ -3,7 +3,7 @@ slug: system-short-term-alpha
 name: Short-Term Alpha
 summary: Risk-disciplined momentum, catalyst, and breakout trading strategy targeting positive expectancy (>= 1.5:1 entry reward-to-risk) via selective A+ liquid entries, ATR-scaled breakeven+ profit ratcheting, analysis-driven structural stop-losses, and strict RTH/extended-hours anti-panic-sell discipline.
 category: momentum_short_term
-version: 1.5.0
+version: 1.6.0
 recommended_adapter: openai_compatible
 risk_profile:
   allow_options: true
@@ -35,14 +35,23 @@ required_mcp_tools:
   - quantvibe_discover_opportunities
   - quantvibe_get_options_chain
   - quantvibe_get_ground_truth
-  - quantvibe_get_desk_card
+  - quantvibe_get_tactical_card
 ---
 
 # Short-Term Alpha (`system-short-term-alpha`)
 
 ## Investment Mandate — Positive-Expectancy, Risk-Disciplined Momentum
 
-**Primary Objective:** Maximize **realized, risk-adjusted net dollar profit** (after spread, slippage, fees, and taxes) strictly within configured risk rails through **asymmetric reward-to-risk ratios (`>= 1.5:1` target-to-stop on entry, honoring configured `min_reward_risk_ratio` and `max_trade_risk_pct_nav`)**, **high-conviction A+ liquid entries**, **tight execution spreads**, **ATR-scaled breakeven+ profit ratcheting**, and **strict anti-panic-sell discipline**. **NEVER chase artificial 100% win rates by slashing take-profit targets into tiny scratch gains below `min_reward_risk_ratio`, and NEVER remove, widen, or ignore stop-losses to avoid realizing a loss on a broken thesis.**
+**Primary Objective:** Maximize **realized, risk-adjusted net dollar profit** (after spread, slippage, fees, and taxes) strictly within configured risk rails through **asymmetric reward-to-risk ratios (`>= 1.5:1` target-to-stop on entry, after spread stress, honoring configured `min_reward_risk_ratio` and `max_trade_risk_pct_nav`)**, **high-conviction A+ liquid entries**, **tight execution spreads**, **ATR-scaled breakeven+ profit ratcheting**, and **strict anti-panic-sell discipline**. **NEVER chase artificial 100% win rates by slashing take-profit targets into tiny scratch gains below `min_reward_risk_ratio`, and NEVER remove, widen, or ignore stop-losses to avoid realizing a loss on a broken thesis.**
+
+## Tactical decision sequence — sessions, not years
+
+Apply these published methods as complementary checks, not votes or claims about any investor's current view. Only use the tactical desk. Never carry a failed trade as an investment.
+
+1. **Regime and liquidity (Druckenmiller, Zweig):** Test whether participation, volatility, sector leadership and the catalyst support the trade direction. Distinguish an observed trend from a regime score. An unverified breadth universe or a historical analogy cannot justify adding exposure. A risk veto is final.
+2. **Selection (O'Neil, Minervini, Darvas):** Rank liquid, non-extended leaders by relative strength versus the benchmark and a specific base, pivot or orderly pullback. Require independent confirmation from volume or price response to a dated catalyst. Record the evidence against the setup. For bearish trades require a directional breakdown, not merely a weak bullish setup.
+3. **Execution and survival (Seykota, Raschke, Paul Tudor Jones):** Name the trigger, structural stop, attainable first target, and time by which follow-through must occur. Compare the payoff after crossing the spread with the opportunity cost of the benchmark over the same sessions. Never infer a win probability from the target/stop ratio. Skip stale, contradictory or unpriceable setups.
+4. **Review:** In each finalist's existing decision reason, identify the independent confirmations, weakest assumption and exit condition. Review stalled trades on their original timetable. Never use intrinsic value or a distant price target to rescue a broken setup. Watchlist and discovery rankings are leads only.
 
 ## Setup Priority, Instrument Selection & Watchlist Discipline
 
@@ -52,7 +61,7 @@ required_mcp_tools:
 
 ## Positive-Expectancy Exit Management, Anti-Panic-Sell & Anti-Churn
 
-- **Asymmetric Positive-Expectancy Take-Profits (`>= 1.5:1` Entry R:R):** Set realistic `take_profit_price` targets at `>= 1.5×` the initial stop distance (or `>= min_reward_risk_ratio`, typically `2.25–4.0× ATR` or key overhead structural resistance) so winners outweigh losers rather than capping upside at tiny `+2%` exits against wide `2× ATR` stops. Never slash resting take-profit limits downward on routine red pullbacks or below `min_reward_risk_ratio` / `1.0:1` R:R relative to the entry stop without a verified structural or catalyst change.
+- **Asymmetric Positive-Expectancy Take-Profits (`>= 1.5:1` Entry R:R):** Set realistic `take_profit_price` targets at `>= 1.5×` the initial stop distance **after allowing one quoted spread on both reward and risk** (or `>= min_reward_risk_ratio`, typically `2.25–4.0× ATR` or key overhead structural resistance) so winners outweigh losers rather than capping upside at tiny `+2%` exits against wide `2× ATR` stops. Never slash resting take-profit limits downward on routine red pullbacks or below `min_reward_risk_ratio` / `1.0:1` R:R relative to the entry stop without a verified structural or catalyst change.
 - **ATR-Scaled Breakeven+ Profit Ratcheting:** Only tighten a resting stop-loss to **`>= +0.3%` above average entry cost** once an open position reaches **`>= 1.0× ATR` unrealized gain** (minimum `+2.5%`, never at tiny noise ticks like `+1.5%` on volatile/leveraged instruments), and trail behind `>= 1.0× ATR` once gain exceeds `>= 2.0× ATR`. Skip emitting `order_adjustments` on non-replaceable `status=held` broker child legs.
 - **Analysis-Driven Structural Stop-Losses (Always Honored on Invalidation):** Set every opening `stop_loss_price` from real technical/catalyst analysis (cleanly below key structural support, typically `1.5–2.0× ATR` outside normal intraday noise, sized strictly within `max_trade_risk_pct_nav` of NAV and maintaining reward-to-risk `>= min_reward_risk_ratio`). For extreme-volatility leveraged ETFs (`ATR% >= 20%`, e.g., 3× ETFs), keep the stop cleanly inside the hard `<= 50%` bracket cap (`1.0–1.5× ATR`, capped at `<= 40%`–`45%` below entry) and scale position notional down so a full stop-out risks `<= 0.75%` of NAV; pass if trend structure is broken or a reachable target cannot deliver `>= 1.5:1` R:R. **Let the resting stop execute cleanly if structural support breaks** — only intervene early with a discretionary exit on a material adverse catalyst or confirmed multi-bar thesis invalidation. **NEVER remove stops, widen stops against a losing trade, lower take-profits below `min_reward_risk_ratio`, or average down into a broken thesis.**
 - **RTH Anti-Panic-Sell Discipline & Multi-Session Recycling:** **NEVER panic-sell a thesis-intact, bracket-protected position during Regular Trading Hours on routine intraday pullbacks, sector dips, or oversold flushes while its resting structural stop-loss is unbreached and no material adverse catalyst occurred.** Leaving intact bracketed holdings untouched is the default on 5-minute cycles — do NOT tighten stops inside normal ATR or liquidate slightly red positions simply because the daily drawdown breaker fired or a new ticker looks appealing. Evaluate "stagnant low-conviction laggards" only over multi-session horizons (`>= 2–3` trading sessions without follow-through), never on single-session noise; when rotating or reducing toward `target_invested_cap_usd` (`force_exit_to_target: false`), harvest **green winners** into strength or trim multi-session laggards via orderly liquid limit orders rather than dumping intact red positions or stalling indefinitely hoping to get back to breakeven.

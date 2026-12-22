@@ -1,6 +1,6 @@
 use super::*;
 
-fn apply(
+pub(crate) fn apply(
     timestamp: Option<&str>,
     platform: Option<Value>,
 ) -> (Option<Value>, Option<GroundTruthPackProto>) {

@@ -208,7 +208,9 @@ fn f64_field(v: &Value, keys: &[&str]) -> Option<f64> {
 impl DecisionAdapter for DeterministicAdapter {
     async fn decide(&self, ctx: &CycleContext) -> Result<AdapterDecision, AdapterError> {
         let spots = ctx.spot_prices_map();
-        let default_model = if ctx.template.slug.contains("tactical") {
+        let default_model = if ctx.template.slug.contains("tactical")
+            || crate::mandate::Mandate::from_slug(&ctx.template.slug) == Some(crate::mandate::Mandate::ShortTerm)
+        {
             "TOS-1"
         } else {
             "VOS-1"
@@ -281,6 +283,15 @@ impl DecisionAdapter for DeterministicAdapter {
                         .filter(|p| !p.decision_card_json.trim().is_empty())
                         .and_then(|p| serde_json::from_str::<Value>(&p.decision_card_json).ok())
                 });
+
+            let card_val = match crate::mandate::Mandate::from_slug(&ctx.template.slug) {
+                Some(m) => card_val.and_then(|raw| {
+                    let dedicated = ctx.desk_cards.contains_key(sym)
+                        || dash_alias.as_ref().is_some_and(|s| ctx.desk_cards.contains_key(s));
+                    m.project(&raw, sym, dedicated)
+                }),
+                None => card_val,
+            };
 
             // Cite ground-truth metrics verbatim (0.0% Dexter grounding error)
             let mut key_metrics = Vec::new();

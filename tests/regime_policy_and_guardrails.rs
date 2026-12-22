@@ -1455,7 +1455,13 @@ async fn market_cycle_fetch_ground_truth_503_blocking_and_template_version_pinni
     });
     let adapter_bypass = ScriptedTestAdapter {
         decision: AdapterDecision {
-            orders: vec![make_eq_buy("open-nvda-bypass", "NVDA", "5", "100")],
+            orders: vec![OrderIntent {
+                take_profit_price: Some(fd("115")),
+                stop_loss_price: Some(fd("95")),
+                order_class: Some(OrderClass::Bracket),
+                time_in_force: Some("gtc".into()),
+                ..make_eq_buy("open-nvda-bypass", "NVDA", "5", "100")
+            }],
             order_adjustments: vec![],
             run_analysis: AutoTradeRunAnalysisProto::default(),
             cited_metrics: BTreeMap::from([("NVDA.spot_price".into(), 100.0)]),
@@ -2153,7 +2159,7 @@ async fn approval_queue_hydrates_option_iv_delta_regime_and_ground_truth() {
         "3.00",
         Some(PositionIntentKind::BuyToOpen),
     );
-    ord_ok.take_profit_price = Some(fd("4.50"));
+    ord_ok.take_profit_price = Some(fd("5.10"));
     ord_ok.stop_loss_price = Some(fd("2.00"));
     let rec_ok = queue
         .enqueue("appr-guard-agent", ExecutionEnv::Paper, ord_ok, fd("3.00"), fd("300"), vec![], "ok iv".into(), 600, now)
@@ -2421,7 +2427,7 @@ async fn live_approval_queue_resolves_live_policy_and_enforces_inverse_etf_only(
     let mut inv_buy = make_eq_buy("live-appr-inv", "SINV", "20", "50");
     inv_buy.order_class = Some(OrderClass::Bracket);
     inv_buy.time_in_force = Some("gtc".into());
-    inv_buy.take_profit_price = Some(fd("56"));
+    inv_buy.take_profit_price = Some(fd("57"));
     inv_buy.stop_loss_price = Some(fd("46"));
     let rec_inv = queue
         .enqueue("live-appr-agent", ExecutionEnv::Live, inv_buy, fd("50"), fd("1000"), vec![], "live inverse".into(), 600, now)

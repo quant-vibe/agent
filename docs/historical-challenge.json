@@ -1,0 +1,22 @@
+{
+  "classification": "retrospective_research_only",
+  "tactical": {
+    "core": ["SPY", "VTV"],
+    "pairs": [["SMH", "XLP"], ["QQQ", "XLV"], ["XLK", "XLU"]],
+    "passive": ["SPY", "VTV", "QQQ", "SMH", "XLP"],
+    "buffer_rank": 6,
+    "slow_sessions": 63,
+    "trend_sessions": 200,
+    "fast_sessions": 20
+  },
+  "ownership": {
+    "L3": {"SPY": 0.30, "QQQ": 0.20, "SMH": 0.10, "VTV": 0.20, "XLP": 0.20},
+    "L4": {"SPY": 0.25, "QQQ": 0.20, "SMH": 0.15, "VTV": 0.20, "XLP": 0.10, "XLV": 0.10}
+  },
+  "attribution_sleeve": "SMH",
+  "subperiod_opens": ["2017-01-03", "2020-01-02", "2023-01-03", "2026-12-17"],
+  "extra_cost_bps_per_side": 50,
+  "activity_windows": [5, 21, 63, 252, 756],
+  "earlier_trials": 7,
+  "new_trials": 5
+}

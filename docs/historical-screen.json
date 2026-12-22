@@ -1,0 +1,68 @@
+{
+  "classification": "retrospective_components_only",
+  "benchmark": "SPY",
+  "start_open": "2017-01-03",
+  "end_open": "2026-12-17",
+  "later_segment": "2020-01-02",
+  "cost_bps_per_side": [
+    10,
+    20
+  ],
+  "rolling_sessions": [
+    1,
+    5,
+    21,
+    63,
+    252
+  ],
+  "short_term": {
+    "universe": [
+      "XLB",
+      "XLE",
+      "XLF",
+      "XLI",
+      "XLK",
+      "XLP",
+      "XLU",
+      "XLV",
+      "XLY"
+    ],
+    "signal_lookback": 20,
+    "rebalance_every": 5,
+    "slots": 5,
+    "retention_rank": 7,
+    "market_sma": 200
+  },
+  "long_term": {
+    "universe": [
+      "SPY",
+      "QQQ",
+      "VTV",
+      "XLP"
+    ],
+    "rebalance_every": 63,
+    "band": 0.05,
+    "followup_targets": {
+      "SPY": 0.3,
+      "QQQ": 0.3,
+      "VTV": 0.2,
+      "XLP": 0.2
+    }
+  },
+  "paper": {
+    "first_date": "2026-12-07",
+    "last_date": "2026-12-18",
+    "close_tolerance_minutes": 65,
+    "expected_sessions": 10
+  },
+  "unavailable_specification": {
+    "start_open": "2012-01-03",
+    "end_open": "2026-12-18",
+    "long_term_universe": [
+      "SPY",
+      "VIG",
+      "VTV",
+      "VUG"
+    ]
+  }
+}
