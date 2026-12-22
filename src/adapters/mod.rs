@@ -220,6 +220,9 @@ pub struct CycleContext {
     /// Untrusted news data that triggered this review, separate from price evidence.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub news_review: Vec<crate::news_review::Headline>,
+    /// Read-only review levels and wake reasons, never an execution instruction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_review: Option<crate::price_review::Request>,
     /// Deterministic effective regime guidance derived from `risk_policy.regime_policy` and `market_cycle`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_regime_guidance: Option<EffectiveRegimeGuidance>,
@@ -2574,7 +2577,7 @@ mod tests {
         assert!(!instructions.contains(&ctx.news_review[0].title));
     }
 
-    fn sample_cycle_ctx() -> CycleContext {
+    pub(super) fn sample_cycle_ctx() -> CycleContext {
         let template = get_bundled_template("system-value-core").unwrap();
         let risk_policy =
             RiskPolicy::from_template_and_overrides(&template.risk_profile, &Default::default())
@@ -2629,6 +2632,7 @@ mod tests {
             strategy_pool_items: Vec::new(),
             option_chains: BTreeMap::new(),
             news_review: Vec::new(),
+            price_review: None,
             market_cycle: None,
             effective_regime_guidance: None,
         }
@@ -3295,6 +3299,7 @@ Note an illustrative trailing example:
             strategy_pool_items: Vec::new(),
             option_chains: BTreeMap::new(),
             news_review: Vec::new(),
+            price_review: None,
             market_cycle: None,
             effective_regime_guidance: None,
         };
@@ -3354,3 +3359,9 @@ Note an illustrative trailing example:
         assert!(prompt.contains("target a compact total JSON response under ~1,500 tokens"));
     }
 }
+
+#[cfg(test)]
+mod price_review_tests;
+
+#[cfg(all(test, feature="live-harness-e2e"))]
+mod live_review_tests;

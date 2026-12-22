@@ -1876,6 +1876,30 @@ pub fn spawn_exit_monitor_task(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn only_unprotected_fills_wake_the_daemon_and_repeated_callbacks_coalesce() {
+        let notify = Arc::new(Notify::new());
+        for outcome in [
+            ExitFillOutcome::DuplicateFillIgnored,
+            ExitFillOutcome::ClosingFillRecorded,
+            ExitFillOutcome::AutoExitDisabled,
+            ExitFillOutcome::AlreadyProtected { exit_order_ids: vec!["exit".into()] },
+        ] {
+            notify_priority_review_if_unprotected(Some(&notify), &outcome);
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(10), notify.notified()).await.is_err());
+        let outcome = ExitFillOutcome::AwaitingAiTargetDecision;
+        notify_priority_review_if_unprotected(Some(&notify), &outcome);
+        let (_tx, mut shutdown) = watch::channel(false);
+        let wake = crate::cycle_wake::wait(
+            Duration::from_secs(1800), &notify, &mut shutdown,
+            std::future::pending(), std::future::pending(),
+        );
+        assert!(tokio::time::timeout(Duration::from_secs(1), wake).await.unwrap().is_some());
+        notify_priority_review_if_unprotected(Some(&notify), &outcome);
+        assert!(tokio::time::timeout(Duration::from_millis(10), notify.notified()).await.is_err());
+    }
+
     #[test]
     fn hmac_verification_enforces_signature_and_300s_skew_window() {
         let secret = "shared-gateway-secret-0123456789";

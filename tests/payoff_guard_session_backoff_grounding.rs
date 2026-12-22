@@ -333,6 +333,7 @@ fn adapter_decision_parses_invalidation_reason_alias_and_reduce_only() {
         strategy_pool_items: Vec::new(),
         option_chains: BTreeMap::new(),
         news_review: Vec::new(),
+        price_review: None,
         market_cycle: None,
         effective_regime_guidance: None,
     };

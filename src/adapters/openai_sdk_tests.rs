@@ -639,6 +639,7 @@ async fn openai_adapter_400_fallback_drops_response_format_and_temperature() {
         strategy_pool_items: Vec::new(),
         option_chains: BTreeMap::new(),
         news_review: Vec::new(),
+        price_review: None,
         market_cycle: None,
         effective_regime_guidance: None,
     };

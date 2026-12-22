@@ -342,8 +342,16 @@ pub struct AgentConfig {
     /// Opt-in platform news polling between scheduled decisions (zero disables).
     #[serde(default)]
     pub news_review_poll_seconds: u64,
+    /// Poll for watchlist and market events while the daemon sleeps. Zero disables.
+    #[serde(default)]
+    pub price_review_poll_seconds: u64,
+    /// Optional absolute move since the last cycle, in basis points.
+    #[serde(default)]
+    pub price_review_move_bps: u64,
     #[serde(default)]
     pub news_review_terms: Vec<String>,
+    #[serde(default)]
+    pub news_review_material_only: bool,
     /// Optional daemon cycle interval outside 04:00–20:00 ET / holidays (`0` = disabled, uses `interval_seconds`).
     #[serde(default = "default_closed_interval_seconds")]
     pub closed_interval_seconds: u64,
@@ -568,7 +576,10 @@ impl Default for AgentConfig {
             adapter: AdapterKind::OpenAiCompatible,
             interval_seconds: DEFAULT_INTERVAL_SECONDS,
             news_review_poll_seconds: 0,
+            price_review_poll_seconds: 0,
+            price_review_move_bps: 0,
             news_review_terms: Vec::new(),
+            news_review_material_only: false,
             closed_interval_seconds: DEFAULT_CLOSED_INTERVAL_SECONDS,
             weekend_interval_seconds: DEFAULT_WEEKEND_INTERVAL_SECONDS,
             execution_env: ExecutionEnv::Paper,
@@ -707,6 +718,13 @@ impl AgentConfig {
                 "interval_seconds" => cfg.interval_seconds = value.expect_u64(&key)?,
                 "news_review_poll_seconds" => {
                     cfg.news_review_poll_seconds = value.expect_u64(&key)?
+                }
+                "price_review_poll_seconds" => {
+                    cfg.price_review_poll_seconds = value.expect_u64(&key)?
+                }
+                "price_review_move_bps" => cfg.price_review_move_bps = value.expect_u64(&key)?,
+                "news_review_material_only" => {
+                    cfg.news_review_material_only = value.expect_bool(&key)?
                 }
                 "news_review_terms" => {
                     cfg.news_review_terms
@@ -1451,6 +1469,7 @@ impl AgentConfig {
                 "template_slug cannot be empty".into(),
             ));
         }
+        crate::price_review::validate(self).map_err(ConfigError::Validation)?;
         crate::news_review::validate(self).map_err(ConfigError::Validation)?;
         if self.interval_seconds == 0 {
             return Err(ConfigError::Validation(

@@ -311,6 +311,7 @@ pub(crate) fn build_cycle_context(
         strategy_pool_items: vec![],
         option_chains: BTreeMap::new(),
         news_review: Vec::new(),
+        price_review: None,
         market_cycle: None,
         effective_regime_guidance: None,
     }

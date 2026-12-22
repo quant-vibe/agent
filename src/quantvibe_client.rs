@@ -738,6 +738,14 @@ impl QuantVibeClient {
         Ok(StrategyTemplateProto::from_api_value(raw)?)
     }
 
+    pub(crate) async fn review_relationships(&self, symbols: &[String]) -> Result<Value, QuantVibeClientError> {
+        let request = serde_json::json!({
+            "jsonrpc":"2.0", "id":1, "method":"tools/call",
+            "params":{"name":"get_supply_chain_contagion","arguments":{"symbols":symbols}}
+        });
+        self.post_json("/api/v1/platform/mcp", &request, None, false).await
+    }
+
     pub(crate) async fn latest_news_feed(&self) -> Result<Value, QuantVibeClientError> {
         let request = serde_json::json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",

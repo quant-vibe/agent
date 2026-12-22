@@ -120,6 +120,9 @@ struct ChatCompletionRequest {
 /// plus proactive Stage B permission bounds and any bounded-retry permission feedback (`#333`).
 pub fn build_openai_system_prompt(ctx: &CycleContext) -> String {
     let mut sections = vec![ctx.template.body_markdown.clone()];
+    if ctx.price_review.is_some() {
+        sections.push(crate::price_review::GUIDANCE.to_owned());
+    }
     if !ctx.news_review.is_empty() {
         sections.push(crate::news_review::guidance(&ctx.news_review).to_owned());
     }
@@ -236,6 +239,7 @@ impl DecisionAdapter for OpenAiCompatibleAdapter {
             "risk_policy": ctx.risk_policy,
             "regime_policy": ctx.risk_policy.regime_policy,
             "news_review": ctx.news_review,
+            "price_review": ctx.price_review,
             "market_cycle": ctx.market_cycle,
             "effective_regime_guidance": ctx.effective_regime_guidance,
             "market_session": ctx.market_session,
@@ -415,6 +419,7 @@ mod tests {
             strategy_pool_items: Vec::new(),
             option_chains: BTreeMap::new(),
             news_review: Vec::new(),
+            price_review: None,
             market_cycle: None,
             effective_regime_guidance: None,
         };
@@ -502,6 +507,7 @@ mod tests {
             strategy_pool_items: Vec::new(),
             option_chains,
             news_review: Vec::new(),
+            price_review: None,
             market_cycle: None,
             effective_regime_guidance: None,
         };
@@ -661,6 +667,7 @@ mod tests {
             strategy_pool_items: Vec::new(),
             option_chains: BTreeMap::new(),
             news_review: Vec::new(),
+            price_review: None,
             market_cycle: None,
             effective_regime_guidance: None,
         };
