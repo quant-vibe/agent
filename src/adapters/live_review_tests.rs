@@ -17,7 +17,7 @@ use chrono::Utc;
 use std::{env, future::pending, time::Duration};
 use tokio::sync::{watch, Notify};
 
-fn config() -> (AgentConfig, QuantVibeClient) {
+pub(crate) fn config() -> (AgentConfig, QuantVibeClient) {
     let mut cfg = AgentConfig::parse_txtpb(
         "adapter: \"agent_acp\"\nprice_review_poll_seconds: 15\nnews_review_poll_seconds: 15",
     )
@@ -60,9 +60,15 @@ async fn live_news_poll_wakes_with_a_fresh_matching_headline() {
         .collect();
     assert!(!cfg.news_review_terms.is_empty());
     cfg.news_review_material_only = true;
+    let watched = client
+        .get_agent_watchlist_and_focus(&cfg.agent_id)
+        .await
+        .unwrap()
+        .symbols;
+    assert!(!watched.is_empty());
     let scope = NewsScope::new(
         &cfg,
-        &[],
+        &watched,
         &Default::default(),
         ScheduleMode::Hours23_5,
         true,
