@@ -117,10 +117,19 @@ async fn live_watchlist_quote_poll_confirms_membership_before_wake() {
             .ok()
         })
         .collect();
-    let scope = Baseline::capture(&cfg, &ctx, now)
-        .unwrap()
-        .arm(&rows, ScheduleMode::Hours23_5, true)
-        .expect("fresh watchlist prices");
+    let scope = Baseline::capture(
+        &cfg,
+        &ctx,
+        now,
+        crate::price_review::market_samples(
+            &ctx.quotes,
+            now,
+            ctx.risk_policy.max_quote_age_seconds,
+        ),
+    )
+    .unwrap()
+    .arm(&rows, ScheduleMode::Hours23_5, true)
+    .expect("fresh watchlist prices");
     let source = (client, scope);
     let dir = tempfile::tempdir().unwrap();
     let store = UiOverridesStore::new(dir.path().join("settings.json"));

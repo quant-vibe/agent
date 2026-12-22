@@ -154,5 +154,31 @@
     "news_to_rule": "The news criteria remain unchanged. The lookup now runs while waiting for a poll.",
     "trap_and_tradeoff": "A missing response can still leave indirect disclosures uncovered. No new trade permission follows from a link.",
     "regression": "news_review::relationships::tests::ownership_unavailable_graph_keeps_direct_coverage_and_reports_recovery"
+  },
+  {
+    "id": "tactical-007",
+    "mandate": "short_term",
+    "before_source": "5b7039f8744424440b170b3fdffd32e3e5d602f9d3e600f2a9d084a2b51a3b58",
+    "after_source": "dbd4947ed4f5ebd1acca2cb9dcdeaa778b898fe87ec6e09c87d5adc8ad5aafbc",
+    "theory": "Cross-feed discrepancies are insufficient evidence of a market move.",
+    "algorithm": "Capture the platform quote before broker hydration. Compare same-source observations and require a new baseline on source transitions.",
+    "before": "The price watcher could compare a broker midpoint with a platform trade and repeatedly wake on a source difference.",
+    "after": "Both displaced decision marks leave in-band samples quiet. An exact three percent move still qualifies. There is no paired performance result.",
+    "news_to_rule": "Observed repeated price wakes motivated this change. News selection and timing are unchanged.",
+    "trap_and_tradeoff": "The first usable quote after a source switch establishes a baseline and can miss a genuine gap. Existing permission checks remain in force.",
+    "regression": "adapters::price_review_tests::tactical_relative_moves_use_the_polled_feed_before_broker_hydration"
+  },
+  {
+    "id": "ownership-007",
+    "mandate": "long_term",
+    "before_source": "5b7039f8744424440b170b3fdffd32e3e5d602f9d3e600f2a9d084a2b51a3b58",
+    "after_source": "dbd4947ed4f5ebd1acca2cb9dcdeaa778b898fe87ec6e09c87d5adc8ad5aafbc",
+    "theory": "Repeated requests to close an already reserved position cannot improve execution.",
+    "algorithm": "Use the reconciliation ownership test to explain non-owned order reservations for each decision and retry. Continue evaluating current open orders before submission.",
+    "before": "A decision could propose the same conflicting sale repeatedly because compact open orders did not describe ownership.",
+    "after": "Two external sibling legs reserve one symbol. The restriction clears when the group is tracked or no longer open. No economic improvement has been established.",
+    "news_to_rule": "Observed execution rejections motivated this change. Disclosures still receive normal review.",
+    "trap_and_tradeoff": "Guidance cannot guarantee model compliance. The final independent order check remains necessary if broker state changes.",
+    "regression": "adapters::price_review_tests::ownership_foreign_brackets_reserve_only_their_symbol_across_prompt_paths"
   }
 ]
