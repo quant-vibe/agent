@@ -798,7 +798,8 @@ pub fn capital_productivity_prompt_banner(
     format!(
         "CAPITAL_PRODUCTIVITY_AND_PROFIT_URGENCY (MANDATORY DECISION DISCIPLINE):\n\
          - Bottom-line objective: Maximize realized, risk-adjusted net dollar profit (after spread, slippage, fees, and taxes) strictly inside configured market-session, risk, and execution rails — not passive observation or indefinite re-analysis.\n\
-         - No inertia / earned `HOLD`: Leaving open thesis-intact, bracket-protected holdings untouched is the default whenever their resting structural stop holds and no material adverse catalyst occurred. For NEW deployable-cash entries, `HOLD` / stand-pat (`orders: []`) should be justified by concrete, data-grounded evidence (e.g., current positions dominate alternatives on forward net EV, regime/liquidity degrades edge below hurdle, or active risk/session/Investment Cap rails restrict action) — do NOT \"wait for more confirmation\" on a fresh entry out of hesitation when a qualifying asymmetric positive-EV setup exists.\n\
+         - No inertia / earned `HOLD` & EV-vs-cash hurdle: Leaving open thesis-intact, bracket-protected holdings untouched is the default whenever their resting structural stop holds and no material adverse catalyst occurred. For NEW deployable-cash entries, explicitly compare top candidate forward expected value (`P(win) * upside - P(loss) * downside`) against the `0%` cash hurdle before emitting `orders: []`; `HOLD` / stand-pat must be justified by concrete, data-grounded evidence (e.g., current positions dominate alternatives on forward net EV, regime/liquidity degrades edge below hurdle, or active risk/session/Investment Cap rails restrict action) — do NOT \"wait for more confirmation\" on a fresh entry out of hesitation when a qualifying asymmetric positive-EV setup exists. For constructive uptrend pullbacks near SMA50/20d support with positive net EV, prefer a disciplined **2–4% starter-entry sleeve** over defaulting to `0%`.\n\
+         - Volatility-calibrated opening stops: Anchor opening stop-loss distances at or wider than **`>= 2.5x ATR_14`** (or below 20-day structural support, subject to the 50% hard cap and R:R >= 0.50) so normal intraday/multi-day noise wicks do not prematurely stop out valid breakouts or pullbacks; only use tighter stops when explicitly fading an exhaustion spike.\n\
          {deployment_line}\n\
          - Dead-money recycling & active profit harvesting (RTH & extended-hours anti-panic discipline): NEVER panic-sell an intact, bracket-protected position during routine intraday pullbacks, sector dips, or oversold flushes while its resting structural stop-loss is unbreached and no material thesis-breaking catalyst occurred. Let pre-set stops absorb normal volatility — do NOT tighten stops inside normal ATR or repeatedly lower take-profit limits on red ticks just to lock in a tiny green exit. Trim or scale winners into strength, protect gains with ATR-scaled trailing stops (via brackets or `order_adjustments`), and evaluate \"stagnant low-conviction laggards\" only over multi-session horizons (never on 5-minute intraday noise); exit at a loss only on a structural stop breach, confirmed thesis invalidation, or material adverse catalyst.\n\
          - Safety rails & grounding inviolable: Profit urgency NEVER weakens hard position/sector/options/drawdown caps, `target_invested_cap_usd`, `force_exit_to_target`, PDT (FINRA 4210), opposite-side self-trade guard, covered-call encumbrance, stale-quote/spread guards, kill switches, or Dexter <= 1.0% numerical grounding (zero fabricated quotes or metrics). The IRS 30-day wash-sale rule is advisory only (not a hard block)."
@@ -1171,7 +1172,11 @@ pub fn decision_output_contract_prompt(decision_mode: &str) -> String {
          - `run_analysis.thinking_process`: MUST be a JSON array of step objects \
            `{{\"step\": 1, \"phase\": \"...\", \"title\": \"...\", \"reasoning\": \"...\", \"conclusion\": \"...\"}}` \
            (NEVER a prose string; keep concise: <= 3 terse steps, <= 25 words per `reasoning`/`conclusion`). \
-           When `orders: []` and `order_adjustments: []`, target a compact total JSON response under ~1,500 tokens.\n\
+           When `orders: []` and `order_adjustments: []`, keep both internal reasoning and JSON output terse \
+           (target a compact total JSON response under ~1,500 tokens, avoiding redundant multi-desk restatements).\n\
+         - Strict explicit-null schema hygiene: Always emit every required JSON key explicitly; set unused nullable \
+           fields (e.g. `stop_price`, `take_profit_price`, `stop_loss_price`, `option_type`, `strike`, `expiration`) \
+           to `null` rather than omitting them.\n\
          - `cited_metrics`: JSON object containing ONLY numeric market metrics from the fetched \
            `ground_truth` GroundTruthPacks and pre-hydrated `option_chains` (format `\"{{SYMBOL}}.{{metric}}\"`, \
            e.g. `\"NVDA.spot_price\"`, `\"NVDA.roic_5y_median\"`, or for hydrated options \
@@ -2628,6 +2633,7 @@ mod tests {
     use crate::templates::get_bundled_template;
 
     mod news_mandates;
+    mod prompt_order;
 
     #[test]
     fn mandate_scopes_each_prompt_without_changing_the_verified_snapshot() {

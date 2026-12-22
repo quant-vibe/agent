@@ -5,9 +5,9 @@
     "before_source": "1e051f58d0a8673894771e7507935750492f41786b9a41f435cb0bbd5b3f659e",
     "after_source": "8eee1c56ac5867f6ba4cff4e60f98a1a9a27f2e729257a25efe32c6870109f4e",
     "theory": "Momentum and market microstructure: trading costs erode small edges.",
-    "algorithm": "Tactical evidence only. Require (reward \u2212 spread) / (risk + spread) \u2265 the configured hurdle.",
-    "before": "Gross 1.5\u00d7 could pass; the trader requested a value card.",
-    "after": "At 1.5\u00d7, rejected 528 additional below-hurdle plans on a 9,600-case arithmetic grid. No change at zero spread.",
+    "algorithm": "Tactical evidence only. Require (reward − spread) / (risk + spread) ≥ the configured hurdle.",
+    "before": "Gross 1.5× could pass; the trader requested a value card.",
+    "after": "At 1.5×, rejected 528 additional below-hurdle plans on a 9,600-case arithmetic grid. No change at zero spread.",
     "news_to_rule": "No article drove this fix. A dated catalyst needs independent price or volume confirmation.",
     "trap_and_tradeoff": "Targets that look profitable before costs.",
     "regression": "mandate::tests::tactical_spread_hurdle_is_stricter_than_gross_payoff_on_the_exact_grid"
@@ -31,7 +31,7 @@
     "before_source": "153ae5958123ee0342e9b93e0b317155596825a19ac49f6add83d7c7b0089224",
     "after_source": "2b333015e511c2d6b19deefd10e7b3b98835685dd6987fe6b4b44ea3d3a79ccf",
     "theory": "Momentum and market microstructure: trading costs erode small edges.",
-    "algorithm": "Tactical evidence only. Require (reward \u2212 spread) / (risk + spread) \u2265 the configured hurdle.",
+    "algorithm": "Tactical evidence only. Require (reward − spread) / (risk + spread) ≥ the configured hurdle.",
     "before": "News could trigger a review without a tactical-only decision view.",
     "after": "News remains untrusted data. Tactical evidence and risk policy stay unchanged at all three tested scores.",
     "news_to_rule": "No article was used for tuning. An alert prompts review, not an order.",
@@ -57,7 +57,7 @@
     "before_source": "17762a1fdb631a3d799ae729916b835489cc753833470b6c15efdb99028441c9",
     "after_source": "fb0993b90a0aa70a7a10fc937068d34c41ab9ff928f9b21c3c8d3d19d5d5a9bb",
     "theory": "Momentum and market microstructure: trading costs erode small edges.",
-    "algorithm": "Tactical evidence only. Require (reward \u2212 spread) / (risk + spread) \u2265 the configured hurdle.",
+    "algorithm": "Tactical evidence only. Require (reward − spread) / (risk + spread) ≥ the configured hurdle.",
     "before": "Quote timestamps were checked without the mandate-specific spread hurdle.",
     "after": "The payoff hurdle distinguishes one cent at the boundary. Expired and future books cannot supply a spread.",
     "news_to_rule": "No news-derived signal. Integration with the broker quote freshness rule only.",
@@ -336,5 +336,31 @@
     "news_to_rule": "Live cluster rollout transport errors on proxied long-term-player pods motivated restoring proxy routing; ownership valuation rules are unchanged.",
     "trap_and_tradeoff": "Proxied external requests depend on proxy availability and fail closed on proxy errors.",
     "regression": "crowdsource_report::guard::guard_cuj_tests::build_http_client_honors_https_proxy_for_external_hosts"
+  },
+  {
+    "id": "tactical-prefix-001",
+    "mandate": "short_term",
+    "before_source": "af32f90b5f28da5e336193f72da0bf7210ebf3452bb623e2c01e4397eea472de",
+    "after_source": "1af5eaa0ba7ae0d8f15dd0a1c588f223fe2c2def78659fe924b12d4daa27f8e3",
+    "theory": "A shared response schema may make recurring reviews cheaper without weakening tactical risk checks.",
+    "algorithm": "Place the schema before changing cycle guidance. Keep the tactical spread hurdle. The generic fallback additionally proposes starter sizing and wider stops.",
+    "before": "The output schema followed changing context. Unused fields could be omitted.",
+    "after": "A common prefix extends by the contract length in bytes. Require explicit nulls and compact idle decisions. No measured savings or return advantage.",
+    "news_to_rule": "No news rule changed. Context still treats incoming headlines as untrusted.",
+    "trap_and_tradeoff": "A longer shared prefix can leave different instructions closest to the output. Additional fields can increase usage.",
+    "regression": "adapters::tests::prompt_order::tactical_contract_extends_common_prefix_without_new_sizing"
+  },
+  {
+    "id": "ownership-prefix-001",
+    "mandate": "long_term",
+    "before_source": "af32f90b5f28da5e336193f72da0bf7210ebf3452bb623e2c01e4397eea472de",
+    "after_source": "1af5eaa0ba7ae0d8f15dd0a1c588f223fe2c2def78659fe924b12d4daa27f8e3",
+    "theory": "Sharing the output contract may reduce repeated input while preserving the longer ownership horizon.",
+    "algorithm": "Move the response schema before changing benchmark text and retain the ownership guidance and risk policy.",
+    "before": "Changing benchmark context preceded the response contract.",
+    "after": "The common prefix gains the contract length in bytes. No tactical starter allocation enters the ownership banner. Economic impact remains unknown.",
+    "news_to_rule": "No headline motivated the change. Existing news isolation is retained.",
+    "trap_and_tradeoff": "More compact decisions may omit useful explanations. Actual cache behavior depends on the model service.",
+    "regression": "adapters::tests::prompt_order::ownership_contract_extends_common_prefix_without_new_sizing"
   }
 ]
