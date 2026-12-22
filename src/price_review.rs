@@ -49,6 +49,7 @@ pub(crate) fn validate(cfg: &AgentConfig) -> Result<(), String> {
 
 #[derive(Default)]
 pub(crate) struct Events {
+    pub(crate) wake: crate::review_log::Wake,
     pub news_review: Vec<Headline>,
     pub prices: Vec<Hit>,
 }
@@ -299,6 +300,16 @@ impl Baseline {
         if self.entries.is_empty() {
             return None;
         }
+        for (symbol, entry) in &self.entries {
+            if entry.levels.above.is_some() || entry.levels.below.is_some() {
+                tracing::info!(
+                    symbol = %symbol,
+                    above = ?entry.levels.above.map(|v| v.to_string()),
+                    below = ?entry.levels.below.map(|v| v.to_string()),
+                    "review_level"
+                );
+            }
+        }
         tracing::info!(
             monitored = self.entries.len(),
             thresholds = self
@@ -345,14 +356,21 @@ impl Scope {
         }
     }
     pub(crate) fn hits(&self, quotes: &BTreeMap<String, Value>, now: DateTime<Utc>) -> Vec<Hit> {
+        self.scan(quotes, now).0
+    }
+
+    fn scan(&self, quotes: &BTreeMap<String, Value>, now: DateTime<Utc>) -> (Vec<Hit>, usize) {
         if !self.active(now) {
-            return vec![];
+            return (vec![], 0);
         }
-        self.plan
+        let mut usable = 0;
+        let hits = self
+            .plan
             .entries
             .iter()
             .filter_map(|(symbol, e)| {
                 let sample = observation(symbol, quotes.get(symbol)?, now, self.plan.age)?;
+                usable += 1;
                 let start = e.start?;
                 if sample.at <= start.at || sample.at <= self.plan.captured {
                     return None;
@@ -367,7 +385,8 @@ impl Scope {
                     as_of_utc: sample.at,
                 })
             })
-            .collect()
+            .collect();
+        (hits, usable)
     }
     fn confirm(
         &self,
@@ -391,6 +410,7 @@ impl Scope {
 
 #[derive(Default)]
 pub(crate) struct Watcher {
+    health: crate::review_log::Health,
     last: Option<DateTime<Utc>>,
 }
 
@@ -414,25 +434,44 @@ impl Watcher {
         loop {
             tokio::time::sleep(scope.plan.interval).await;
             if !enabled() {
+                self.health.record("prices", "disabled_or_reconfigured", 0);
                 return std::future::pending().await;
             }
             let now = Utc::now();
-            if !scope.active(now) || !self.ready(now) {
+            if !scope.active(now) {
+                self.health
+                    .record("prices", "outside_session_or_expired", 0);
+                continue;
+            }
+            if !self.ready(now) {
+                self.health.record("prices", "cooldown", 0);
                 continue;
             }
             let Ok(quotes) = fetch_quotes_chunked(client, &symbols).await else {
+                self.health.record("prices", "read_failed", 0);
                 continue;
             };
             scope.establish_missing_baselines(&quotes, Utc::now());
-            let hits = scope.hits(&quotes, Utc::now());
+            let (hits, usable) = scope.scan(&quotes, Utc::now());
             if hits.is_empty() {
+                let state = if usable == 0 {
+                    "no_fresh_quotes"
+                } else if usable < symbols.len() {
+                    "partial_quotes"
+                } else {
+                    "quiet"
+                };
+                self.health.record("prices", state, usable);
                 continue;
             }
             // Recheck platform membership only for a prospective wake. Never trust a removed pin.
             let remote: BTreeSet<_> = if hits.iter().any(|hit| scope.needs_watchlist(hit)) {
-                client
-                    .get_agent_watchlist_and_focus(&cfg.agent_id)
-                    .await
+                let membership = client.get_agent_watchlist_and_focus(&cfg.agent_id).await;
+                if membership.is_err() {
+                    self.health
+                        .record("prices", "membership_read_failed", hits.len());
+                }
+                membership
                     .ok()
                     .into_iter()
                     .flat_map(|w| w.symbols)
@@ -445,8 +484,14 @@ impl Watcher {
                 return std::future::pending().await;
             }
             let now = Utc::now();
+            let candidates = hits.len();
             let hits = scope.confirm(&quotes, now, &remote);
+            if hits.len() < candidates {
+                self.health
+                    .record("prices", "stale_or_unconfirmed", candidates - hits.len());
+            }
             if !hits.is_empty() {
+                self.health.record("prices", "triggered", hits.len());
                 self.last = Some(now);
                 for h in &hits {
                     tracing::info!(symbol=%h.symbol, reason=?h.reason, level=?h.level, price=%h.observed, "fresh quote triggered early review");
@@ -600,7 +645,8 @@ mod tests {
         assert!(!scope.active(time("2026-12-21T21:30:00Z")));
         assert!(!scope.active(time("2026-12-22T15:00:00Z")));
         assert!(scope.hits(&quotes, now).is_empty());
-        let hits = scope.hits(&quotes, later);
+        let (hits, usable) = scope.scan(&quotes, later);
+        assert_eq!(usable, quotes.len());
         assert_eq!(hits.len(), 2);
         assert!(scope.needs_watchlist(&hits[0]));
         assert!(!scope.needs_watchlist(&hits[1]));

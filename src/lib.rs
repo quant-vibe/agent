@@ -25,6 +25,7 @@ pub mod price_review;
 pub mod quantvibe_client;
 pub mod regime_policy;
 pub mod replay;
+mod review_log;
 pub mod risk;
 pub mod secrets;
 pub mod state;

@@ -1194,6 +1194,8 @@ async fn run_daemon_loop(
         let mut news_source = None;
         let mut price_source = None;
         let events = std::mem::take(&mut pending);
+        let review = (cfg.news_review_poll_seconds > 0 || cfg.price_review_poll_seconds > 0)
+            .then(|| crate::review_log::Review::start(&events));
         match ready {
             Ok((client, broker, adapter)) => {
                 {
@@ -1211,6 +1213,9 @@ async fn run_daemon_loop(
                 .await
                 {
                     Ok(summary) => {
+                        if let Some(audit) = &review {
+                            audit.finish("completed", Some(&summary.run_id));
+                        }
                         price_source = summary.price_scope.map(|scope| (client.clone(), scope));
                         news_source = summary.news_scope.map(|scope| (client.clone(), scope));
                         if !summary.telemetry_errors.is_empty() {
@@ -1286,6 +1291,9 @@ async fn run_daemon_loop(
                         let stored = control.secret_store.stored_values_for_redaction();
                         let refs: Vec<&str> = stored.iter().map(String::as_str).collect();
                         let scrubbed = redact_secrets(&format!("{err:#}"), &refs);
+                        if let Some(audit) = &review {
+                            audit.finish("cycle_failed", None);
+                        }
                         tracing::error!(error = %scrubbed, "daemon cycle failed; will retry after interval");
                         crate::notify::notify_cycle_failure(&cfg, &scrubbed).await;
                         let mut rt = control.runtime_status.write().await;
@@ -1298,6 +1306,9 @@ async fn run_daemon_loop(
                 let stored = control.secret_store.stored_values_for_redaction();
                 let refs: Vec<&str> = stored.iter().map(String::as_str).collect();
                 let scrubbed = redact_secrets(&format!("{err:#}"), &refs);
+                if let Some(audit) = &review {
+                    audit.finish("configuration_failed", None);
+                }
                 tracing::warn!(
                     error = %scrubbed,
                     "agent awaiting valid credentials/configuration via local Web UI"
@@ -1327,6 +1338,11 @@ async fn run_daemon_loop(
 
         let sleep_dur =
             crate::cycle_guards::compute_session_aware_sleep_duration(&cfg, Utc::now());
+        if review.is_some() {
+            tracing::info!(fallback_seconds = sleep_dur.as_secs(), news_armed = news_source.is_some(),
+                prices_armed = price_source.is_some(), news_seconds = cfg.news_review_poll_seconds,
+                quote_seconds = cfg.price_review_poll_seconds, move_bps = cfg.price_review_move_bps, "review_wait");
+        }
         let Some(events) = crate::cycle_wake::wait(
             sleep_dur,
             &control.run_now_notify,

@@ -1768,7 +1768,7 @@ pub(crate) async fn run_cycle_with_events(
     opts: CycleOptions,
     events: crate::price_review::Events,
 ) -> Result<CycleSummary, EngineError> {
-    let crate::price_review::Events { mut news_review, prices } = events;
+    let crate::price_review::Events { mut news_review, prices, .. } = events;
     let run_id = format!("run-{}", Uuid::new_v4());
     let started_at_utc = Utc::now().to_rfc3339();
     let agent_prefix = agent_order_id_prefix(&config.agent_id);

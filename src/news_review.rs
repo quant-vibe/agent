@@ -293,6 +293,7 @@ fn macro_event(title: &str) -> bool {
 
 #[derive(Default)]
 pub(crate) struct Watcher {
+    health: crate::review_log::Health,
     seen: HashMap<String, DateTime<Utc>>,
     last_trigger: Option<DateTime<Utc>>,
 }
@@ -383,10 +384,16 @@ impl Watcher {
         loop {
             tokio::time::sleep(scope.interval).await;
             let now = Utc::now();
-            if !scope.active(now) || self.last_trigger.is_some_and(|t| now - t < COOLDOWN) {
+            if !scope.active(now) {
+                self.health.record("news", "outside_session", 0);
+                continue;
+            }
+            if self.last_trigger.is_some_and(|t| now - t < COOLDOWN) {
+                self.health.record("news", "cooldown", 0);
                 continue;
             }
             if !crate::cycle_wake::enabled(cfg, store, revision) {
+                self.health.record("news", "disabled_or_reconfigured", 0);
                 return std::future::pending().await;
             }
             if lookup {
@@ -406,6 +413,7 @@ impl Watcher {
                     {
                         scope.include_relationships(&doc);
                     } else {
+                        self.health.record("news", "relationships_unavailable", 0);
                         break;
                     }
                 }
@@ -414,13 +422,23 @@ impl Watcher {
             if !crate::cycle_wake::enabled(cfg, store, revision) {
                 return std::future::pending().await;
             }
-            let Some(batch) = response
-                .ok()
-                .and_then(|r| self.select(&scope, &r, Utc::now()))
-            else {
-                tracing::warn!("news review feed unavailable or stale; retrying at next poll");
+            let Ok(response) = response else {
+                self.health.record("news", "read_failed", 0);
                 continue;
             };
+            let Some(batch) = self.select(&scope, &response, Utc::now()) else {
+                self.health.record("news", "stale_or_invalid", 0);
+                continue;
+            };
+            self.health.record(
+                "news",
+                if batch.is_empty() {
+                    "no_new_match"
+                } else {
+                    "triggered"
+                },
+                batch.len(),
+            );
             if !batch.is_empty() {
                 tracing::info!(headlines = batch.len(), "fresh news triggered early review");
                 return batch;

@@ -102,5 +102,31 @@
     "news_to_rule": "No individual headline motivated these changes. Direct public supplier or customer links can qualify a material disclosure.",
     "trap_and_tradeoff": "Narrow filtering misses some indirect news. Broad filtering consumes attention and can induce churn.",
     "regression": "adapters::price_review_tests::ownership_alerts_reach_the_decision_without_expanding_trade_eligibility"
+  },
+  {
+    "id": "tactical-005",
+    "mandate": "short_term",
+    "before_source": "fb0993b90a0aa70a7a10fc937068d34c41ab9ff928f9b21c3c8d3d19d5d5a9bb",
+    "after_source": "7e0bf7f76fa79f1c9306b72d5b6294c71b20d9daf42dd678b398e0d2ad2cc2ae",
+    "theory": "An explicit price boundary can focus attention between scheduled decisions. A wake alone does not imply an entry.",
+    "algorithm": "Poll for material news and timely quotes. Check directional watch levels and configured moves. Correlate the reason and observation with a single review outcome.",
+    "before": "A scheduled decision has no trace linking an intervening price hit to the resulting cycle.",
+    "after": "The price wake and its outcome share one review identifier. The parser and scheduler exercise gaps and exact touches without creating an order. Economic effects remain unproven.",
+    "news_to_rule": "No individual article prompted this change. Use issuer relevance and materiality to limit interruptions.",
+    "trap_and_tradeoff": "Polling may miss brief crossings. More decisions may increase turnover and usage. Repeated status messages are coalesced.",
+    "regression": "review_log::tests::tactical_wake_preserves_observation_and_links_outcome"
+  },
+  {
+    "id": "ownership-005",
+    "mandate": "long_term",
+    "before_source": "fb0993b90a0aa70a7a10fc937068d34c41ab9ff928f9b21c3c8d3d19d5d5a9bb",
+    "after_source": "7e0bf7f76fa79f1c9306b72d5b6294c71b20d9daf42dd678b398e0d2ad2cc2ae",
+    "theory": "A material disclosure may warrant an early thesis review while routine coverage can wait.",
+    "algorithm": "Filter recent direct, linked and macro events. Log a headline fingerprint, age and cycle result. Retain the ownership mandate and optional price alerts.",
+    "before": "There was no durable link from a qualifying headline to a failed or completed cycle.",
+    "after": "A news wake produces a traceable fingerprint and a single outcome even if the title contains line breaks. No performance improvement has been demonstrated.",
+    "news_to_rule": "No individual article prompted this change. Record the timing of relevant disclosures without exposing source text.",
+    "trap_and_tradeoff": "A digest cannot reconstruct the original article. Relevant disclosures may be missed and extra reviews can lead to churn.",
+    "regression": "review_log::tests::ownership_news_fingerprint_excludes_untrusted_text"
   }
 ]

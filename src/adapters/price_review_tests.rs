@@ -54,6 +54,13 @@ async fn decision_levels_drive_one_review_and_never_create_orders() {
         .await
         .unwrap();
         assert!(wake.news_review.is_empty());
+        assert_eq!(wake.wake, crate::review_log::Wake::Price);
+        let logs = crate::review_log::tests::capture(|| {
+            crate::review_log::Review::start(&wake).finish("completed", Some("run-price"));
+        });
+        assert!(logs.contains("review_price") && logs.contains(&format!("reason={reason:?}")));
+        assert!(logs.contains("symbol=BRK.B") && logs.contains("baseline=100"));
+        assert!(logs.contains("run-price"));
         let hits = wake.prices;
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].reason, reason);

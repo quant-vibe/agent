@@ -1,5 +1,6 @@
 //! The daemon admits one wake per sleep. Dropping the remaining futures cancels
 //! in-flight reads before a new cycle can run.
+use crate::review_log::Wake;
 use crate::{
     config::AgentConfig,
     engine::is_kill_switch_active,
@@ -27,10 +28,10 @@ pub(crate) async fn wait(
     tokio::select! {
         biased;
         _ = shutdown.changed() => None,
-        _ = manual.notified() => Some(Events::default()),
-        hits = prices => Some(Events { prices:hits, ..Default::default() }),
-        items = news => Some(Events { news_review:items, ..Default::default() }),
-        _ = tokio::time::sleep(schedule) => Some(Events::default()),
+        _ = manual.notified() => Some(Events { wake:Wake::Manual, ..Default::default() }),
+        hits = prices => Some(Events { wake:Wake::Price, prices:hits, ..Default::default() }),
+        items = news => Some(Events { wake:Wake::News, news_review:items, ..Default::default() }),
+        _ = tokio::time::sleep(schedule) => Some(Events { wake:Wake::Timer, ..Default::default() }),
     }
 }
 
@@ -57,6 +58,7 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
+        assert_eq!(fallback.wake, Wake::Timer);
         assert!(fallback.news_review.is_empty() && fallback.prices.is_empty());
         run.notify_one();
         let wake = tokio::time::timeout(
@@ -72,6 +74,7 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
+        assert_eq!(wake.wake, Wake::Manual);
         assert!(wake.news_review.is_empty() && wake.prices.is_empty());
         run.notify_one();
         tx.send(true).unwrap();
