@@ -3364,4 +3364,4 @@ Note an illustrative trailing example:
 mod price_review_tests;
 
 #[cfg(all(test, feature="live-harness-e2e"))]
-mod live_review_tests;
+pub(crate) mod live_review_tests;

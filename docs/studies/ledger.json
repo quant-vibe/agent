@@ -180,5 +180,31 @@
     "news_to_rule": "Observed execution rejections motivated this change. Disclosures still receive normal review.",
     "trap_and_tradeoff": "Guidance cannot guarantee model compliance. The final independent order check remains necessary if broker state changes.",
     "regression": "adapters::price_review_tests::ownership_foreign_brackets_reserve_only_their_symbol_across_prompt_paths"
+  },
+  {
+    "id": "tactical-008",
+    "mandate": "short_term",
+    "before_source": "dbd4947ed4f5ebd1acca2cb9dcdeaa778b898fe87ec6e09c87d5adc8ad5aafbc",
+    "after_source": "698382d30c264c6d6ef5a342f206ff9a0297f78f531d468622f76e31a6a88f01",
+    "theory": "Bound the work in each optional relationship request while preserving direct polling.",
+    "algorithm": "Split the sorted, unique issuer list into sequential groups of up to five. Carry a pending read across news intervals.",
+    "before": "A single serial read could request 25 symbols and time out before any links were available.",
+    "after": "Up to five symbols travel in each request. A slow lookup still has a transport timeout and leaves direct coverage available. No economic improvement has been established.",
+    "news_to_rule": "Two timeouts during real paper news monitoring motivated the smaller batches. The material news filters remain intact.",
+    "trap_and_tradeoff": "More requests can add overhead, and a slow service can still reduce related news coverage.",
+    "regression": "news_review::relationships::tests::tactical_relationship_reads_fit_small_sequential_batches"
+  },
+  {
+    "id": "ownership-008",
+    "mandate": "long_term",
+    "before_source": "dbd4947ed4f5ebd1acca2cb9dcdeaa778b898fe87ec6e09c87d5adc8ad5aafbc",
+    "after_source": "698382d30c264c6d6ef5a342f206ff9a0297f78f531d468622f76e31a6a88f01",
+    "theory": "Reducing the size of an enrichment request should not truncate the monitored universe.",
+    "algorithm": "Keep all roots in sorted batches and perform no lookup for disabled scopes.",
+    "before": "A timeout could discard the first 25 names and prevent later batches.",
+    "after": "All 26 sorted roots are retained across six requests in the regression case. No paired performance evidence is available.",
+    "news_to_rule": "Observe supplier and customer reports using the same issuer universe and decision rules.",
+    "trap_and_tradeoff": "The added round trips can delay the last names. Direct news polling and final risk checks remain independent.",
+    "regression": "news_review::relationships::tests::ownership_batches_preserve_coverage_without_querying_disabled_scopes"
   }
 ]
