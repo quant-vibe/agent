@@ -27,7 +27,17 @@ async fn decision_levels_drive_one_review_and_never_create_orders() {
     let decision = parse_adapter_decision_json(raw, &ctx, "agent_acp").unwrap();
     assert!(decision.orders.is_empty() && decision.order_adjustments.is_empty());
     let rows = decision.run_analysis.reviewed_investments;
-    let plan = Baseline::capture(&cfg, &ctx, now).unwrap();
+    let plan = Baseline::capture(
+        &cfg,
+        &ctx,
+        now,
+        crate::price_review::market_samples(
+            &ctx.quotes,
+            now,
+            ctx.risk_policy.max_quote_age_seconds,
+        ),
+    )
+    .unwrap();
     let mode = crate::permission::ScheduleMode::Hours23_5;
     assert!(plan.clone().arm(&[], mode, false).is_none());
     assert!(plan
@@ -100,7 +110,17 @@ fn ownership_alerts_reach_the_decision_without_expanding_trade_eligibility() {
         "MSFT".into(),
         serde_json::json!({"source":"broker","price":"100","as_of_utc":now}),
     );
-    let plan = Baseline::capture(&cfg, &ctx, now).unwrap();
+    let plan = Baseline::capture(
+        &cfg,
+        &ctx,
+        now,
+        crate::price_review::market_samples(
+            &ctx.quotes,
+            now,
+            ctx.risk_policy.max_quote_age_seconds,
+        ),
+    )
+    .unwrap();
     let scope = plan
         .arm(&[], crate::permission::ScheduleMode::Hours23_5, false)
         .unwrap();
@@ -123,4 +143,124 @@ fn ownership_alerts_reach_the_decision_without_expanding_trade_eligibility() {
         assert_eq!(view.risk_policy, ctx.risk_policy);
         assert_eq!(view.price_review.as_ref().unwrap().hits[0].observed, value);
     }
+}
+
+#[test]
+fn tactical_relative_moves_use_the_polled_feed_before_broker_hydration() {
+    use crate::price_review::{market_samples, Baseline, Reason, Request};
+    let cfg = crate::config::AgentConfig::parse_txtpb(
+        "adapter: \"agent_acp\"\nprice_review_poll_seconds: 30\nprice_review_move_bps: 300",
+    )
+    .unwrap();
+    let mut ctx = sample_cycle_ctx();
+    let now = "2026-12-22T15:00:00Z"
+        .parse::<chrono::DateTime<chrono::Utc>>()
+        .unwrap();
+    let later = now + chrono::Duration::seconds(30);
+    ctx.price_review = Request::new(&cfg, &["MSFT".into()], vec![], true, now);
+    let batch = |source: &str, price: &str, at: chrono::DateTime<chrono::Utc>| {
+        BTreeMap::from([(
+            "MSFT".into(),
+            serde_json::json!({"source":source,"as_of_utc":at,"price":price}),
+        )])
+    };
+    for broker in ["51.24", "59.16"] {
+        let platform = batch("tape", "54.91", now);
+        let quotes = market_samples(&platform, now, 30);
+        ctx.quotes = batch("broker", broker, now);
+        let scope = Baseline::capture(&cfg, &ctx, now, quotes)
+            .unwrap()
+            .arm(&[], crate::permission::ScheduleMode::Hours23_5, false)
+            .unwrap();
+        for price in ["54.22", "54.91", "55.385"] {
+            assert!(scope.hits(&batch("tape", price, later), later).is_empty());
+        }
+        let hits = scope.hits(&batch("tape", "56.5573", later), later);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].reason, Reason::LargeMove);
+        assert_eq!(hits[0].baseline.to_string(), "54.91");
+        assert!(scope.hits(&batch("other", "60", later), later).is_empty());
+    }
+}
+
+#[test]
+fn ownership_foreign_brackets_reserve_only_their_symbol_across_prompt_paths() {
+    use crate::{
+        config::ExecutionEnv, engine::decision_input, permission::build_permission_prompt_summary,
+        state::AgentRuntimeState,
+    };
+    let mut ctx = sample_cycle_ctx();
+    let state = AgentRuntimeState::default();
+    ctx.permission_summary = Some(build_permission_prompt_summary(
+        None,
+        ExecutionEnv::Live,
+        ctx.account.equity_nav,
+        &Default::default(),
+        false,
+        chrono::Utc::now(),
+    ));
+    let mut order:crate::broker::OpenOrder=serde_json::from_value(serde_json::json!({
+        "broker_order_ref":"limit-leg","client_order_id":"external","symbol":"BRK-B","asset_type":"EQUITY","side":"SELL",
+        "order_type":"LIMIT","quantity":"5","filled_quantity":"0","remaining_quantity":"5","status":"new","order_class":"bracket","parent_order_id":"group"})).unwrap();
+    ctx.open_orders = vec![order.clone()];
+    order.status = "held".into();
+    order.broker_order_ref = "stop-leg".into();
+    order.order_type = crate::risk::OrderType::Stop;
+    ctx.open_orders.push(order);
+    let prefix = "owned-";
+    let log = crate::review_log::tests::capture(|| {
+        let _ = decision_input(&ctx, &state, prefix);
+    });
+    assert!(
+        log.contains("review_reservations")
+            && log.contains("blocked=1")
+            && !log.contains("external")
+    );
+    let input = decision_input(&ctx, &state, prefix);
+    let rule = "Do not propose any order or adjustment for BRK.B";
+    for prompt in [
+        agent_swarm::build_swarm_prompt(&input, "review").unwrap(),
+        codex::build_codex_prompt(&input).unwrap(),
+        openai::build_openai_system_prompt(&input),
+    ] {
+        assert!(prompt.contains(rule));
+    }
+    assert_eq!(input.open_orders, ctx.open_orders);
+    assert_eq!(input.risk_policy, ctx.risk_policy);
+    assert_eq!(
+        input
+            .permission_summary
+            .as_ref()
+            .unwrap()
+            .summary_text
+            .matches(rule)
+            .count(),
+        1
+    );
+    assert!(!ctx
+        .permission_summary
+        .as_ref()
+        .unwrap()
+        .summary_text
+        .contains(rule));
+    let summary = |ctx: &CycleContext| {
+        decision_input(ctx, &state, prefix)
+            .permission_summary
+            .as_ref()
+            .unwrap()
+            .summary_text
+            .clone()
+    };
+    ctx.open_orders[0].client_order_id = "owned-limit".into();
+    assert!(!summary(&ctx).contains(rule));
+    ctx.open_orders[0].client_order_id = "external".into();
+    ctx.open_orders.truncate(1);
+    ctx.open_orders[0].side = crate::risk::OrderSide::Buy;
+    ctx.open_orders[0].order_class = None;
+    assert!(summary(&ctx).contains("Do not propose SELL orders for BRK.B"));
+    ctx.open_orders.clear();
+    assert_eq!(
+        summary(&ctx),
+        ctx.permission_summary.as_ref().unwrap().summary_text
+    );
 }

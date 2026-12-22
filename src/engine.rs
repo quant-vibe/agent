@@ -2303,6 +2303,9 @@ pub(crate) async fn run_cycle_with_events(
     // Hydrate any symbols missing OR carrying stale (`daily_parquet` / > max_quote_age_seconds)
     // platform quotes directly from live broker quotes (quantvibe-trade-gateway / Alpaca)
     // BEFORE prompting the AI adapter so Stage A collars and freshness checks align with live tape.
+    // Preserve the unmodified platform prices read by the between-cycle poller.
+    let review_quotes = (config.price_review_poll_seconds > 0)
+        .then(|| crate::price_review::market_samples(&quotes, Utc::now(), risk_policy.max_quote_age_seconds));
     let pre_position_marks = position_marks_map(&pre_snapshot);
     hydrate_from_broker_quotes(
         broker,
@@ -2566,7 +2569,8 @@ pub(crate) async fn run_cycle_with_events(
     // 4. Invoke configured decision adapter (Turn 0) — skip when session cannot trade
     //    (closed/break or extended-hours with `allow_extended_hours=false`) and off-hours paper
     //    orders are disabled, while completing telemetry & fill sync cleanly.
-    let price_baseline = crate::price_review::Baseline::capture(config, &temp_ctx, Utc::now());
+    let price_baseline = review_quotes.and_then(|samples|
+        crate::price_review::Baseline::capture(config, &temp_ctx, Utc::now(), samples));
     let mut decision = if should_skip_non_tradeable_session_llm(
         active_session,
         risk_policy.allow_extended_hours,
@@ -2580,7 +2584,7 @@ pub(crate) async fn run_cycle_with_events(
         );
         closed_session_stand_pat_decision(active_session)
     } else {
-        adapter.decide(&crate::mandate::decision_view(&temp_ctx)).await?
+        adapter.decide(&decision_input(&temp_ctx, &runtime_state, &agent_prefix)).await?
     };
     let mut tool_calls_count = decision.tool_calls_count;
     let mut web_searches_count = decision.web_searches_count;
@@ -2666,7 +2670,7 @@ pub(crate) async fn run_cycle_with_events(
         retry_ctx.open_orders = eval.open_orders.clone();
         retry_ctx.permission_feedback = adaptable_feedback.clone();
 
-        let mut retry_decision = adapter.decide(&crate::mandate::decision_view(&retry_ctx)).await?;
+        let mut retry_decision = adapter.decide(&decision_input(&retry_ctx, &runtime_state, &agent_prefix)).await?;
         tool_calls_count = tool_calls_count.saturating_add(retry_decision.tool_calls_count);
         web_searches_count = web_searches_count.saturating_add(retry_decision.web_searches_count);
         for name in &retry_decision.tool_names {
@@ -2871,18 +2875,7 @@ pub(crate) async fn run_cycle_with_events(
     // Collect tracked exit & entry order IDs from PendingExitPlans so agent-managed exits
     // (gateway `exit_*` orders and tracked bracket/OCO child legs) participate cleanly in
     // cancel-before-close without being misclassified as foreign manual orders.
-    let mut tracked_exit_order_ids: HashSet<String> = HashSet::new();
-    let mut tracked_entry_order_ids: HashSet<String> = HashSet::new();
-    for plan in runtime_state.pending_exit_plans.values() {
-        if !plan.entry_order_id.trim().is_empty() {
-            tracked_entry_order_ids.insert(plan.entry_order_id.clone());
-        }
-        for eid in &plan.exit_order_ids {
-            if !eid.trim().is_empty() {
-                tracked_exit_order_ids.insert(eid.clone());
-            }
-        }
-    }
+    let (tracked_exit_order_ids, tracked_entry_order_ids) = order_context::tracked(&runtime_state);
 
     // 9. P0-1 & P0-2: Agent-scoped Open-Order Reconciliation (NEVER cancels foreign/manual orders;
     //    verifies terminal status + final_filled_qty on EVERY cancelled order; fails closed on poll error!)
@@ -4850,6 +4843,9 @@ fn is_matching_resting_order(open: &OpenOrder, intent: &OrderIntent) -> bool {
         && optional_price_matches(open.stop_price, intent.stop_price, "0.001")
 }
 
+mod order_context;
+pub(crate) use order_context::decision_input;
+
 fn is_foreign_order_conflict(
     foreign: &OpenOrder,
     intent: &OrderIntent,
@@ -4861,23 +4857,7 @@ fn is_foreign_order_conflict(
         return false;
     }
     // 1. Any opposite-side order, any sell order (held_for_orders), or any protective stop / bracket / OCO / OTO
-    if foreign.side != intent.side || intent.side == OrderSide::Sell || foreign.side == OrderSide::Sell {
-        return true;
-    }
-    if matches!(
-        foreign.order_type,
-        crate::risk::OrderType::Stop | crate::risk::OrderType::StopLimit
-    ) {
-        return true;
-    }
-    if foreign.order_class.as_deref().is_some_and(|cls| {
-        matches!(
-            cls.trim().to_ascii_lowercase().as_str(),
-            "bracket" | "oco" | "oto"
-        )
-    }) {
-        return true;
-    }
+    if order_context::blocks_side(foreign, intent.side) { return true; }
     // 2. Same-side BUY foreign order: check if combined exposure breaches max_single_position_pct
     if snapshot.equity_nav.is_positive() {
         let spot = spot_prices
@@ -5787,23 +5767,7 @@ async fn reconcile_open_orders(
     // Include agent-managed exit orders (`exit_*` client_order_id, tracked PendingExitPlan exit IDs,
     // and bracket child legs parented to tracked agent entries) so cancel-before-close works cleanly
     // while strictly preserving human/manual foreign orders.
-    let mut agent_oco_groups: HashSet<&str> = HashSet::new();
-    let is_direct_agent_owned = |open: &OpenOrder| -> bool {
-        (!agent_order_prefix.is_empty() && open.client_order_id.starts_with(agent_order_prefix))
-            || open.client_order_id.starts_with("exit_")
-            || tracked_exit_order_ids.contains(&open.broker_order_ref)
-            || crate::risk::oco_group_id(open).is_some_and(|gid| {
-                tracked_exit_order_ids.contains(gid) || tracked_entry_order_ids.contains(gid)
-            })
-    };
-    for open in open_orders {
-        if is_direct_agent_owned(open) {
-            if let Some(gid) = crate::risk::oco_group_id(open) {
-                agent_oco_groups.insert(gid);
-            }
-        }
-    }
-
+    let owned = order_context::ownership(open_orders, agent_order_prefix, tracked_exit_order_ids, tracked_entry_order_ids);
     let mut agent_open_by_sym: BTreeMap<String, Vec<&OpenOrder>> = BTreeMap::new();
     let mut foreign_open_by_sym: BTreeMap<String, Vec<&OpenOrder>> = BTreeMap::new();
     for open in open_orders {
@@ -5811,8 +5775,7 @@ async fn reconcile_open_orders(
         if sym.is_empty() {
             continue;
         }
-        let is_agent_owned = is_direct_agent_owned(open)
-            || crate::risk::oco_group_id(open).is_some_and(|gid| agent_oco_groups.contains(gid));
+        let is_agent_owned = owned(open);
         if is_agent_owned {
             agent_open_by_sym.entry(sym).or_default().push(open);
         } else {
@@ -7959,18 +7922,7 @@ async fn cleanup_stale_opening_entry_orders(
     if open_orders.is_empty() {
         return 0;
     }
-    let mut tracked_exit_order_ids: HashSet<String> = HashSet::new();
-    let mut tracked_entry_order_ids: HashSet<String> = HashSet::new();
-    for plan in runtime_state.pending_exit_plans.values() {
-        if !plan.entry_order_id.trim().is_empty() {
-            tracked_entry_order_ids.insert(plan.entry_order_id.clone());
-        }
-        for eid in &plan.exit_order_ids {
-            if !eid.trim().is_empty() {
-                tracked_exit_order_ids.insert(eid.clone());
-            }
-        }
-    }
+    let (tracked_exit_order_ids, mut tracked_entry_order_ids) = order_context::tracked(runtime_state);
     for (ord_id, rec) in &runtime_state.pending_orders {
         if !rec.completed
             && !ord_id.trim().is_empty()

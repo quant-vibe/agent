@@ -116,8 +116,9 @@ impl Request {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Observation {
+#[derive(Debug, Clone)]
+pub(crate) struct Observation {
+    source: String,
     price: Price,
     at: DateTime<Utc>,
 }
@@ -144,7 +145,27 @@ fn observation(symbol: &str, v: &Value, now: DateTime<Utc>, age: i64) -> Option<
         .ok()?;
     let price = extract_quote_price(v)?;
     price.to_decimal_value().ok()?;
-    Some(Observation { price, at })
+    Some(Observation {
+        price,
+        at,
+        source: v["source"].as_str()?.trim().to_ascii_lowercase(),
+    })
+}
+
+// Capture only validated prices. Broker hydration can replace last trades with
+// different book midpoints, which are unsuitable for measuring platform moves.
+pub(crate) fn market_samples(
+    quotes: &BTreeMap<String, Value>,
+    now: DateTime<Utc>,
+    age: u64,
+) -> BTreeMap<String, Observation> {
+    quotes
+        .iter()
+        .filter_map(|(symbol, value)| {
+            observation(symbol, value, now, age.min(MAX_AGE as u64) as i64)
+                .map(|sample| (symbol.clone(), sample))
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Default)]
@@ -189,10 +210,10 @@ impl Levels {
     }
 
     fn check(&self, before: Price, after: Price, bps: u64) -> Option<(Reason, Option<Price>)> {
-        if self.above.is_some_and(|p| after >= p) {
+        if self.above.is_some_and(|p| before < p && after >= p) {
             return Some((Reason::ReviewAbove, self.above));
         }
-        if self.below.is_some_and(|p| after <= p) {
+        if self.below.is_some_and(|p| before > p && after <= p) {
             return Some((Reason::ReviewBelow, self.below));
         }
         let diff = after.scaled_nanos().abs_diff(before.scaled_nanos());
@@ -209,6 +230,7 @@ impl Levels {
 #[derive(Debug, Clone)]
 struct Entry {
     start: Option<Observation>,
+    decision_price: Option<Price>,
     watched: bool,
     local: bool,
     levels: Levels,
@@ -228,6 +250,7 @@ impl Baseline {
         cfg: &AgentConfig,
         ctx: &CycleContext,
         now: DateTime<Utc>,
+        mut samples: BTreeMap<String, Observation>,
     ) -> Option<Self> {
         let request = ctx.price_review.as_ref()?;
         let mut symbols = request.watched.clone();
@@ -249,14 +272,19 @@ impl Baseline {
         let entries = symbols
             .into_iter()
             .filter_map(|symbol| {
-                let start = ctx
+                let decision_price = ctx
                     .quotes
                     .get(&symbol)
-                    .and_then(|q| observation(&symbol, q, now, age));
-                if start.is_none() && bps == 0 {
+                    .and_then(|q| observation(&symbol, q, now, age))
+                    .map(|q| q.price);
+                if decision_price.is_none() && bps == 0 {
                     return None;
                 }
+                let start = samples
+                    .remove(&symbol)
+                    .filter(|p| p.at <= now && now - p.at <= chrono::Duration::seconds(age));
                 let entry = Entry {
+                    decision_price,
                     start,
                     watched: request.watched.contains(&symbol),
                     local: local.contains(&symbol),
@@ -291,8 +319,8 @@ impl Baseline {
                 continue;
             }
             entry.levels = entry
-                .start
-                .and_then(|p| Levels::parse(row, p.price))
+                .decision_price
+                .and_then(|p| Levels::parse(row, p))
                 .unwrap_or_default();
         }
         self.entries
@@ -347,11 +375,19 @@ impl Scope {
         now: DateTime<Utc>,
     ) {
         for (symbol, e) in &mut self.plan.entries {
-            if e.start.is_none() {
-                e.start = quotes
-                    .get(symbol)
-                    .and_then(|q| observation(symbol, q, now, self.plan.age))
-                    .filter(|v| v.at > self.plan.captured);
+            let Some(sample) = quotes
+                .get(symbol)
+                .and_then(|q| observation(symbol, q, now, self.plan.age))
+                .filter(|q| q.at > self.plan.captured)
+            else {
+                continue;
+            };
+            if e.start
+                .as_ref()
+                .is_none_or(|old| old.source != sample.source && old.at < sample.at)
+            {
+                tracing::info!(symbol = %symbol, reason = if e.start.is_some() { "source_changed" } else { "initial" }, "review_anchor");
+                e.start = Some(sample);
             }
         }
     }
@@ -371,8 +407,11 @@ impl Scope {
             .filter_map(|(symbol, e)| {
                 let sample = observation(symbol, quotes.get(symbol)?, now, self.plan.age)?;
                 usable += 1;
-                let start = e.start?;
-                if sample.at <= start.at || sample.at <= self.plan.captured {
+                let start = e.start.as_ref()?;
+                if sample.source != start.source
+                    || sample.at <= start.at
+                    || sample.at <= self.plan.captured
+                {
                     return None;
                 }
                 let (reason, level) = e.levels.check(start.price, sample.price, self.plan.bps)?;
@@ -612,7 +651,9 @@ mod tests {
                 (
                     symbol.to_owned(),
                     Entry {
+                        decision_price: Some(px("100")),
                         start: Some(Observation {
+                            source: "broker".into(),
                             price: px("100"),
                             at: now,
                         }),
@@ -668,6 +709,7 @@ mod tests {
     fn missing_benchmark_quote_arms_only_after_a_fresh_non_triggering_baseline() {
         let now = time("2026-12-21T15:00:00Z");
         let entry = Entry {
+            decision_price: None,
             start: None,
             local: false,
             watched: false,
@@ -698,3 +740,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod integrity_tests;
