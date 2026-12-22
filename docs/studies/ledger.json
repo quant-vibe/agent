@@ -128,5 +128,31 @@
     "news_to_rule": "No individual article prompted this change. Record the timing of relevant disclosures without exposing source text.",
     "trap_and_tradeoff": "A digest cannot reconstruct the original article. Relevant disclosures may be missed and extra reviews can lead to churn.",
     "regression": "review_log::tests::ownership_news_fingerprint_excludes_untrusted_text"
+  },
+  {
+    "id": "tactical-006",
+    "mandate": "short_term",
+    "before_source": "7e0bf7f76fa79f1c9306b72d5b6294c71b20d9daf42dd678b398e0d2ad2cc2ae",
+    "after_source": "5b7039f8744424440b170b3fdffd32e3e5d602f9d3e600f2a9d084a2b51a3b58",
+    "theory": "Slow relationship reads should leave time for direct issuer and market news.",
+    "algorithm": "Use the interval before the next feed read to collect direct relationships. Keep an unfinished request for the following interval under the existing client deadline.",
+    "before": "A three-second graph limit delayed the first news read and discarded slow results.",
+    "after": "A 3.2 second operation can span an earlier deadline and complete once. A cycle wake drops outstanding work. Trading results are unproven.",
+    "news_to_rule": "A timed-out graph request motivated the change. No new catalyst rules were introduced.",
+    "trap_and_tradeoff": "A related story can go unseen while enrichment is pending. Earlier reads can consume a request before a manual wake.",
+    "regression": "news_review::relationships::tests::tactical_news_deadline_preserves_a_slower_read"
+  },
+  {
+    "id": "ownership-006",
+    "mandate": "long_term",
+    "before_source": "7e0bf7f76fa79f1c9306b72d5b6294c71b20d9daf42dd678b398e0d2ad2cc2ae",
+    "after_source": "5b7039f8744424440b170b3fdffd32e3e5d602f9d3e600f2a9d084a2b51a3b58",
+    "theory": "Direct disclosures remain relevant even if optional supplier and customer data is slow or unavailable.",
+    "algorithm": "Preserve direct coverage and add only verified public links. Report response status and link count without raw graph data.",
+    "before": "A slow graph could cancel enrichment with no differentiation between a deadline and unavailable data.",
+    "after": "A missing payload contributes no links. A valid payload adds one verified link in the regression and preserves the direct set. There is no economic evidence for this change.",
+    "news_to_rule": "The news criteria remain unchanged. The lookup now runs while waiting for a poll.",
+    "trap_and_tradeoff": "A missing response can still leave indirect disclosures uncovered. No new trade permission follows from a link.",
+    "regression": "news_review::relationships::tests::ownership_unavailable_graph_keeps_direct_coverage_and_reports_recovery"
   }
 ]

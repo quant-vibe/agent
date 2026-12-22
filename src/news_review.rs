@@ -107,6 +107,8 @@ pub(crate) struct Scope {
     interval: Duration,
 }
 
+mod relationships;
+
 impl Scope {
     pub(crate) fn new(
         cfg: &AgentConfig,
@@ -183,9 +185,11 @@ impl Scope {
             || (breaking && (linked || macro_event(key)))
     }
 
-    fn include_relationships(&mut self, response: &Value) {
-        let Some(data) = payload(response).filter(|v| v["available"] == true) else {
-            return;
+    fn include_relationships(&mut self, response: &Value) -> bool {
+        let Some(data) =
+            payload(response).filter(|v| v["available"] == true && v["exposures"].is_array())
+        else {
+            return false;
         };
         for exposure in data["exposures"].as_array().into_iter().flatten().take(25) {
             if !exposure["symbol"]
@@ -215,6 +219,7 @@ impl Scope {
                 }
             }
         }
+        true
     }
 }
 
@@ -380,9 +385,18 @@ impl Watcher {
             return std::future::pending().await;
         };
         let mut scope = scope.clone();
-        let mut lookup = scope.material_only && !scope.symbols.is_empty();
+        let mut enrichment = relationships::Lookup::new(&scope, client);
         loop {
-            tokio::time::sleep(scope.interval).await;
+            let permitted = || crate::cycle_wake::enabled(cfg, store, revision);
+            let now = Utc::now();
+            if scope.active(now)
+                && self.last_trigger.is_none_or(|t| now - t >= COOLDOWN)
+                && permitted()
+            {
+                enrichment.during_interval(&mut scope, permitted).await;
+            } else {
+                tokio::time::sleep(scope.interval).await;
+            }
             let now = Utc::now();
             if !scope.active(now) {
                 self.health.record("news", "outside_session", 0);
@@ -395,28 +409,6 @@ impl Watcher {
             if !crate::cycle_wake::enabled(cfg, store, revision) {
                 self.health.record("news", "disabled_or_reconfigured", 0);
                 return std::future::pending().await;
-            }
-            if lookup {
-                lookup = false;
-                let mut roots: Vec<_> = scope
-                    .symbols
-                    .iter()
-                    .filter_map(|s| crate::engine::is_candidate_ticker(s))
-                    .collect();
-                roots.sort();
-                for batch in roots.chunks(25) {
-                    if let Ok(Ok(doc)) = tokio::time::timeout(
-                        Duration::from_secs(3),
-                        client.review_relationships(batch),
-                    )
-                    .await
-                    {
-                        scope.include_relationships(&doc);
-                    } else {
-                        self.health.record("news", "relationships_unavailable", 0);
-                        break;
-                    }
-                }
             }
             let response = client.latest_news_feed().await;
             if !crate::cycle_wake::enabled(cfg, store, revision) {
@@ -471,7 +463,7 @@ mod tests {
         .unwrap()
     }
 
-    fn scope() -> Scope {
+    pub(super) fn scope() -> Scope {
         let account = AccountSnapshot {
             positions: vec![PositionSnapshot {
                 symbol: "NVDA270115C00150000".into(),
@@ -506,7 +498,7 @@ mod tests {
             "symbols":[sym], "disturbance_score":0.1})
     }
 
-    fn feed(items: Vec<Value>) -> Value {
+    pub(super) fn feed(items: Vec<Value>) -> Value {
         json!({"jsonrpc":"2.0","id":1,"result":{"isError":false,"structuredContent":{
             "items":items, "feed_age_seconds":10}}})
     }
