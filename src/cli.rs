@@ -1144,7 +1144,8 @@ async fn run_daemon_loop(
 
     let mut last_review_check_at: Option<std::time::Instant> = None;
     let mut news = crate::news_review::Watcher::default();
-    let mut pending_news = Vec::new();
+    let mut price_watcher = crate::price_review::Watcher::default();
+    let mut pending = crate::price_review::Events::default();
 
     loop {
         if *shutdown_rx.borrow() {
@@ -1155,7 +1156,7 @@ async fn run_daemon_loop(
         let (cfg, overrides) = control.effective_config_and_overrides();
 
         if overrides.paused {
-            pending_news.clear();
+            pending = Default::default();
             {
                 let mut rt = control.runtime_status.write().await;
                 rt.state = "paused".to_string();
@@ -1191,24 +1192,26 @@ async fn run_daemon_loop(
         })();
 
         let mut news_source = None;
-        let headlines = std::mem::take(&mut pending_news);
+        let mut price_source = None;
+        let events = std::mem::take(&mut pending);
         match ready {
             Ok((client, broker, adapter)) => {
                 {
                     let mut rt = control.runtime_status.write().await;
                     rt.state = "running_cycle".to_string();
                 }
-                match crate::engine::run_cycle_with_news(
+                match crate::engine::run_cycle_with_events(
                     &cfg,
                     &client,
                     broker.as_ref(),
                     adapter.as_ref(),
                     opts,
-                    headlines,
+                    events,
                 )
                 .await
                 {
                     Ok(summary) => {
+                        price_source = summary.price_scope.map(|scope| (client.clone(), scope));
                         news_source = summary.news_scope.map(|scope| (client.clone(), scope));
                         if !summary.telemetry_errors.is_empty() {
                             tracing::warn!(
@@ -1324,25 +1327,23 @@ async fn run_daemon_loop(
 
         let sleep_dur =
             crate::cycle_guards::compute_session_aware_sleep_duration(&cfg, Utc::now());
-        tokio::select! {
-            _ = tokio::time::sleep(sleep_dur) => {}
-            batch = news.wait(
+        let Some(events) = crate::cycle_wake::wait(
+            sleep_dur,
+            &control.run_now_notify,
+            &mut shutdown_rx,
+            news.wait(
                 news_source.as_ref().map(|(client, scope)| (client, scope)),
                 &control.overrides_store,
                 &overrides.updated_at_utc,
-            ) => {
-                pending_news = batch;
-            }
-            _ = control.run_now_notify.notified() => {
-                tracing::info!("received immediate cycle trigger from local Web UI");
-            }
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    tracing::info!("received shutdown signal; exiting quant-agent daemon cleanly");
-                    break;
-                }
-            }
-        }
+                &cfg,
+            ),
+            price_watcher.wait(
+                price_source.as_ref(), &cfg, &control.overrides_store, &overrides.updated_at_utc,
+            ),
+        ).await else {
+            break;
+        };
+        pending = events;
     }
 
     if let Some(handle) = ui_handle {

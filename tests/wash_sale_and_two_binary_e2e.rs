@@ -424,6 +424,7 @@ fn irs_30_day_wash_sale_policy_block_warn_off_call_equivalence_profit_exempt_and
             strategy_pool_items: vec![],
             option_chains: BTreeMap::new(),
             news_review: Vec::new(),
+            price_review: None,
             market_cycle: None,
             effective_regime_guidance: None,
         };

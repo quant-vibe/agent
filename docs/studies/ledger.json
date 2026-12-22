@@ -76,5 +76,31 @@
     "news_to_rule": "No news-derived signal. Integration with the broker quote freshness rule only.",
     "trap_and_tradeoff": "Mistaking price freshness for evidence of value.",
     "regression": "mandate::tests::fresh_broker_quote_cannot_replace_live_ownership_evidence"
+  },
+  {
+    "id": "tactical-004",
+    "mandate": "short_term",
+    "before_source": "fb0993b90a0aa70a7a10fc937068d34c41ab9ff928f9b21c3c8d3d19d5d5a9bb",
+    "after_source": "0287bc4412ad060360a443f140211c1b31d487d7ba8f126749485952c7d07810",
+    "theory": "A time-sensitive setup may warrant an earlier review. Additional turnover and false alerts can erase any benefit.",
+    "algorithm": "Request a single review on a fresh quote at or beyond a validated watch level. Keep ordinary execution gates.",
+    "before": "The scheduled loop could wake for news but could not arm price levels from the decision.",
+    "after": "Exact touch and gap tests cover both directions. An alert does not create an order. Net return and quota impact remain unmeasured.",
+    "news_to_rule": "No specific article motivated this rule. Only fresh matched headlines or configured terms can shorten the wait in material mode.",
+    "trap_and_tradeoff": "A short excursion between samples may be missed. An unnecessary wake can raise cost.",
+    "regression": "adapters::price_review_tests::decision_levels_drive_one_review_and_never_create_orders"
+  },
+  {
+    "id": "ownership-004",
+    "mandate": "long_term",
+    "before_source": "fb0993b90a0aa70a7a10fc937068d34c41ab9ff928f9b21c3c8d3d19d5d5a9bb",
+    "after_source": "0287bc4412ad060360a443f140211c1b31d487d7ba8f126749485952c7d07810",
+    "theory": "Material disclosures may change an ownership thesis. Price noise alone cannot establish a valuation advantage.",
+    "algorithm": "Filter recent issuer and linked supply-chain events. A configured absolute price move may request a review while preserving the ownership mandate.",
+    "before": "No independent watch price trigger. An unrelated high-scoring headline could wake this desk.",
+    "after": "Across 1,001 prices around a 3% boundary, exact equality qualifies and the ownership view retains its risk policy. No historical gain measured.",
+    "news_to_rule": "No individual headline motivated these changes. Direct public supplier or customer links can qualify a material disclosure.",
+    "trap_and_tradeoff": "Narrow filtering misses some indirect news. Broad filtering consumes attention and can induce churn.",
+    "regression": "adapters::price_review_tests::ownership_alerts_reach_the_decision_without_expanding_trade_eligibility"
   }
 ]

@@ -33,6 +33,16 @@ interval_seconds: 900
 # the latest 50 items. Each trigger runs the usual decision and trading checks.
 # Watchlist, holdings, configured symbols, high-impact stories and optional
 # case-insensitive headline phrases qualify. Additional cycles can use AI quota.
+# With material filtering, watch direct issuers and verified suppliers or customers,
+# configured phrases and breaking macro events. A score alone for an unrelated
+# issuer cannot wake a trader. Reviews cannot override risk gates.
+# news_review_material_only: true
+# An independent watchlist poll uses fresh platform quotes. A normal decision
+# supplies review_above and/or review_below price strings in key_metrics.
+# Each successful cycle replaces the plan. No new levels means no level alerts.
+# Optional absolute move since the decision quote includes positions and benchmark.
+# price_review_poll_seconds: 30            # 15–300 seconds, or 0 (default)
+# price_review_move_bps: 300               # 3%, 0 disables move alerts
 # news_review_poll_seconds: 30             # 15–300 seconds, or 0 (default)
 # news_review_terms: ["export controls", "chief executive"]
 # For 23/5 reviews, set allow_extended_hours and schedule_mode below. With

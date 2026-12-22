@@ -125,6 +125,8 @@ pub struct PermissionAdaptationAttempt {
 #[derive(Debug, Clone, Serialize)]
 pub struct CycleSummary {
     #[serde(skip)]
+    pub(crate) price_scope: Option<crate::price_review::Scope>,
+    #[serde(skip)]
     pub(crate) news_scope: Option<crate::news_review::Scope>,
     pub run_id: String,
     pub agent_id: String,
@@ -1342,7 +1344,7 @@ pub(crate) fn is_platform_unreachable(err: &QuantVibeClientError) -> bool {
     )
 }
 
-fn quote_needs_broker_refresh(
+pub(crate) fn quote_needs_broker_refresh(
     q: &Value,
     now_utc: chrono::DateTime<Utc>,
     max_quote_age_secs: i64,
@@ -1755,17 +1757,18 @@ pub async fn run_once_cycle(
     adapter: &dyn DecisionAdapter,
     opts: CycleOptions,
 ) -> Result<CycleSummary, EngineError> {
-    run_cycle_with_news(config, client, broker, adapter, opts, Vec::new()).await
+    run_cycle_with_events(config, client, broker, adapter, opts, Default::default()).await
 }
 
-pub(crate) async fn run_cycle_with_news(
+pub(crate) async fn run_cycle_with_events(
     config: &AgentConfig,
     client: &QuantVibeClient,
     broker: &dyn Broker,
     adapter: &dyn DecisionAdapter,
     opts: CycleOptions,
-    mut news_review: Vec<crate::news_review::Headline>,
+    events: crate::price_review::Events,
 ) -> Result<CycleSummary, EngineError> {
+    let crate::price_review::Events { mut news_review, prices } = events;
     let run_id = format!("run-{}", Uuid::new_v4());
     let started_at_utc = Utc::now().to_rfc3339();
     let agent_prefix = agent_order_id_prefix(&config.agent_id);
@@ -2521,7 +2524,11 @@ pub(crate) async fn run_cycle_with_news(
 
     let review_time = Utc::now();
     news_review.retain(|item| item.fresh(review_time));
+    let price_review = crate::price_review::Request::new(
+        config, &watched_symbols, prices, client.allows_platform_reads(), review_time,
+    );
     let mut temp_ctx = CycleContext {
+        price_review,
         news_review,
         run_id: run_id.clone(),
         agent_id: config.agent_id.clone(),
@@ -2559,6 +2566,7 @@ pub(crate) async fn run_cycle_with_news(
     // 4. Invoke configured decision adapter (Turn 0) — skip when session cannot trade
     //    (closed/break or extended-hours with `allow_extended_hours=false`) and off-hours paper
     //    orders are disabled, while completing telemetry & fill sync cleanly.
+    let price_baseline = crate::price_review::Baseline::capture(config, &temp_ctx, Utc::now());
     let mut decision = if should_skip_non_tradeable_session_llm(
         active_session,
         risk_policy.allow_extended_hours,
@@ -3443,6 +3451,11 @@ pub(crate) async fn run_cycle_with_news(
         None
     };
 
+    let price_scope = price_baseline.and_then(|baseline| baseline.arm(
+        &decision.run_analysis.reviewed_investments,
+        effective_clock_mode,
+        risk_policy.allow_extended_hours,
+    ));
     // Capture UI-friendly summary metadata before `decision` fields are moved into telemetry.
     let ui_cap_dep = crate::adapters::build_capital_deployment(&post_trade_snapshot, &[]);
     let ui_posture = decision
@@ -3749,6 +3762,7 @@ pub(crate) async fn run_cycle_with_news(
     }
 
     let summary = CycleSummary {
+        price_scope,
         news_scope: crate::news_review::Scope::new(
             config,
             &watched_symbols,
@@ -7016,7 +7030,7 @@ pub fn count_valid_orders(orders: &[OrderIntent]) -> usize {
     orders.iter().filter(|o| o.quantity > FixedDecimal::ZERO).count()
 }
 
-fn is_candidate_ticker(raw: &str) -> Option<String> {
+pub(crate) fn is_candidate_ticker(raw: &str) -> Option<String> {
     let up = canonicalize_symbol(raw);
     if up.is_empty() || up == "ACCOUNT" || up.len() > 21 || up.contains('_') {
         return None;

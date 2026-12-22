@@ -266,6 +266,7 @@ pub(crate) fn build_codex_prompt_with_tools(
         "risk_policy": ctx.risk_policy,
         "regime_policy": ctx.risk_policy.regime_policy,
         "news_review": ctx.news_review,
+        "price_review": ctx.price_review,
         "market_cycle": ctx.market_cycle,
         "effective_regime_guidance": ctx.effective_regime_guidance,
         "permission_summary": ctx.permission_summary,
@@ -359,10 +360,12 @@ pub(crate) fn build_codex_prompt_with_tools(
          {}\
          {}\
          {}\
+         {}\
          {}\n\n\
          Read-only cycle context JSON:\n{}",
         ctx.template.slug,
         ctx.template.body_markdown,
+        crate::price_review::guidance(ctx),
         crate::news_review::guidance(&ctx.news_review),
         session_block,
         drawdown_block,
@@ -1452,6 +1455,7 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 10, "out
             strategy_pool_items: Vec::new(),
             option_chains: BTreeMap::new(),
             news_review: Vec::new(),
+            price_review: None,
             market_cycle: None,
             effective_regime_guidance: None,
         };
