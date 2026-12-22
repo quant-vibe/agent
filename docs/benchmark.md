@@ -1,5 +1,7 @@
 # Offline Net-vs-SPY Benchmark Check (`quant-agent benchmark`)
 
+See the [standing paper monitor and study intake](benchmark-monitor.md) for periodic diagnostics and the registered comparison process.
+
 `quant-agent benchmark` is a strictly offline, deterministic research check comparing QuantVibe's two system traders (`system-short-term-alpha` and `system-long-term-player`) against SPY total return on a frozen, matched session window.
 
 - **Offline & read-only:** Zero network calls, zero LLM calls, zero file mutations (stdout only), zero invented trades or profits, and zero auto-execution or auto-promotion (`auto_promotion_allowed: false`).

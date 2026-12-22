@@ -1,0 +1,12 @@
+[Unit]
+Description=Check registered studies and record public paper diagnostics
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/.local/share/quant/trader-events/monitor
+UMask=0077
+NoNewPrivileges=yes
+TimeoutStartSec=3min
+ExecStartPre=/usr/bin/sha256sum --check --quiet runtime.sha256
+ExecStart=/usr/bin/env -i PATH=/usr/bin:/bin TMPDIR=%h/.local/share/quant/trader-events/monitor/work ./bin/benchmark_monitor --state .
+ExecStartPost=/usr/bin/env -i PATH=/usr/bin:/bin ./bin/benchmark_monitor --state . --verify
