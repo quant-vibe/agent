@@ -45,6 +45,11 @@ jobs:
           BASE_COMMIT: ${{ github.event.pull_request.base.sha || '' }}
         run: |
           set -euo pipefail
+          for script_file in scripts/*.sh; do
+            bash -n -- "$script_file"
+          done
+          ./scripts/verify-trader-performance.sh --help >/dev/null
+          ./scripts/verify-trader-benchmarks.sh --help >/dev/null
           cargo test --locked --example trader_evidence --example historical_screen --example benchmark_monitor -j 4
           args=(check)
           if [[ -n "$BASE_COMMIT" ]]; then args+=(--base "$BASE_COMMIT"); fi
@@ -71,8 +76,8 @@ jobs:
             echo "ERROR: Disallowed webpki-roots dependency detected in Cargo.toml"
             exit 1
           fi
-          # Reject accidental committed secrets in templates, containers, config examples, and docs
-          if grep -rnE '(sk-proj-[A-Za-z0-9_-]{20,}|qv_live_[A-Za-z0-9_-]{12,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)' templates/ Dockerfile docker-compose.yml docker-compose.byoa.yml README.md SKILL.md agent_config.example.txtpb .env.example; then
+          # Reject accidental committed secrets in templates, containers, config examples, scripts, and docs
+          if grep -rnE '(sk-proj-[A-Za-z0-9_-]{20,}|qv_live_[A-Za-z0-9_-]{12,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)' templates/ scripts/ Dockerfile docker-compose.yml docker-compose.byoa.yml README.md SKILL.md agent_config.example.txtpb .env.example; then
             echo "ERROR: Potential committed secret detected"
             exit 1
           fi

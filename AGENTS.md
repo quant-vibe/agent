@@ -10,6 +10,16 @@ This applies to **every** agent, contributor and strategy revision, including in
 4. **Preserve the evidence.** Append new records to the ledger and regenerate the README tables. Never overwrite or delete previous studies, negative results, receipts or archived evidence. Store sensitive or restricted inputs only in an approved private archive; keep only redistributable, non-identifying results and digests in version control. Never self-approve. Require five independent reviewers for each change and re-review every revision.
 5. **Fail closed.** Missing, conflicting, unverifiable, unreplicated or non-improving evidence means **Unproven / research only**. State the exact limitation; do not claim an improvement, promote, automatically merge, publish or deploy it. Never weaken risk controls, omit a failed run or redefine the success test to obtain a pass.
 
+### Reusable verification scripts
+
+Do not rewrite ad-hoc `curl`/`jq` checks for trader performance or benchmarks. Reuse the committed scripts wrapping the compiled Rust verifiers ([`benchmark_monitor`](docs/benchmark-monitor.md), [`quant-agent benchmark`](docs/benchmark.md), and [`trader_evidence`](docs/trader-research.md)):
+
+- **Observed paper financial performance vs SPY (live read-only, immutable snapshot capture, or offline snapshot replay):**
+  - `./scripts/verify-trader-performance.sh` (live 45-day check; add `--days 0` for all available history up to 1,095 days, `--save-snapshot <DIR_OUTSIDE_REPO>` to freeze raw JSON + `inputs.sha256`, or `--from-snapshot <DIR>` for deterministic offline replay; `--state <DIR> [--verify]` for the recurring monitor).
+  - Descriptive paper diagnostics stay `approval=unproven` and `eligible_for_promotion: false`, and never replace paired out-of-sample evidence.
+- **Offline mathematical regressions, benchmarks, paired studies, ledger checks, and archive replay:**
+  - `./scripts/verify-trader-benchmarks.sh` (strictly offline by default—run `cargo fetch --locked` once or pass `--allow-cargo-fetch` on a cold crate cache; runs `mandate::tests`, `benchmark`, `trader_evidence`, `historical_screen`, `benchmark_monitor` tests, and `trader_evidence check --base "$(git rev-parse origin/main)"`; supports `--full`, `--benchmark-input <FILE> [--json]`, `--paired-study <FILE> --trader <SLUG>`, `--replay-checkout <PINNED_DIR> --reproduce-inputs <DIR>`, `--receipt-run-dir <DIR> --receipt-inputs <DIR>`, `--monitor-state <DIR>`, and `--check-release-gate`).
+
 ## General engineering rules
 
 - **VCS (`jj` first)**: Prefer colocated `jj --no-pager` over raw `git` (`jj git init` if `.jj/` is missing and safe). Don't mix mutating `git` commands in a `jj` workspace; fall back to `git` only for harness worktrees, submodules, LFS, or Git hooks.

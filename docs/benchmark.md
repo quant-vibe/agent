@@ -1,6 +1,6 @@
 # Offline Net-vs-SPY Benchmark Check (`quant-agent benchmark`)
 
-See the [standing paper monitor and study intake](benchmark-monitor.md) for periodic diagnostics and the registered comparison process.
+See the [standing paper monitor and study intake](benchmark-monitor.md) for periodic diagnostics, on-demand paper checks (`./scripts/verify-trader-performance.sh`), and the registered comparison process.
 
 `quant-agent benchmark` is a strictly offline, deterministic research check comparing QuantVibe's two system traders (`system-short-term-alpha` and `system-long-term-player`) against SPY total return on a frozen, matched session window.
 
@@ -15,6 +15,9 @@ quant-agent benchmark --input ./series.json
 
 # Machine-readable JSON report (stdout only)
 quant-agent benchmark --input ./series.json --json
+
+# Or via the reusable offline verification script (run `cargo fetch --locked` once on a cold cache)
+./scripts/verify-trader-benchmarks.sh --skip-default-checks --benchmark-input ./series.json --json
 ```
 
 ## Input Schema (Strict, Zero Silent Defaults)
