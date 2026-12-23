@@ -17,46 +17,52 @@ fn sanitize_cell(raw: &str) -> String {
         .join(" ")
 }
 
-fn fmt_pct(v: Option<f64>) -> String {
-    match v {
-        Some(n) if n.is_finite() => format!("{:+.2}%", n * 100.0),
-        _ => "n/a".to_owned(),
+fn fmt_signed_2dp(scaled: f64, suffix: &str) -> String {
+    if !scaled.is_finite() {
+        return "n/a".to_owned();
     }
+    if scaled == 0.0 {
+        // Handles both +0.0 and -0.0 identically.
+        format!("+0.00{suffix}")
+    } else if scaled < 0.0 && scaled > -0.005 {
+        // Nonzero negative sub-half-bp values that round to 0.00 at 2dp:
+        // avoid both `-0.00` and falsely prefixing `+` onto a negative number.
+        format!("0.00{suffix}")
+    } else {
+        format!("{scaled:+.2}{suffix}")
+    }
+}
+
+fn fmt_nonneg_2dp(scaled: f64, suffix: &str) -> String {
+    if !scaled.is_finite() {
+        return "n/a".to_owned();
+    }
+    let normalized = if scaled.abs() < 0.005 { 0.0 } else { scaled };
+    format!("{normalized:.2}{suffix}")
+}
+
+fn fmt_pct(v: Option<f64>) -> String {
+    v.map_or_else(|| "n/a".to_owned(), |n| fmt_signed_2dp(n * 100.0, "%"))
 }
 
 fn fmt_pct_already(v: Option<f64>) -> String {
-    match v {
-        Some(n) if n.is_finite() => format!("{n:+.2}%"),
-        _ => "n/a".to_owned(),
-    }
+    v.map_or_else(|| "n/a".to_owned(), |n| fmt_signed_2dp(n, "%"))
 }
 
 fn fmt_pp(v: Option<f64>) -> String {
-    match v {
-        Some(n) if n.is_finite() => format!("{:+.2} pp", n * 100.0),
-        _ => "n/a".to_owned(),
-    }
+    v.map_or_else(|| "n/a".to_owned(), |n| fmt_signed_2dp(n * 100.0, " pp"))
 }
 
 fn fmt_pp_already(v: Option<f64>) -> String {
-    match v {
-        Some(n) if n.is_finite() => format!("{n:+.2} pp"),
-        _ => "n/a".to_owned(),
-    }
+    v.map_or_else(|| "n/a".to_owned(), |n| fmt_signed_2dp(n, " pp"))
 }
 
 fn fmt_dd(v: Option<f64>) -> String {
-    match v {
-        Some(n) if n.is_finite() => format!("{:.2}%", n * 100.0),
-        _ => "n/a".to_owned(),
-    }
+    v.map_or_else(|| "n/a".to_owned(), |n| fmt_nonneg_2dp(n * 100.0, "%"))
 }
 
 fn fmt_dd_already(v: Option<f64>) -> String {
-    match v {
-        Some(n) if n.is_finite() => format!("{n:.2}%"),
-        _ => "n/a".to_owned(),
-    }
+    v.map_or_else(|| "n/a".to_owned(), |n| fmt_nonneg_2dp(n, "%"))
 }
 
 fn render_window_row(out: &mut String, label: &str, metrics: &Value) {
@@ -442,6 +448,99 @@ pub fn render_text(report: &Value) -> String {
                     gap_lines.len()
                 );
             }
+        }
+    }
+
+    if let Some(cmp) = report["baseline_comparison"].as_object() {
+        let base_id = sanitize_cell(
+            cmp.get("baseline_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?"),
+        );
+        let base_fp = sanitize_cell(
+            cmp.get("incumbent_strategy_fingerprint")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?"),
+        );
+        let same_win = cmp
+            .get("same_joint_window")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let same_snap = cmp
+            .get("same_snapshot_inputs")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let base_win = sanitize_cell(
+            cmp.get("baseline_joint_window")
+                .and_then(|v| v.as_str())
+                .unwrap_or("n/a"),
+        );
+        let cur_win = sanitize_cell(
+            cmp.get("current_joint_window")
+                .and_then(|v| v.as_str())
+                .unwrap_or("n/a"),
+        );
+        let _ = writeln!(out);
+        let _ = writeln!(out, "## Comparison Against Frozen Baseline (`{base_id}`)");
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "- Incumbent fingerprint: `{base_fp}` | Same joint window: `{same_win}` | Same snapshot inputs: `{same_snap}` | Paired OOS proof: `false`"
+        );
+        let _ = writeln!(
+            out,
+            "- Joint windows: baseline `{base_win}` vs current `{cur_win}` | Joint SPY return: {} -> {} ({})",
+            fmt_pct_already(cmp.get("baseline_spy_return_pct").and_then(Value::as_f64)),
+            fmt_pct_already(cmp.get("current_spy_return_pct").and_then(Value::as_f64)),
+            fmt_pp_already(cmp.get("spy_return_delta_pp").and_then(Value::as_f64)),
+        );
+        if let Some(desks) = cmp.get("desks").and_then(|v| v.as_array()) {
+            let _ = writeln!(out);
+            let _ = writeln!(
+                out,
+                "| Desk | Joint Return -> Current (Δ pp) | Joint Excess vs SPY -> Current (Δ pp) | Joint Max DD -> Current (Δ pp) | Indep. Sessions (Δ) | Run Versions Changed |"
+            );
+            let _ = writeln!(out, "|---|---:|---:|---:|---:|---|");
+            for d in desks {
+                let name = sanitize_cell(d["desk"].as_str().unwrap_or("?"));
+                let b_int = d["baseline_independent_intervals"].as_u64().unwrap_or(0);
+                let c_int = d["current_independent_intervals"]
+                    .as_u64()
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "n/a".to_owned());
+                let d_int = d["independent_intervals_delta"]
+                    .as_i64()
+                    .map(|v| format!("{v:+}"))
+                    .unwrap_or_else(|| "n/a".to_owned());
+                let ver_chg = d["run_versions_changed"].as_bool().unwrap_or(false);
+                let _ = writeln!(
+                    out,
+                    "| `{name}` | {} -> {} ({}) | {} -> {} ({}) | {} -> {} ({}) | {b_int} -> {c_int} ({d_int}) | {ver_chg} |",
+                    fmt_pct_already(d["baseline_return_pct"].as_f64()),
+                    fmt_pct_already(d["current_return_pct"].as_f64()),
+                    fmt_pp_already(d["return_delta_pp"].as_f64()),
+                    fmt_pp_already(d["baseline_excess_over_spy_pct_pts"].as_f64()),
+                    fmt_pp_already(d["current_excess_over_spy_pct_pts"].as_f64()),
+                    fmt_pp_already(d["excess_vs_spy_delta_pp"].as_f64()),
+                    fmt_dd_already(d["baseline_max_drawdown_pct"].as_f64()),
+                    fmt_dd_already(d["current_max_drawdown_pct"].as_f64()),
+                    fmt_pp_already(d["max_drawdown_delta_pp"].as_f64()),
+                );
+            }
+        }
+        if let Some(cmp_caveats) = cmp.get("comparison_caveats").and_then(|v| v.as_array()) {
+            let joined: Vec<String> = cmp_caveats
+                .iter()
+                .filter_map(|v| v.as_str())
+                .map(|c| format!("`{}`", sanitize_cell(c)))
+                .collect();
+            if !joined.is_empty() {
+                let _ = writeln!(out);
+                let _ = writeln!(out, "- Comparison caveats: {}", joined.join(", "));
+            }
+        }
+        if let Some(note) = cmp.get("paired_proof_requirement").and_then(|v| v.as_str()) {
+            let _ = writeln!(out, "- {}", sanitize_cell(note));
         }
     }
 

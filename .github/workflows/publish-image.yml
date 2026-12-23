@@ -54,6 +54,21 @@ jobs:
           args=(check)
           if [[ -n "$BASE_COMMIT" ]]; then args+=(--base "$BASE_COMMIT"); fi
           cargo run --locked --example trader_evidence -j 4 -- "${args[@]}"
+          shopt -s nullglob
+          baseline_files=(docs/studies/baselines/*.json)
+          shopt -u nullglob
+          if ((${#baseline_files[@]} == 0)); then
+            echo "ERROR: no frozen baseline files found under docs/studies/baselines/" >&2
+            exit 1
+          fi
+          for baseline_file in "${baseline_files[@]}"; do
+            base_name="$(basename -- "$baseline_file")"
+            if [[ "$base_name" != baseline-*.json ]]; then
+              echo "ERROR: unexpected non-baseline JSON file under docs/studies/baselines/: $baseline_file" >&2
+              exit 1
+            fi
+            cargo run --locked --example benchmark_monitor -j 4 -- --verify-baseline "$baseline_file" --repo-root .
+          done
 
       - name: Compile live-harness-e2e feature target and run offline canary probes
         run: |
@@ -77,7 +92,7 @@ jobs:
             exit 1
           fi
           # Reject accidental committed secrets in templates, containers, config examples, scripts, and docs
-          if grep -rnE '(sk-proj-[A-Za-z0-9_-]{20,}|qv_live_[A-Za-z0-9_-]{12,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)' templates/ scripts/ Dockerfile docker-compose.yml docker-compose.byoa.yml README.md SKILL.md agent_config.example.txtpb .env.example; then
+          if grep -rnE '(sk-proj-[A-Za-z0-9_-]{20,}|qv_live_[A-Za-z0-9_-]{12,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)' templates/ scripts/ docs/studies/baselines/ Dockerfile docker-compose.yml docker-compose.byoa.yml README.md SKILL.md agent_config.example.txtpb .env.example; then
             echo "ERROR: Potential committed secret detected"
             exit 1
           fi

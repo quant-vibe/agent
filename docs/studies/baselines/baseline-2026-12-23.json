@@ -1,0 +1,179 @@
+{
+  "schema_version": 1,
+  "baseline_id": "baseline-2026-12-23",
+  "frozen_at_utc": "2026-12-23T02:50:03.959564422Z",
+  "approval": "unproven",
+  "eligible_for_promotion": false,
+  "purpose": "Frozen incumbent baseline for paired out-of-sample improvement verification and descriptive paper drift tracking. Descriptive baseline observations are not causal proof.",
+  "incumbent": {
+    "git_commit": "5e4182dfe5ddc9af2a45b2f19327d75576be8a22",
+    "strategy_fingerprint": "698382d30c264c6d6ef5a342f206ff9a0297f78f531d468622f76e31a6a88f01",
+    "short_term_ledger_id": "tactical-008",
+    "long_term_ledger_id": "ownership-008",
+    "cargo_lock_sha256": "c29ecaf365448ce0a8d66a5dd17b7f926132c24aa68e0f9801885cd578fb86a0",
+    "agent_config_example_sha256": "85b434834af309ce739fc829121e3b6d1f76f85f2ccda950a44adb3655b36ea6",
+    "desks": [
+      {
+        "desk": "short-term-alpha",
+        "mandate": "short_term",
+        "template_slug": "system-short-term-alpha",
+        "template_version": "1.6.0",
+        "template_path": "templates/system-short-term-alpha.md",
+        "template_sha256": "83e9c8696d88cbaaeeb73557cc8e2076122259d21a5316b2a529db8e39da0ac2"
+      },
+      {
+        "desk": "long-term-player",
+        "mandate": "long_term",
+        "template_slug": "system-long-term-player",
+        "template_version": "1.1.0",
+        "template_path": "templates/system-long-term-player.md",
+        "template_sha256": "b840080aef825f17477263a32ccddfc40e090daf2e204c7279d8a1102fbd5886"
+      }
+    ]
+  },
+  "acceptance_contract": {
+    "benchmark_symbol": "SPY",
+    "benchmark_return_basis": "total_return",
+    "friction_stress_multipliers": [
+      1,
+      2
+    ],
+    "ruin_drawdown_pct_lt": 50.0,
+    "max_drawdown_excess_over_spy_pct_pts": 5.0,
+    "candidate_drawdown_no_worse_than_incumbent": true,
+    "tie_tolerance": 1e-9,
+    "family_alpha": 0.05,
+    "tests_per_variant": 8,
+    "min_non_overlapping_blocks": 12,
+    "min_independent_reproduction_receipts": 2,
+    "min_independent_reviewers": 5,
+    "embargo_sessions": 5,
+    "desks": [
+      {
+        "desk": "short-term-alpha",
+        "mandate": "short_term",
+        "min_sessions": 63,
+        "min_calendar_days": 84,
+        "block_width_sessions": 5
+      },
+      {
+        "desk": "long-term-player",
+        "mandate": "long_term",
+        "min_sessions": 252,
+        "min_calendar_days": 350,
+        "block_width_sessions": 21
+      }
+    ]
+  },
+  "observed_paper_baseline": {
+    "captured_at_utc": "2026-12-23T02:50:03.959564422Z",
+    "as_of": "2026-12-22",
+    "spy_capture": "2026-12-23T02:49:37.277277815Z",
+    "source_origin": "https://api.quantvibe.app",
+    "history_days_requested": 0,
+    "status": "coverage_gap",
+    "latest_matched": false,
+    "joint_matched_intervals": 8,
+    "inputs_manifest_sha256": "c6000e6cf4934f63ea4bc3d687dd74646503975d6e100b38a8d081d2fb5521eb",
+    "source_sha256": [
+      "d04ebd9a20dadb1a783568c7945187878a3832ed5a89f492963c84328f164ac7",
+      "6ea79247fbb673d745c5f8daebca06e46340d81fc57e6c7d48dc28f913fa572e",
+      "fa59aa6e668a1097d6237835a34577afff8e784c2e3809f003abd973e394c0c8"
+    ],
+    "joint_longest_contiguous": {
+      "anchor_session": "2026-12-07",
+      "start_session": "2026-12-08",
+      "end_session": "2026-12-17",
+      "intervals": 8,
+      "calendar_span_days": 9,
+      "spy_return_pct": -0.27733857913886384,
+      "spy_max_drawdown_pct": 4.992076354923924,
+      "desks": [
+        {
+          "desk": "short-term-alpha",
+          "return_pct": -3.8912830609259874,
+          "excess_over_spy_pct_pts": -3.6139444817871236,
+          "max_drawdown_pct": 7.074993676310958,
+          "respects_drawdown_guard_descriptive": true,
+          "winning_sessions_vs_spy": 5,
+          "losing_sessions_vs_spy": 3,
+          "tied_sessions_vs_spy": 0,
+          "worst_session_excess_pct_pts": -4.9176865180634355,
+          "worst_session_date": "2026-12-09",
+          "best_session_excess_pct_pts": 2.575518894676254,
+          "best_session_date": "2026-12-10",
+          "worst_5_session_excess_pct_pts": -2.4778541466190296,
+          "worst_5_session_end_date": "2026-12-14"
+        },
+        {
+          "desk": "long-term-player",
+          "return_pct": -0.5742996406272849,
+          "excess_over_spy_pct_pts": -0.29696106148842105,
+          "max_drawdown_pct": 4.304700725204535,
+          "respects_drawdown_guard_descriptive": true,
+          "winning_sessions_vs_spy": 3,
+          "losing_sessions_vs_spy": 5,
+          "tied_sessions_vs_spy": 0,
+          "worst_session_excess_pct_pts": -1.277548207869006,
+          "worst_session_date": "2026-12-17",
+          "best_session_excess_pct_pts": 0.7163640582298014,
+          "best_session_date": "2026-12-10",
+          "worst_5_session_excess_pct_pts": -0.5857864699948756,
+          "worst_5_session_end_date": "2026-12-17"
+        }
+      ]
+    },
+    "desks_audit": [
+      {
+        "desk": "short-term-alpha",
+        "independent_contiguous_intervals": 8,
+        "independent_calendar_span_days": 9,
+        "meets_minimum_sample": false,
+        "profile_version": "1.3.0",
+        "recent_run_versions": [
+          "1.6.0"
+        ],
+        "local_bundled_version": "1.6.0",
+        "accounting_inconsistent_snapshots": 0,
+        "nonzero_cash_flow_snapshots": 0,
+        "distinct_funded_capital_levels": 1,
+        "non_verified_fills_in_sample": 84,
+        "recent_fills_inspected": 120,
+        "total_fills_count": 120,
+        "benchmark_price_mismatches": 0,
+        "benchmark_price_compared_marks": 10
+      },
+      {
+        "desk": "long-term-player",
+        "independent_contiguous_intervals": 8,
+        "independent_calendar_span_days": 9,
+        "meets_minimum_sample": false,
+        "profile_version": "1.0.0",
+        "recent_run_versions": [
+          "1.1.0"
+        ],
+        "local_bundled_version": "1.1.0",
+        "accounting_inconsistent_snapshots": 1,
+        "nonzero_cash_flow_snapshots": 0,
+        "distinct_funded_capital_levels": 1,
+        "non_verified_fills_in_sample": 35,
+        "recent_fills_inspected": 36,
+        "total_fills_count": 36,
+        "benchmark_price_mismatches": 0,
+        "benchmark_price_compared_marks": 11
+      }
+    ],
+    "caveats": [
+      "descriptive_paper_telemetry_only_not_paired_oos_proof",
+      "observed_nav_no_2x_friction_stress_or_incumbent_arm",
+      "offline_snapshot_replay",
+      "latest_session_unmatched",
+      "coverage_gap_in_window",
+      "short_term_below_minimum_horizon_sample",
+      "long_term_below_minimum_horizon_sample",
+      "accounting_inconsistent_snapshots_present",
+      "profile_version_differs_from_local_bundle",
+      "unverified_or_flagged_fills_present"
+    ]
+  }
+}

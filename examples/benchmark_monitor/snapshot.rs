@@ -324,7 +324,7 @@ pub async fn fetch_live(
     })
 }
 
-fn strip_trailing_slashes(path: &Path) -> PathBuf {
+pub(crate) fn strip_trailing_slashes(path: &Path) -> PathBuf {
     let s = path.to_string_lossy();
     let trimmed = s.trim_end_matches('/');
     if trimmed.is_empty() {
@@ -334,8 +334,85 @@ fn strip_trailing_slashes(path: &Path) -> PathBuf {
     }
 }
 
+/// Normalizes trailing `/` and `/.` segments before `symlink_metadata()` so POSIX `lstat`
+/// cannot dereference a symlinked directory via `symlink/` or `symlink/.` while keeping `.` valid.
+pub(crate) fn normalize_dir_for_lstat(path: &Path) -> PathBuf {
+    let mut cur = strip_trailing_slashes(path);
+    while cur != Path::new(".") && cur != Path::new("/") {
+        let s = cur.to_string_lossy();
+        if let Some(prefix) = s.strip_suffix("/.") {
+            let next = if prefix.is_empty() { "/" } else { prefix };
+            cur = strip_trailing_slashes(Path::new(next));
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
+pub(crate) fn parent_dir(path: &Path) -> Result<&Path> {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => Ok(p),
+        Some(_) => Ok(Path::new(".")),
+        None => bail!("missing parent directory for {}", path.display()),
+    }
+}
+
+pub(crate) fn ensure_real_dir(path: &Path, label: &str) -> Result<PathBuf> {
+    let normalized = normalize_dir_for_lstat(path);
+    let meta = normalized
+        .symlink_metadata()
+        .with_context(|| format!("{label} does not exist: {}", normalized.display()))?;
+    ensure!(
+        !meta.file_type().is_symlink() && meta.is_dir(),
+        "{label} is not a real directory (or is a symlink): {}",
+        normalized.display()
+    );
+    Ok(normalized)
+}
+
+fn open_regular_nofollow(path: &Path) -> std::io::Result<File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Linux / macOS O_NOFOLLOW flags without adding a `libc` crate dependency.
+        #[cfg(all(
+            target_os = "linux",
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "m68k"
+            )
+        ))]
+        opts.custom_flags(0x8000);
+        #[cfg(all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "riscv32",
+                target_arch = "s390x",
+                target_arch = "loongarch64",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64"
+            )
+        ))]
+        opts.custom_flags(0x20000);
+        #[cfg(target_os = "macos")]
+        opts.custom_flags(0x0100);
+    }
+    opts.open(path)
+}
+
 pub fn check_snapshot_destination_available(raw_dir: &Path) -> Result<()> {
-    let dir = strip_trailing_slashes(raw_dir);
+    let dir = normalize_dir_for_lstat(raw_dir);
     ensure!(
         dir.file_name().is_some(),
         "snapshot destination must name a directory"
@@ -349,11 +426,12 @@ pub fn check_snapshot_destination_available(raw_dir: &Path) -> Result<()> {
         Err(e) => return Err(e).with_context(|| format!("stat failed for {}", dir.display())),
     }
     if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
-        if let Ok(meta) = parent.symlink_metadata() {
+        let norm_parent = normalize_dir_for_lstat(parent);
+        if let Ok(meta) = norm_parent.symlink_metadata() {
             ensure!(
                 !meta.file_type().is_symlink() && meta.is_dir(),
                 "snapshot parent path is not a real directory: {}",
-                parent.display()
+                norm_parent.display()
             );
         }
     }
@@ -363,25 +441,16 @@ pub fn check_snapshot_destination_available(raw_dir: &Path) -> Result<()> {
 /// Atomically persists a new immutable mode-0700 snapshot directory plus a canonical LF-terminated
 /// sorted `inputs.sha256` manifest. Refuses existing destinations and symlinks.
 pub fn save_snapshot(raw_dir: &Path, desks: &[&str; 2], bundle: &RawBundle) -> Result<String> {
-    let dir = strip_trailing_slashes(raw_dir);
+    let dir = normalize_dir_for_lstat(raw_dir);
     check_snapshot_destination_available(&dir)?;
-    let parent = match dir.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        Some(_) => Path::new("."),
-        None => bail!("snapshot destination missing parent directory"),
-    };
-    if parent.symlink_metadata().is_err() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create snapshot parent {}", parent.display()))?;
+    let parent = parent_dir(&dir)?;
+    let norm_parent = normalize_dir_for_lstat(parent);
+    if norm_parent.symlink_metadata().is_err() {
+        fs::create_dir_all(&norm_parent).with_context(|| {
+            format!("failed to create snapshot parent {}", norm_parent.display())
+        })?;
     }
-    let parent_meta = parent
-        .symlink_metadata()
-        .with_context(|| format!("failed to stat snapshot parent {}", parent.display()))?;
-    ensure!(
-        !parent_meta.file_type().is_symlink() && parent_meta.is_dir(),
-        "snapshot parent is not a real directory: {}",
-        parent.display()
-    );
+    let parent = ensure_real_dir(&norm_parent, "snapshot parent")?;
 
     let meta = CaptureMetadata {
         schema_version: 1,
@@ -405,7 +474,7 @@ pub fn save_snapshot(raw_dir: &Path, desks: &[&str; 2], bundle: &RawBundle) -> R
 
     let staging = tempfile::Builder::new()
         .prefix(".snapshot-stage-")
-        .tempdir_in(parent)?;
+        .tempdir_in(&parent)?;
     #[cfg(unix)]
     fs::set_permissions(staging.path(), fs::Permissions::from_mode(0o700))?;
 
@@ -431,31 +500,33 @@ pub fn save_snapshot(raw_dir: &Path, desks: &[&str; 2], bundle: &RawBundle) -> R
     fs::rename(staging.path(), &dir)
         .with_context(|| format!("failed to commit staged snapshot to {}", dir.display()))?;
     let _ = staging.keep();
-    File::open(parent)?.sync_all()?;
+    File::open(&parent)?.sync_all()?;
     Ok(sha(manifest.as_bytes()))
 }
 
-fn read_regular_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+/// Canonical bounded regular-file reader using `lstat` + Unix `O_NOFOLLOW` + `(dev, ino)`
+/// verification + bounded `take(max_bytes + 1)`.
+pub(crate) fn read_regular_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
     let lstat = path
         .symlink_metadata()
-        .with_context(|| format!("missing snapshot file: {}", path.display()))?;
+        .with_context(|| format!("missing file: {}", path.display()))?;
     ensure!(
         !lstat.file_type().is_symlink() && lstat.is_file() && lstat.len() <= max_bytes,
-        "invalid or oversize snapshot file: {}",
+        "refusing symlink, non-regular, or oversize file: {}",
         path.display()
     );
-    let file = File::open(path)
-        .with_context(|| format!("failed to open snapshot file: {}", path.display()))?;
+    let file = open_regular_nofollow(path)
+        .with_context(|| format!("failed to open regular file: {}", path.display()))?;
     let fstat = file.metadata()?;
     ensure!(
         fstat.is_file() && fstat.len() <= max_bytes,
-        "invalid or oversize snapshot file: {}",
+        "refusing non-regular or oversize file: {}",
         path.display()
     );
     #[cfg(unix)]
     ensure!(
         lstat.dev() == fstat.dev() && lstat.ino() == fstat.ino(),
-        "snapshot file changed while opening: {}",
+        "file changed while opening: {}",
         path.display()
     );
 
@@ -464,7 +535,7 @@ fn read_regular_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
     reader.read_to_end(&mut data)?;
     ensure!(
         (data.len() as u64) <= max_bytes,
-        "oversize snapshot file: {}",
+        "oversize file: {}",
         path.display()
     );
     Ok(data)
@@ -476,14 +547,7 @@ pub fn load_snapshot(
     desks: &[&str; 2],
     days_override: Option<u32>,
 ) -> Result<RawBundle> {
-    let dir = strip_trailing_slashes(raw_dir);
-    let dir_meta = dir
-        .symlink_metadata()
-        .context("snapshot directory does not exist")?;
-    ensure!(
-        !dir_meta.file_type().is_symlink() && dir_meta.is_dir(),
-        "snapshot path is not a real directory"
-    );
+    let dir = ensure_real_dir(raw_dir, "snapshot path")?;
 
     let expected_files: BTreeSet<String> = [
         desk_snapshot_filename(desks[0]),

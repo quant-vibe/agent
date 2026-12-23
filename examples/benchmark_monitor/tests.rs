@@ -11,6 +11,10 @@ use std::{
 };
 use tokio::{net::TcpListener, sync::oneshot};
 
+#[path = "tests_baseline.rs"]
+mod tests_baseline;
+#[path = "tests_baseline_cli.rs"]
+mod tests_baseline_cli;
 #[path = "tests_offline.rs"]
 mod tests_offline;
 
