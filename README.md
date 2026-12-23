@@ -8,7 +8,7 @@ Open-source (**Apache-2.0**), zero-custody **Bring-Your-Own-Agent (BYOA)** tradi
 
 A rule can be mathematically correct and still lose money. **Unproven** means we have no qualifying paired performance record, not a return of zero. The counts below are exact rule-boundary tests, not trades. Each desk must separately beat its prior version and SPY total return after costs and under doubled costs, without a deeper drawdown than its predecessor. See the [research protocol](docs/trader-research.md), [versioned ledger](docs/studies/ledger.json), [offline benchmark check](docs/benchmark.md), and [paper benchmark monitor](docs/benchmark-monitor.md).
 
-**Frozen baseline & reusable verification scripts:** The current incumbent baseline (`tactical-008` / `ownership-008`, strategy fingerprint `698382d3...`) is frozen in [`docs/studies/baselines/baseline-2026-12-23.json`](docs/studies/baselines/baseline-2026-12-23.json) ([baseline index & improvement contract](docs/studies/baselines/README.md)). Run `./scripts/verify-trader-performance.sh` to audit observed public paper performance vs split- and dividend-adjusted SPY or compare/verify against the frozen baseline (descriptive paper diagnostics only; `approval=unproven`, `eligible_for_promotion: false`; supports live read-only, `--compare-baseline <FILE>`, `--verify-baseline <FILE>`, `--save-snapshot <DIR_OUTSIDE_REPO>`, or offline `--from-snapshot <DIR>`), `./scripts/verify-trader-benchmarks.sh` to run offline math regressions, ledger checks, frozen baseline validation, `quant-agent benchmark`, paired comparisons, and pinned archive replay (`--replay-checkout <PINNED_DIR> --reproduce-inputs <DIR>`), and `./scripts/run-controlled-ai-benchmark.sh` ([controlled MCP benchmark guide](docs/controlled-ai-benchmark.md)) to benchmark real AI API calls constrained strictly to our mandate-scoped Controlled Historical MCP server backed by immutable `inputs.sha256` historical datasets.
+**Frozen baseline & reusable verification scripts:** The current incumbent baseline (`tactical-008` / `ownership-008`, strategy fingerprint `698382d3...`) is frozen in [`docs/studies/baselines/baseline-2026-12-23.json`](docs/studies/baselines/baseline-2026-12-23.json) ([baseline index & improvement contract](docs/studies/baselines/README.md)). Run `./scripts/verify-trader-performance.sh` to audit observed public paper performance vs split- and dividend-adjusted SPY or compare/verify against the frozen baseline (descriptive paper diagnostics only; `approval=unproven`, `eligible_for_promotion: false`; supports live read-only, `--compare-baseline <FILE>`, `--verify-baseline <FILE>`, `--save-snapshot <DIR_OUTSIDE_REPO>`, or offline `--from-snapshot <DIR>`), `./scripts/verify-trader-benchmarks.sh` to run offline math regressions, ledger checks, frozen baseline validation, `quant-agent benchmark`, paired comparisons, and pinned archive replay (`--replay-checkout <PINNED_DIR> --reproduce-inputs <DIR>`), and `./scripts/run-controlled-ai-benchmark.sh` ([overview](#controlled-historical-mcp-real-ai-benchmark) · [full guide](docs/controlled-ai-benchmark.md)) to benchmark real AI API calls constrained strictly to our mandate-scoped Controlled Historical MCP server backed by immutable `inputs.sha256` historical datasets.
 
 <!-- trader-studies:begin -->
 
@@ -64,6 +64,55 @@ These fund rules are not the AI traders. No qualifying historical gain or avoide
 | Five-fund control | Equal 20% targets in SPY, VTV, QQQ, SMH and XLP every five sessions | SPY 13.89% → 16.97% | 16.88% | +110.78 | All 1,748 fresh 756-session starts won at both costs; three lost at 50 bp. Losing one-year windows remain. |
 
 The best result was an exposure control, not proof of trading skill. The tested baskets were selected on already inspected history. They do not establish independent outperformance of the pending AI traders and cannot authorize deployment.
+
+## Controlled Historical MCP Real-AI Benchmark
+
+To evaluate strategy changes reproducibly with a **real AI API** instead of mocked or simulated model replies, [`examples/ai_benchmark/`](examples/ai_benchmark/) (wrapped by [`scripts/run-controlled-ai-benchmark.sh`](scripts/run-controlled-ai-benchmark.sh); full spec in [`docs/controlled-ai-benchmark.md`](docs/controlled-ai-benchmark.md)) restricts every model call to our mandate-scoped **Controlled Historical MCP server** backed by an immutable `inputs.sha256`-checksummed dataset pack stored outside Git:
+
+- **Real AI API only (zero simulated fallback):** Calls a real OpenAI-compatible `/chat/completions` endpoint (`OPENAI_API_KEY`; fails closed on missing/invalid keys) with SSRF/DNS pinning (`resolve_to_addrs` on remote hosts and `localhost`), bounded streaming (`64 KiB` error / `8 MiB` response caps), omitted `temperature` on reasoning models (`o1`/`o3`/`o4`/`gpt-5`/`gpt-6`), and recursive secret scrubbing across error previews and persisted transcripts.
+- **Controlled MCP-only external data:** Prompts contain zero pre-stuffed market data; every quote, historical bar, ground-truth pack, desk/tactical card, options chain, opportunity, watchlist, focus category, and point-in-time news item must be retrieved via read-only `quantvibe_*` MCP tools authorized per desk mandate (`short-term-alpha` vs `long-term-player`) via `omni-policy` Cedar—with any unqueried order symbol rejected post-inference (`MCP_PROVENANCE_REQUIRED`)—or via the standalone loopback HTTP JSON-RPC 2.0 server (`serve-mcp` on `127.0.0.1` / `::1` with constant-time bearer auth).
+- **Immutable, strictly causal historical data:** Performs single-read SHA-256 verification from `inputs.sha256` with exact directory closure (rejecting symlinks, unlisted files, and unlisted subdirectories) and enforces `date <= as_of_session`, `timestamp <= as_of_utc`, `news.available_at_utc < as_of_utc`, and option expirations `> as_of_session`.
+- **Deterministic next-open 1×/2× execution & risk gates:** Evaluates Phase 1 carried opening-gap brackets before Phase 2 next-session-open orders (enforcing risk-reducing closure invariance `RISK_REDUCING_POSITION_CLOSED_AT_OPEN` and free-cash / collateral / `max_gross_leverage` caps), Phase 3 intraday brackets clamped inside `[low, high]`, `prev_close_equity_usd` → `last_equity` daily drawdown tracking, Stage A + Mandate fixed-point rollback, and Dexter `<= 1.0%` numerical grounding under 1× and 2× explicit transaction costs.
+- **Multi-trial dispersion, baseline binding, `trader_evidence` gating & offline replay:** Preserves all `--trials N` transcripts in mode `0700` directories with `0600` files, `run.sha256`, and `min`/`median`/`mean`/`max`/`std_dev` dispersion, binds `--baseline-file` and `--before-source` to [`docs/studies/baselines/baseline-2026-12-23.json`](docs/studies/baselines/baseline-2026-12-23.json), withholds `study.json`/`execution.json`/`before.json`/`after.json` (`trader_evidence_bundle_emitted: false`) if multi-trial runs diverge (`decision_trace_exact_match_rate < 1.0`), enforces `approval: "unproven"` / `eligible_for_promotion: false`, and verifies saved transcripts byte-for-byte offline via `replay-transcript` *(note: offline replay audits MCP determinism and downstream accounting rather than independent LLM regeneration)*.
+
+```bash
+# 1. Validate a frozen Controlled Historical Dataset Pack offline
+./scripts/run-controlled-ai-benchmark.sh validate-dataset \
+  --dataset /path/outside-repo/frozen-dataset --json
+
+# 2. Run 3 fresh real-AI trials anchored to the frozen incumbent baseline
+OPENAI_API_KEY=... ./scripts/run-controlled-ai-benchmark.sh run-arm \
+  --dataset /path/outside-repo/frozen-dataset --desk short-term-alpha \
+  --baseline-file docs/studies/baselines/baseline-2026-12-23.json \
+  --model gpt-4.1-mini --temperature 0.0 --seed 42 --trials 3 \
+  --out-dir /path/outside-repo/run-01
+
+# 3. Run paired incumbent-vs-candidate arms & emit a trader_evidence receipt (requires exact_match_rate == 1.0)
+OPENAI_API_KEY=... ./scripts/run-controlled-ai-benchmark.sh run-paired \
+  --dataset /path/outside-repo/frozen-dataset --desk short-term-alpha \
+  --before-template system-short-term-alpha --after-template /path/to/candidate-short-term.md \
+  --baseline-file docs/studies/baselines/baseline-2026-12-23.json \
+  --before-source 698382d30c264c6d6ef5a342f206ff9a0297f78f531d468622f76e31a6a88f01 \
+  --after-source <CANDIDATE_STRATEGY_FINGERPRINT_64_HEX> \
+  --run-id run-01 --verifier-id verifier-a --workspace-id clean-ws-a \
+  --model gpt-4.1-mini --temperature 0.0 --seed 42 --trials 3 \
+  --out-dir /path/outside-repo/paired-run-01
+./scripts/verify-trader-benchmarks.sh --skip-default-checks \
+  --receipt-run-dir /path/outside-repo/paired-run-01 \
+  --receipt-inputs /path/outside-repo/frozen-dataset > /path/outside-repo/receipt-01.json
+
+# 4. Verify any recorded transcript byte-for-byte offline (zero network / zero API key)
+./scripts/run-controlled-ai-benchmark.sh replay-transcript \
+  --dataset /path/outside-repo/frozen-dataset \
+  --transcript /path/outside-repo/run-01/transcript-trial-1.json --json
+
+# 5. Or expose only the loopback HTTP Controlled Historical MCP server to external MCP clients
+CONTROLLED_MCP_TOKEN="$(openssl rand -hex 24)" \
+./scripts/run-controlled-ai-benchmark.sh serve-mcp \
+  --dataset /path/outside-repo/frozen-dataset \
+  --desk long-term-player --as-of 2026-01-05 \
+  --token-env CONTROLLED_MCP_TOKEN --json
+```
 
 ## Standalone Local Independence (Apache-2.0 — Optional Platform Subscription)
 
