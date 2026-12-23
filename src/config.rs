@@ -352,6 +352,12 @@ pub struct AgentConfig {
     pub news_review_terms: Vec<String>,
     #[serde(default)]
     pub news_review_material_only: bool,
+    /// Optional cooldown between news-triggered reviews in seconds (`0` = default 180s; `60..=3600`).
+    #[serde(default)]
+    pub news_review_cooldown_seconds: u64,
+    /// Optional minimum disturbance score (`0.35..=0.95`) for direct-symbol non-catalyst news wakes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub news_review_min_score: Option<f64>,
     /// Optional daemon cycle interval outside 04:00–20:00 ET / holidays (`0` = disabled, uses `interval_seconds`).
     #[serde(default = "default_closed_interval_seconds")]
     pub closed_interval_seconds: u64,
@@ -580,6 +586,8 @@ impl Default for AgentConfig {
             price_review_move_bps: 0,
             news_review_terms: Vec::new(),
             news_review_material_only: false,
+            news_review_cooldown_seconds: 0,
+            news_review_min_score: None,
             closed_interval_seconds: DEFAULT_CLOSED_INTERVAL_SECONDS,
             weekend_interval_seconds: DEFAULT_WEEKEND_INTERVAL_SECONDS,
             execution_env: ExecutionEnv::Paper,
@@ -725,6 +733,12 @@ impl AgentConfig {
                 "price_review_move_bps" => cfg.price_review_move_bps = value.expect_u64(&key)?,
                 "news_review_material_only" => {
                     cfg.news_review_material_only = value.expect_bool(&key)?
+                }
+                "news_review_cooldown_seconds" => {
+                    cfg.news_review_cooldown_seconds = value.expect_u64(&key)?
+                }
+                "news_review_min_score" => {
+                    cfg.news_review_min_score = Some(value.expect_f64(&key)?)
                 }
                 "news_review_terms" => {
                     cfg.news_review_terms
@@ -1293,6 +1307,22 @@ impl AgentConfig {
                 reason,
             })?;
             self.risk_overrides.allow_extended_hours = Some(allow_ext);
+        }
+        if let Some(v) = non_empty_env(env, "QUANTVIBE_NEWS_REVIEW_COOLDOWN_SECONDS") {
+            let secs = v.trim().parse::<u64>().map_err(|_| ConfigError::InvalidField {
+                field: "QUANTVIBE_NEWS_REVIEW_COOLDOWN_SECONDS".to_string(),
+                value: v.clone(),
+                reason: "expected non-negative integer seconds".to_string(),
+            })?;
+            self.news_review_cooldown_seconds = secs;
+        }
+        if let Some(v) = non_empty_env(env, "QUANTVIBE_NEWS_REVIEW_MIN_SCORE") {
+            let score = v.trim().parse::<f64>().map_err(|_| ConfigError::InvalidField {
+                field: "QUANTVIBE_NEWS_REVIEW_MIN_SCORE".to_string(),
+                value: v.clone(),
+                reason: "expected finite float in 0.35..=0.95".to_string(),
+            })?;
+            self.news_review_min_score = Some(score);
         }
         if let Some(v) = non_empty_env(env, "QUANTVIBE_REQUIRE_BRACKET_ON_ENTRY") {
             let req_bracket = parse_bool_str(&v).map_err(|reason| ConfigError::InvalidField {

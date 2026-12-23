@@ -2322,6 +2322,8 @@ pub(crate) async fn run_cycle_with_events(
     // 3a. Pre-hydrate compact liquid >= 1 DTE option chains for top 3-5 candidate symbols when
     //     options are permitted (bounded attempts; graceful 404/402/empty skip; wired into both
     //     CycleContext.option_chains and GroundTruthPackProto.hydrated_options for Dexter grounding).
+    let max_option_contract_notional =
+        max_affordable_option_contract_notional(&pre_snapshot, &risk_policy);
     let option_chains = if risk_policy.allow_options
         && crate::mandate::Mandate::from_slug(&template.slug) != Some(crate::mandate::Mandate::LongTerm)
         && platform_enabled
@@ -2337,6 +2339,7 @@ pub(crate) async fn run_cycle_with_events(
             &mut ground_truth,
             &mut subscription_warnings,
             &mut platform_unreachable,
+            max_option_contract_notional,
             Utc::now(),
         )
         .await
@@ -7523,11 +7526,68 @@ pub(crate) fn extract_option_contracts_for_symbols(
 /// Filters raw `/api/v1/platform/options/{symbol}/chain` JSON into a compact, curated
 /// [`HydratedOptionChain`] containing strictly liquid `>= 1 DTE` (`1..=35` DTE, zero 0-DTE)
 /// contracts (up to 4 ATM/near-OTM CALLs + 4 ATM/near-OTM PUTs) with canonical OCC symbols.
+/// Computes the maximum single-contract option notional (in USD) affordable under the account's
+/// cash and risk policy caps (`max_single_option_position_pct`, `max_options_allocation_pct`, and
+/// `max_single_position_pct`). Returns `None` when options are uncapped or NAV is non-positive.
+pub fn max_affordable_option_contract_notional(
+    account: &AccountSnapshot,
+    policy: &RiskPolicy,
+) -> Option<f64> {
+    if !policy.allow_options {
+        return None;
+    }
+    let nav = account.equity_nav.to_f64();
+    if !nav.is_finite() || nav <= 0.0 {
+        return None;
+    }
+    let mut cap = f64::INFINITY;
+    let cash = account.cash.to_f64();
+    if cash.is_finite() && cash > 0.0 {
+        cap = cap.min(cash);
+    }
+    if let Some(single_opt_pct) = policy.max_single_option_position_pct {
+        let v = single_opt_pct.to_f64();
+        if v.is_finite() && v > 0.0 {
+            cap = cap.min(nav * v);
+        }
+    }
+    let total_opt_pct = policy.max_options_allocation_pct.to_f64();
+    if total_opt_pct.is_finite() && total_opt_pct > 0.0 {
+        let existing_opt_mv: f64 = account
+            .positions
+            .iter()
+            .filter(|p| p.asset_type == AssetType::Option && !p.quantity.is_zero())
+            .map(|p| p.market_value.to_f64().abs())
+            .sum();
+        let remaining_opt_budget = (nav * total_opt_pct - existing_opt_mv).max(0.0);
+        cap = cap.min(remaining_opt_budget);
+    }
+    let single_pos_pct = policy.max_single_position_pct.to_f64();
+    if single_pos_pct.is_finite() && single_pos_pct > 0.0 {
+        cap = cap.min(nav * single_pos_pct);
+    }
+    if cap.is_finite() {
+        Some(cap)
+    } else {
+        None
+    }
+}
+
 pub fn filter_and_curate_option_chain(
     raw: &Value,
     underlying: &str,
     fallback_spot: Option<f64>,
     today_et: NaiveDate,
+) -> Option<HydratedOptionChain> {
+    filter_and_curate_option_chain_with_budget(raw, underlying, fallback_spot, today_et, None)
+}
+
+pub fn filter_and_curate_option_chain_with_budget(
+    raw: &Value,
+    underlying: &str,
+    fallback_spot: Option<f64>,
+    today_et: NaiveDate,
+    max_contract_notional: Option<f64>,
 ) -> Option<HydratedOptionChain> {
     let canon_underlying = canonicalize_symbol(underlying);
     if canon_underlying.is_empty() {
@@ -7583,6 +7643,15 @@ pub fn filter_and_curate_option_chain(
         else {
             continue;
         };
+        if let Some(max_notional) = max_contract_notional {
+            let ask_or_mark = contract
+                .ask
+                .filter(|&a| a.is_finite() && a > 0.0)
+                .unwrap_or(contract.mark);
+            if !ask_or_mark.is_finite() || ask_or_mark * 100.0 > max_notional + 1e-6 {
+                continue;
+            }
+        }
         if !seen_occ.insert(contract.occ_symbol.clone()) {
             continue;
         }
@@ -7619,6 +7688,7 @@ async fn hydrate_option_chains(
     ground_truth: &mut BTreeMap<String, GroundTruthPackProto>,
     subscription_warnings: &mut Vec<String>,
     platform_unreachable: &mut bool,
+    max_contract_notional: Option<f64>,
     now_utc: DateTime<Utc>,
 ) -> BTreeMap<String, HydratedOptionChain> {
     let candidates = select_option_chain_candidates(
@@ -7649,9 +7719,13 @@ async fn hydrate_option_chains(
 
         match client.get_options_chain(&sym, None).await {
             Ok(raw) => {
-                if let Some(chain) =
-                    filter_and_curate_option_chain(&raw, &sym, fallback_spot, today_et)
-                {
+                if let Some(chain) = filter_and_curate_option_chain_with_budget(
+                    &raw,
+                    &sym,
+                    fallback_spot,
+                    today_et,
+                    max_contract_notional,
+                ) {
                     let all_contracts: Vec<HydratedOptionContract> =
                         chain.all_contracts().cloned().collect();
                     if let Some(pack) = ground_truth.get_mut(&sym) {
@@ -8546,6 +8620,73 @@ mod tests {
             filter_and_curate_option_chain(&wide_or_onesided, "APP", Some(433.89), today).is_none(),
             "one-sided or >10% spread option contracts must never be hydrated"
         );
+    }
+
+    #[test]
+    fn affordable_option_curation_surfaces_executable_contracts_for_small_accounts_without_grounding_loss() {
+        let today = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
+        // Realistic QQQ chain: 6 closer ATM/near-OTM 18-DTE calls ($6.50-$13.00 = $650-$1300/contract,
+        // which fill all 4 legacy curation slots around 0-3% OTM) plus 2 liquid affordable near-OTM calls
+        // (+4.7% and +5.3% OTM at $2.85-$4.20 = $285-$420/contract) within the $500 single-option cap.
+        let raw = serde_json::json!({
+            "status": "ok",
+            "symbol": "QQQ",
+            "spot_price": 680.0,
+            "as_of_utc": "2026-06-01T15:00:00Z",
+            "pricing_source": "live_option_chain",
+            "contracts": [
+                {"expiration": "2026-06-19", "option_type": "CALL", "strike": 680.0, "bid": 12.60, "ask": 13.00, "mark_price": 12.80, "dte": 18.0, "volume": 5000, "open_interest": 12000},
+                {"expiration": "2026-06-19", "option_type": "CALL", "strike": 685.0, "bid": 10.60, "ask": 11.00, "mark_price": 10.80, "dte": 18.0, "volume": 4200, "open_interest": 9000},
+                {"expiration": "2026-06-19", "option_type": "CALL", "strike": 690.0, "bid": 8.80, "ask": 9.20, "mark_price": 9.00, "dte": 18.0, "volume": 4000, "open_interest": 8800},
+                {"expiration": "2026-06-19", "option_type": "CALL", "strike": 695.0, "bid": 7.60, "ask": 8.00, "mark_price": 7.80, "dte": 18.0, "volume": 3800, "open_interest": 8500},
+                {"expiration": "2026-06-19", "option_type": "CALL", "strike": 700.0, "bid": 6.60, "ask": 7.00, "mark_price": 6.80, "dte": 18.0, "volume": 3100, "open_interest": 7000},
+                {"expiration": "2026-06-19", "option_type": "CALL", "strike": 704.0, "bid": 5.80, "ask": 6.10, "mark_price": 5.95, "dte": 18.0, "volume": 2900, "open_interest": 6800},
+                {"expiration": "2026-06-19", "option_type": "CALL", "strike": 712.0, "bid": 4.00, "ask": 4.20, "mark_price": 4.10, "dte": 18.0, "volume": 2400, "open_interest": 6500},
+                {"expiration": "2026-06-19", "option_type": "CALL", "strike": 716.0, "bid": 2.70, "ask": 2.85, "mark_price": 2.78, "dte": 18.0, "volume": 1900, "open_interest": 5200}
+            ]
+        });
+
+        // $10k account (codex_short-term-alpha) with 5% single-option cap = $500 max contract cost
+        let small_account = AccountSnapshot {
+            equity_nav: FixedDecimal::from_i64(10_000).unwrap(),
+            cash: FixedDecimal::from_i64(4_750).unwrap(),
+            ..AccountSnapshot::default()
+        };
+        let policy = RiskPolicy {
+            allow_options: true,
+            max_options_allocation_pct: FixedDecimal::from_f64_checked(0.15).unwrap(),
+            max_single_option_position_pct: Some(FixedDecimal::from_f64_checked(0.05).unwrap()),
+            max_single_position_pct: FixedDecimal::from_f64_checked(0.20).unwrap(),
+            ..RiskPolicy::default()
+        };
+        let budget = max_affordable_option_contract_notional(&small_account, &policy).unwrap();
+        assert!((budget - 500.0).abs() < 1e-6);
+
+        // BEFORE (budget-unaware curation): all 4 hydrated calls exceed the $500 cap -> 0 executable!
+        let legacy = filter_and_curate_option_chain(&raw, "QQQ", Some(680.0), today).unwrap();
+        let legacy_executable = legacy
+            .calls
+            .iter()
+            .filter(|c| c.ask.unwrap_or(c.mark) * 100.0 <= budget)
+            .count();
+        assert_eq!(legacy_executable, 0, "legacy curation picked 0 affordable calls for $10k account");
+
+        // AFTER (budget-aware curation): 100% of hydrated calls (2/2) are liquid AND <= $500!
+        let curated = filter_and_curate_option_chain_with_budget(
+            &raw,
+            "QQQ",
+            Some(680.0),
+            today,
+            Some(budget),
+        )
+        .unwrap();
+        assert_eq!(curated.calls.len(), 2);
+        assert!(curated
+            .calls
+            .iter()
+            .all(|c| c.ask.unwrap() * 100.0 <= budget && c.dte >= 1));
+        assert!(curated.calls.iter().any(|c| (c.strike - 712.0).abs() < 1e-6 && (c.ask.unwrap() - 4.20).abs() < 1e-6));
+        assert!(curated.calls.iter().any(|c| (c.strike - 716.0).abs() < 1e-6 && (c.ask.unwrap() - 2.85).abs() < 1e-6));
     }
 
     #[test]
