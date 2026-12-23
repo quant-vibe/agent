@@ -8,9 +8,26 @@ The user timer starts a Rust process at 06:15, 12:15, 17:15 and 21:15 New York t
 
 Each attempt that reaches the recorder writes a content-addressed JSON report and atomically refreshes `latest.json`. Successful service runs also check the history hashes. Failed feeds produce a failed report and nonzero exit. Startup failures appear in the service journal. Inspect both the finish time and the service result. Treat reports older than ten hours as stale. The next timer event retries automatically. Keep history private. Local hashes detect accidental changes and do not establish independent custody or detect deletion of every older report.
 
-Use `observations.order` for array labels. The last 45 calendar days of observations include the first paper mark from the exchange close through 65 minutes later, with daylight time and early closes respected. Require consistent endpoint accounting, positive NAV and capital, no intervening flows or capital changes, and adjusted SPY prices captured after the close. Require adjacent sessions on all three series. Compute compounded returns, percentage point differences after multiplying by 100, and peak-to-trough drawdowns over one, five and 21 sessions. A gap leaves affected windows empty. `last_complete` includes its own end date. A later feed correction leaves earlier snapshots intact.
+Use `observations.order` for array labels. The observation window (default 45 calendar days, configurable from 7 to 1,095 days or `0` for all available curve history up to 1,095 days) includes the first paper mark from the exchange close through 65 minutes later, with daylight time and early closes respected. Require consistent endpoint accounting, positive NAV and capital, no intervening flows or capital changes, and adjusted SPY prices captured after the close. Require adjacent sessions on all three series for the joint comparison, and also evaluate each desk independently against SPY for horizon sample gates so a gap on one horizon cannot distort the other. Compute compounded returns, percentage point differences after multiplying by 100, peak-to-trough drawdowns over 1, 5, 21, 63 and 252 sessions (plus the contiguous tail and longest unbroken contiguous run, with calendar spans aligned to `quant-agent benchmark`), per-desk winning/losing sessions, worst single-session and 5-session excess, and data-quality audits (profile vs recent-run vs local bundled template versions, full-curve accounting inconsistencies, cash flows, distinct funded capital levels, fill price-plausibility counts, post-close mark lags, and SPY close reconciliation). A gap leaves affected windows empty. `last_complete` includes its own end date. A later feed correction leaves earlier snapshots intact.
 
-These are descriptive paper observations. Post-close mark times can differ, version labels can be mixed, adjustments can change, and the personal live account is outside this sample. Report token coverage separately for each recent sample. Overlapping samples cannot be added. An unknown count never implies free usage. Keep `approval` at `unproven` for every diagnostic outcome.
+These are descriptive paper observations. Post-close mark times can differ, version labels can be mixed, adjustments can change, and the personal live account is outside this sample. Report token coverage separately for each recent sample. Overlapping samples cannot be added. An unknown count never implies free usage. Keep `approval` at `unproven` and `eligible_for_promotion` at `false` at the top level and on every desk gate for every diagnostic outcome.
+
+## On-demand reusable verification (no timer or `plan.json` required)
+
+Agents and operators can verify current public paper performance against SPY directly from a repository checkout using the committed script [`scripts/verify-trader-performance.sh`](../scripts/verify-trader-performance.sh) (which wraps `examples/benchmark_monitor` in standalone mode and respects `QUANTVIBE_API_BASE_URL` in `--observe-only` mode without hardcoding endpoints; remote URLs must be HTTPS public origins and plain HTTP is restricted to literal loopback IPs):
+
+```sh
+# Live read-only audit over the last 45 calendar days (text summary)
+./scripts/verify-trader-performance.sh
+
+# Full available history + atomically freeze raw payloads and canonical inputs.sha256 outside Git
+./scripts/verify-trader-performance.sh --days 0 --save-snapshot "$HOME/.cache/quant/snapshots/$(date -u +%Y%m%dT%H%M%SZ)"
+
+# Deterministic offline verification from a frozen snapshot (verifies inputs.sha256; zero network calls)
+./scripts/verify-trader-performance.sh --from-snapshot "$HOME/.cache/quant/snapshots/<stamp>" --json
+```
+
+Raw snapshots must always be saved outside the Git working tree: `scripts/verify-trader-performance.sh --save-snapshot` rejects destinations inside the repository, and `benchmark_monitor --save-snapshot` atomically commits into a brand-new mode-`0700` directory (refusing existing paths and symlinks). Offline `--from-snapshot` replay verifies exact directory contents, canonical LF-terminated `inputs.sha256`, and `capture.json` metadata (including `source_origin` and `captured_at_utc <= now`), and refuses widening `--days` beyond the captured window. On a cold Cargo cache, run `cargo fetch --locked` once or set `BENCHMARK_MONITOR_BIN`. For offline regressions, `quant-agent benchmark`, paired comparisons, ledger verification, and archive replay, use [`scripts/verify-trader-benchmarks.sh`](../scripts/verify-trader-benchmarks.sh).
 
 ## Registered comparison
 
