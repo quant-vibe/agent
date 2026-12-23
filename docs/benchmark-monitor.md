@@ -17,17 +17,23 @@ These are descriptive paper observations. Post-close mark times can differ, vers
 Agents and operators can verify current public paper performance against SPY directly from a repository checkout using the committed script [`scripts/verify-trader-performance.sh`](../scripts/verify-trader-performance.sh) (which wraps `examples/benchmark_monitor` in standalone mode and respects `QUANTVIBE_API_BASE_URL` in `--observe-only` mode without hardcoding endpoints; remote URLs must be HTTPS public origins and plain HTTP is restricted to literal loopback IPs):
 
 ```sh
-# Live read-only audit over the last 45 calendar days (text summary)
-./scripts/verify-trader-performance.sh
+# Live read-only audit over the last 45 calendar days compared against the frozen baseline
+./scripts/verify-trader-performance.sh --compare-baseline docs/studies/baselines/baseline-2026-12-23.json
+
+# Strictly offline validation of a frozen baseline JSON and pinned repo file alignment
+./scripts/verify-trader-performance.sh --verify-baseline docs/studies/baselines/baseline-2026-12-23.json --json
 
 # Full available history + atomically freeze raw payloads and canonical inputs.sha256 outside Git
 ./scripts/verify-trader-performance.sh --days 0 --save-snapshot "$HOME/.cache/quant/snapshots/$(date -u +%Y%m%dT%H%M%SZ)"
 
 # Deterministic offline verification from a frozen snapshot (verifies inputs.sha256; zero network calls)
-./scripts/verify-trader-performance.sh --from-snapshot "$HOME/.cache/quant/snapshots/<stamp>" --json
+./scripts/verify-trader-performance.sh --from-snapshot "$HOME/.cache/quant/snapshots/<stamp>" --compare-baseline docs/studies/baselines/baseline-2026-12-23.json --json
+
+# Freeze a new append-only baseline JSON from a captured snapshot (never overwrites existing baselines)
+./scripts/verify-trader-performance.sh --from-snapshot "$HOME/.cache/quant/snapshots/<stamp>" --write-baseline docs/studies/baselines/baseline-YYYY-MM-DD.json --baseline-id baseline-YYYY-MM-DD
 ```
 
-Raw snapshots must always be saved outside the Git working tree: `scripts/verify-trader-performance.sh --save-snapshot` rejects destinations inside the repository, and `benchmark_monitor --save-snapshot` atomically commits into a brand-new mode-`0700` directory (refusing existing paths and symlinks). Offline `--from-snapshot` replay verifies exact directory contents, canonical LF-terminated `inputs.sha256`, and `capture.json` metadata (including `source_origin` and `captured_at_utc <= now`), and refuses widening `--days` beyond the captured window. On a cold Cargo cache, run `cargo fetch --locked` once or set `BENCHMARK_MONITOR_BIN`. For offline regressions, `quant-agent benchmark`, paired comparisons, ledger verification, and archive replay, use [`scripts/verify-trader-benchmarks.sh`](../scripts/verify-trader-benchmarks.sh).
+Raw snapshots must always be saved outside the Git working tree: `scripts/verify-trader-performance.sh --save-snapshot` rejects destinations inside the repository, and `benchmark_monitor --save-snapshot` atomically commits into a brand-new mode-`0700` directory (refusing existing paths and symlinks). Offline `--from-snapshot` replay verifies exact directory contents, canonical LF-terminated `inputs.sha256`, and `capture.json` metadata (including `source_origin` and `captured_at_utc <= now`), and refuses widening `--days` beyond the captured window. Committed baseline records under [`docs/studies/baselines/`](studies/baselines/README.md) contain only non-identifying derived metrics, canonical acceptance thresholds, and SHA-256 digests (`approval: "unproven"`, `eligible_for_promotion: false`); `--compare-baseline` emits descriptive drift deltas (`is_paired_proof: false`) and points to the exact `before_source` strategy fingerprint needed for a paired `trader_evidence compare` proof. On a cold Cargo cache, run `cargo fetch --locked` once or set `BENCHMARK_MONITOR_BIN`. For offline regressions, `quant-agent benchmark`, paired comparisons, ledger and baseline verification, and archive replay, use [`scripts/verify-trader-benchmarks.sh`](../scripts/verify-trader-benchmarks.sh).
 
 ## Registered comparison
 

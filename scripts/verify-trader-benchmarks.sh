@@ -8,6 +8,7 @@ set -euo pipefail
 CALLER_PWD="$(pwd -P)"
 SCRIPT_DIR="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd -P -- "$SCRIPT_DIR/.." && pwd -P)"
+unset QUANTVIBE_API_BASE_URL
 
 HAS_GNU_REALPATH_M=0
 if command -v realpath >/dev/null 2>&1 && realpath -m -- / >/dev/null 2>&1; then
@@ -127,19 +128,23 @@ usage() {
 Usage: scripts/verify-trader-benchmarks.sh [OPTIONS]
 
 Run the repository's offline AI trader mathematical regressions, benchmark checks,
-paired study comparisons, evidence ledger verification, and archive replay checks.
+paired study comparisons, evidence ledger verification, frozen baseline integrity checks,
+and archive replay checks.
 
 Baseline checks (run by default unless --skip-default-checks is set):
   1. cargo test --offline --locked --lib mandate::tests
   2. cargo test --offline --locked --test benchmark
   3. cargo test --offline --locked --example trader_evidence --example historical_screen --example benchmark_monitor
   4. cargo run  --offline --locked --example trader_evidence -- check [--base <COMMIT_SHA>]
+  5. cargo run  --offline --locked --example benchmark_monitor -- --verify-baseline <FILE> --repo-root .
+     (for every committed docs/studies/baselines/baseline-*.json; fails closed if none exist)
 
 Additional / targeted checks (both `--flag value` and `--flag=value` are accepted):
   --base <REF_OR_SHA>         Commit SHA or git ref for `trader_evidence check --base`
                               (default: `git rev-parse origin/main`; fails closed if absent
                               unless `--no-base` is explicitly passed)
   --no-base                   Explicitly run `trader_evidence check` without `--base`
+  --verify-baseline <FILE>    Run offline `benchmark_monitor --verify-baseline <FILE> --repo-root .`
   --benchmark-input <FILE>    Run offline `quant-agent benchmark --input <FILE>`
   --json                      Pass `--json` to `quant-agent benchmark` (requires
                               `--skip-default-checks` and no other stdout-emitting checks so
@@ -157,7 +162,7 @@ Additional / targeted checks (both `--flag value` and `--flag=value` are accepte
   --full                      Also run full `cargo test`, offline `live-harness-e2e` `canary_`
                               probes, `cargo clippy --all-targets --all-features -- -D warnings`,
                               and shell script syntax + `--help` checks
-  --skip-default-checks       Skip the 4 baseline checks and run only requested targeted checks
+  --skip-default-checks       Skip the 5 baseline checks and run only requested targeted checks
   --allow-cargo-fetch         Omit `--offline` on Cargo commands if local crate cache is cold
   -h, --help                  Show this help message
 
@@ -170,11 +175,14 @@ Environment:
   CARGO_BUILD_JOBS            Optional Cargo parallelism (default: 3)
 
 Examples:
-  # Standard pre-PR offline scientific & benchmark verification
+  # Standard pre-PR offline scientific, ledger, and frozen baseline verification
   ./scripts/verify-trader-benchmarks.sh
 
   # Full CI-equivalent offline check
   ./scripts/verify-trader-benchmarks.sh --full
+
+  # Verify a specific frozen baseline JSON offline
+  ./scripts/verify-trader-benchmarks.sh --skip-default-checks --verify-baseline docs/studies/baselines/baseline-2026-12-23.json
 
   # Evaluate a predeclared offline net-vs-SPY series JSON (clean JSON stdout for jq)
   ./scripts/verify-trader-benchmarks.sh --skip-default-checks --benchmark-input /path/to/series.json --json | jq .
@@ -189,6 +197,7 @@ EOF
 
 BASE_SHA=""
 NO_BASE=0
+VERIFY_BASELINE=""
 BENCHMARK_INPUT=""
 BENCHMARK_JSON=0
 PAIRED_STUDY=""
@@ -212,137 +221,213 @@ require_nonempty_value() {
   fi
 }
 
+require_two_token_value() {
+  local flag="$1"
+  local val="$2"
+  require_nonempty_value "$flag" "$val"
+  if [[ "$val" == -* ]]; then
+    echo "ERROR: $flag requires a value (got flag-like token '$val'; prefix literal '-' paths with './' or use '$flag=$val')" >&2
+    exit 2
+  fi
+}
+
+require_nonflag_value() {
+  local flag="$1"
+  local val="$2"
+  require_nonempty_value "$flag" "$val"
+  if [[ "$val" == -* ]]; then
+    echo "ERROR: $flag value must not start with '-': $val" >&2
+    exit 2
+  fi
+}
+
+reject_duplicate_str() {
+  local flag="$1"
+  local existing="$2"
+  if [[ -n "$existing" ]]; then
+    echo "ERROR: $flag cannot be specified multiple times" >&2
+    exit 2
+  fi
+}
+
+reject_duplicate_bool() {
+  local flag="$1"
+  local existing="$2"
+  if ((existing != 0)); then
+    echo "ERROR: $flag cannot be specified multiple times" >&2
+    exit 2
+  fi
+}
+
 while (($# > 0)); do
   case "$1" in
     --base)
       [[ $# -ge 2 ]] || { echo "ERROR: --base requires a commit SHA or git ref" >&2; exit 2; }
-      require_nonempty_value "--base" "$2"
+      reject_duplicate_str "--base" "$BASE_SHA"
+      require_nonflag_value "--base" "$2"
       BASE_SHA="$2"
       shift 2
       ;;
     --base=*)
       val="${1#*=}"
-      require_nonempty_value "--base" "$val"
+      reject_duplicate_str "--base" "$BASE_SHA"
+      require_nonflag_value "--base" "$val"
       BASE_SHA="$val"
       shift
       ;;
     --no-base)
+      reject_duplicate_bool "--no-base" "$NO_BASE"
       NO_BASE=1
+      shift
+      ;;
+    --verify-baseline)
+      [[ $# -ge 2 ]] || { echo "ERROR: --verify-baseline requires a baseline JSON file path" >&2; exit 2; }
+      reject_duplicate_str "--verify-baseline" "$VERIFY_BASELINE"
+      require_two_token_value "--verify-baseline" "$2"
+      VERIFY_BASELINE="$(anchor_caller_path "$2")"
+      shift 2
+      ;;
+    --verify-baseline=*)
+      val="${1#*=}"
+      reject_duplicate_str "--verify-baseline" "$VERIFY_BASELINE"
+      require_nonempty_value "--verify-baseline" "$val"
+      VERIFY_BASELINE="$(anchor_caller_path "$val")"
       shift
       ;;
     --benchmark-input)
       [[ $# -ge 2 ]] || { echo "ERROR: --benchmark-input requires a JSON file path" >&2; exit 2; }
-      require_nonempty_value "--benchmark-input" "$2"
+      reject_duplicate_str "--benchmark-input" "$BENCHMARK_INPUT"
+      require_two_token_value "--benchmark-input" "$2"
       BENCHMARK_INPUT="$(anchor_caller_path "$2")"
       shift 2
       ;;
     --benchmark-input=*)
       val="${1#*=}"
+      reject_duplicate_str "--benchmark-input" "$BENCHMARK_INPUT"
       require_nonempty_value "--benchmark-input" "$val"
       BENCHMARK_INPUT="$(anchor_caller_path "$val")"
       shift
       ;;
     --json)
+      reject_duplicate_bool "--json" "$BENCHMARK_JSON"
       BENCHMARK_JSON=1
       shift
       ;;
     --paired-study)
       [[ $# -ge 2 ]] || { echo "ERROR: --paired-study requires a JSON file path" >&2; exit 2; }
-      require_nonempty_value "--paired-study" "$2"
+      reject_duplicate_str "--paired-study" "$PAIRED_STUDY"
+      require_two_token_value "--paired-study" "$2"
       PAIRED_STUDY="$(anchor_caller_path "$2")"
       shift 2
       ;;
     --paired-study=*)
       val="${1#*=}"
+      reject_duplicate_str "--paired-study" "$PAIRED_STUDY"
       require_nonempty_value "--paired-study" "$val"
       PAIRED_STUDY="$(anchor_caller_path "$val")"
       shift
       ;;
     --trader)
       [[ $# -ge 2 ]] || { echo "ERROR: --trader requires a trader slug" >&2; exit 2; }
-      require_nonempty_value "--trader" "$2"
+      reject_duplicate_str "--trader" "$TRADER_SLUG"
+      require_nonflag_value "--trader" "$2"
       TRADER_SLUG="$2"
       shift 2
       ;;
     --trader=*)
       val="${1#*=}"
-      require_nonempty_value "--trader" "$val"
+      reject_duplicate_str "--trader" "$TRADER_SLUG"
+      require_nonflag_value "--trader" "$val"
       TRADER_SLUG="$val"
       shift
       ;;
     --reproduce-inputs)
       [[ $# -ge 2 ]] || { echo "ERROR: --reproduce-inputs requires a directory" >&2; exit 2; }
-      require_nonempty_value "--reproduce-inputs" "$2"
+      reject_duplicate_str "--reproduce-inputs" "$REPRODUCE_INPUTS"
+      require_two_token_value "--reproduce-inputs" "$2"
       REPRODUCE_INPUTS="$(anchor_caller_path "$2")"
       shift 2
       ;;
     --reproduce-inputs=*)
       val="${1#*=}"
+      reject_duplicate_str "--reproduce-inputs" "$REPRODUCE_INPUTS"
       require_nonempty_value "--reproduce-inputs" "$val"
       REPRODUCE_INPUTS="$(anchor_caller_path "$val")"
       shift
       ;;
     --replay-checkout)
       [[ $# -ge 2 ]] || { echo "ERROR: --replay-checkout requires a directory" >&2; exit 2; }
-      require_nonempty_value "--replay-checkout" "$2"
+      reject_duplicate_str "--replay-checkout" "$REPLAY_CHECKOUT"
+      require_two_token_value "--replay-checkout" "$2"
       REPLAY_CHECKOUT="$(anchor_caller_path "$2")"
       shift 2
       ;;
     --replay-checkout=*)
       val="${1#*=}"
+      reject_duplicate_str "--replay-checkout" "$REPLAY_CHECKOUT"
       require_nonempty_value "--replay-checkout" "$val"
       REPLAY_CHECKOUT="$(anchor_caller_path "$val")"
       shift
       ;;
     --receipt-run-dir)
       [[ $# -ge 2 ]] || { echo "ERROR: --receipt-run-dir requires a directory" >&2; exit 2; }
-      require_nonempty_value "--receipt-run-dir" "$2"
+      reject_duplicate_str "--receipt-run-dir" "$RECEIPT_RUN_DIR"
+      require_two_token_value "--receipt-run-dir" "$2"
       RECEIPT_RUN_DIR="$(anchor_caller_path "$2")"
       shift 2
       ;;
     --receipt-run-dir=*)
       val="${1#*=}"
+      reject_duplicate_str "--receipt-run-dir" "$RECEIPT_RUN_DIR"
       require_nonempty_value "--receipt-run-dir" "$val"
       RECEIPT_RUN_DIR="$(anchor_caller_path "$val")"
       shift
       ;;
     --receipt-inputs)
       [[ $# -ge 2 ]] || { echo "ERROR: --receipt-inputs requires a directory" >&2; exit 2; }
-      require_nonempty_value "--receipt-inputs" "$2"
+      reject_duplicate_str "--receipt-inputs" "$RECEIPT_INPUTS"
+      require_two_token_value "--receipt-inputs" "$2"
       RECEIPT_INPUTS="$(anchor_caller_path "$2")"
       shift 2
       ;;
     --receipt-inputs=*)
       val="${1#*=}"
+      reject_duplicate_str "--receipt-inputs" "$RECEIPT_INPUTS"
       require_nonempty_value "--receipt-inputs" "$val"
       RECEIPT_INPUTS="$(anchor_caller_path "$val")"
       shift
       ;;
     --monitor-state)
       [[ $# -ge 2 ]] || { echo "ERROR: --monitor-state requires a directory" >&2; exit 2; }
-      require_nonempty_value "--monitor-state" "$2"
+      reject_duplicate_str "--monitor-state" "$MONITOR_STATE"
+      require_two_token_value "--monitor-state" "$2"
       MONITOR_STATE="$(anchor_caller_path "$2")"
       shift 2
       ;;
     --monitor-state=*)
       val="${1#*=}"
+      reject_duplicate_str "--monitor-state" "$MONITOR_STATE"
       require_nonempty_value "--monitor-state" "$val"
       MONITOR_STATE="$(anchor_caller_path "$val")"
       shift
       ;;
     --check-release-gate)
+      reject_duplicate_bool "--check-release-gate" "$CHECK_RELEASE"
       CHECK_RELEASE=1
       shift
       ;;
     --full)
+      reject_duplicate_bool "--full" "$RUN_FULL"
       RUN_FULL=1
       shift
       ;;
     --skip-default-checks)
+      reject_duplicate_bool "--skip-default-checks" "$SKIP_DEFAULT"
       SKIP_DEFAULT=1
       shift
       ;;
     --allow-cargo-fetch)
+      reject_duplicate_bool "--allow-cargo-fetch" "$ALLOW_CARGO_FETCH"
       ALLOW_CARGO_FETCH=1
       shift
       ;;
@@ -362,8 +447,8 @@ if [[ -n "$BASE_SHA" && "$NO_BASE" -eq 1 ]]; then
   echo "ERROR: --base and --no-base cannot be combined" >&2
   exit 2
 fi
-if [[ -n "$BASE_SHA" && "$BASE_SHA" == -* ]]; then
-  echo "ERROR: --base must not begin with '-': $BASE_SHA" >&2
+if ((SKIP_DEFAULT == 1)) && { [[ -n "$BASE_SHA" ]] || ((NO_BASE == 1)); }; then
+  echo "ERROR: --base and --no-base cannot be combined with --skip-default-checks" >&2
   exit 2
 fi
 if [[ -n "$PAIRED_STUDY" && -z "$TRADER_SLUG" ]] || [[ -z "$PAIRED_STUDY" && -n "$TRADER_SLUG" ]]; then
@@ -378,7 +463,7 @@ if ((BENCHMARK_JSON == 1)) && [[ -z "$BENCHMARK_INPUT" ]]; then
   echo "ERROR: --json requires --benchmark-input <FILE>" >&2
   exit 2
 fi
-if ((BENCHMARK_JSON == 1)) && { ((SKIP_DEFAULT == 0 || RUN_FULL == 1 || CHECK_RELEASE == 1)) || [[ -n "$PAIRED_STUDY" || -n "$REPRODUCE_INPUTS" || -n "$RECEIPT_RUN_DIR" || -n "$MONITOR_STATE" ]]; }; then
+if ((BENCHMARK_JSON == 1)) && { ((SKIP_DEFAULT == 0 || RUN_FULL == 1 || CHECK_RELEASE == 1)) || [[ -n "$VERIFY_BASELINE" || -n "$PAIRED_STUDY" || -n "$REPRODUCE_INPUTS" || -n "$RECEIPT_RUN_DIR" || -n "$MONITOR_STATE" ]]; }; then
   echo "ERROR: --json requires --skip-default-checks and cannot be combined with other checks (keeps stdout pure JSON)" >&2
   exit 2
 fi
@@ -387,7 +472,7 @@ if [[ -n "$RECEIPT_RUN_DIR" && -z "$RECEIPT_INPUTS" ]] || [[ -z "$RECEIPT_RUN_DI
   exit 2
 fi
 if ((SKIP_DEFAULT == 1 && RUN_FULL == 0 && CHECK_RELEASE == 0)) && \
-   [[ -z "$BENCHMARK_INPUT" && -z "$PAIRED_STUDY" && -z "$REPRODUCE_INPUTS" && -z "$RECEIPT_RUN_DIR" && -z "$MONITOR_STATE" ]]; then
+   [[ -z "$VERIFY_BASELINE" && -z "$BENCHMARK_INPUT" && -z "$PAIRED_STUDY" && -z "$REPRODUCE_INPUTS" && -z "$RECEIPT_RUN_DIR" && -z "$MONITOR_STATE" ]]; then
   echo "ERROR: --skip-default-checks requires at least one targeted verification option" >&2
   exit 2
 fi
@@ -452,17 +537,29 @@ run_trader_evidence() {
   fi
 }
 
+run_benchmark_monitor_offline() {
+  (
+    unset QUANTVIBE_API_BASE_URL
+    if [[ -n "$RESOLVED_BENCHMARK_MONITOR_BIN" ]]; then
+      "$RESOLVED_BENCHMARK_MONITOR_BIN" "$@"
+    else
+      ensure_cargo_ready "$REPO_ROOT"
+      cargo run "${CARGO_NET_FLAGS[@]}" --example benchmark_monitor -- "$@"
+    fi
+  )
+}
+
 cd -- "$REPO_ROOT"
 
 if ((SKIP_DEFAULT == 0)); then
   ensure_cargo_ready "$REPO_ROOT"
-  echo "==> [1/4] Running mandate mathematical unit tests" >&2
+  echo "==> [1/5] Running mandate mathematical unit tests" >&2
   cargo test "${CARGO_NET_FLAGS[@]}" --lib mandate::tests
 
-  echo "==> [2/4] Running offline benchmark CLI integration tests" >&2
+  echo "==> [2/5] Running offline benchmark CLI integration tests" >&2
   cargo test "${CARGO_NET_FLAGS[@]}" --test benchmark
 
-  echo "==> [3/4] Running trader_evidence, historical_screen, and benchmark_monitor tests" >&2
+  echo "==> [3/5] Running trader_evidence, historical_screen, and benchmark_monitor tests" >&2
   cargo test "${CARGO_NET_FLAGS[@]}" --example trader_evidence --example historical_screen --example benchmark_monitor
 
   CHECK_ARGS=(check)
@@ -484,8 +581,25 @@ if ((SKIP_DEFAULT == 0)); then
     fi
     CHECK_ARGS+=(--base "$BASE_SHA")
   fi
-  echo "==> [4/4] Running trader_evidence ${CHECK_ARGS[*]}" >&2
+  echo "==> [4/5] Running trader_evidence ${CHECK_ARGS[*]}" >&2
   run_trader_evidence "${CHECK_ARGS[@]}"
+
+  echo "==> [5/5] Verifying committed frozen baselines under docs/studies/baselines/" >&2
+  shopt -s nullglob
+  BASELINE_FILES=("$REPO_ROOT"/docs/studies/baselines/*.json)
+  shopt -u nullglob
+  if ((${#BASELINE_FILES[@]} == 0)); then
+    echo "ERROR: no frozen baseline files found under docs/studies/baselines/" >&2
+    exit 1
+  fi
+  for baseline_file in "${BASELINE_FILES[@]}"; do
+    base_name="$(basename -- "$baseline_file")"
+    if [[ "$base_name" != baseline-*.json ]]; then
+      echo "ERROR: unexpected non-baseline JSON file under docs/studies/baselines/: $baseline_file" >&2
+      exit 1
+    fi
+    run_benchmark_monitor_offline --verify-baseline "$baseline_file" --repo-root "$REPO_ROOT"
+  done
 fi
 
 if ((RUN_FULL == 1)); then
@@ -506,6 +620,11 @@ if ((RUN_FULL == 1)); then
   done
   ./scripts/verify-trader-performance.sh --help >/dev/null
   ./scripts/verify-trader-benchmarks.sh --help >/dev/null
+fi
+
+if [[ -n "$VERIFY_BASELINE" ]]; then
+  echo "==> Verifying frozen baseline $VERIFY_BASELINE" >&2
+  run_benchmark_monitor_offline --verify-baseline "$VERIFY_BASELINE" --repo-root "$REPO_ROOT"
 fi
 
 if [[ -n "$BENCHMARK_INPUT" ]]; then
@@ -557,15 +676,7 @@ fi
 
 if [[ -n "$MONITOR_STATE" ]]; then
   echo "==> Verifying recurring monitor history integrity in $MONITOR_STATE" >&2
-  (
-    unset QUANTVIBE_API_BASE_URL
-    if [[ -n "$RESOLVED_BENCHMARK_MONITOR_BIN" ]]; then
-      "$RESOLVED_BENCHMARK_MONITOR_BIN" --state "$MONITOR_STATE" --verify
-    else
-      ensure_cargo_ready "$REPO_ROOT"
-      cargo run "${CARGO_NET_FLAGS[@]}" --example benchmark_monitor -- --state "$MONITOR_STATE" --verify
-    fi
-  )
+  run_benchmark_monitor_offline --state "$MONITOR_STATE" --verify
 fi
 
 if ((CHECK_RELEASE == 1)); then

@@ -60,19 +60,22 @@ Alternatively, point `QUANT_AGENT_DECISION_FILE=/path/to/decision.json` for batc
 Use the committed, deterministic verification scripts rather than ad-hoc HTTP/JSON commands whenever inspecting live paper trader results, checking SPY benchmarks, or validating strategy revisions:
 
 ```bash
-# 1. Actual public paper performance vs split/dividend-adjusted SPY (read-only)
-./scripts/verify-trader-performance.sh
+# 1. Actual public paper performance vs split/dividend-adjusted SPY and frozen baseline (read-only)
+./scripts/verify-trader-performance.sh --compare-baseline docs/studies/baselines/baseline-2026-12-23.json
+
+# Validate the immutable incumbent baseline offline (zero network calls)
+./scripts/verify-trader-performance.sh --verify-baseline docs/studies/baselines/baseline-2026-12-23.json --json
 
 # Capture an immutable snapshot outside the repo and replay it deterministically offline
 ./scripts/verify-trader-performance.sh --days 0 --save-snapshot "$HOME/.cache/quant/snapshots/$(date -u +%Y%m%dT%H%M%SZ)"
-./scripts/verify-trader-performance.sh --from-snapshot "$HOME/.cache/quant/snapshots/<stamp>" --json
+./scripts/verify-trader-performance.sh --from-snapshot "$HOME/.cache/quant/snapshots/<stamp>" --compare-baseline docs/studies/baselines/baseline-2026-12-23.json --json
 
-# 2. Offline mathematical regressions, evidence ledger, and benchmark verification suite
+# 2. Offline mathematical regressions, evidence ledger, frozen baselines, and benchmark verification suite
 #    (strictly offline by default; run `cargo fetch --locked` once on a cold crate cache)
 ./scripts/verify-trader-benchmarks.sh
 ./scripts/verify-trader-benchmarks.sh --skip-default-checks --benchmark-input /path/to/series.json --json
 ./scripts/verify-trader-benchmarks.sh --skip-default-checks --paired-study /path/to/study.json --trader short-term-alpha
 ```
 
-- **Fail-closed interpretation:** Public paper telemetry diagnostics always report `approval=unproven` and `eligible_for_promotion: false` at the top level and on every desk gate. Passing software tests or descriptive paper snapshots never proves out-of-sample alpha or authorizes promotion; follow [AGENTS.md](AGENTS.md#required-before-every-ai-trader-change), [docs/trader-research.md](docs/trader-research.md), [docs/reproducibility.md](docs/reproducibility.md), [docs/benchmark.md](docs/benchmark.md), and [docs/benchmark-monitor.md](docs/benchmark-monitor.md).
+- **Fail-closed interpretation:** Public paper telemetry diagnostics and `--compare-baseline` deltas always report `approval=unproven` and `eligible_for_promotion: false` at the top level and on every desk gate. Passing software tests or descriptive paper snapshots never proves out-of-sample alpha or authorizes promotion; anchor paired studies to the frozen incumbent baseline in [docs/studies/baselines/README.md](docs/studies/baselines/README.md) and follow [AGENTS.md](AGENTS.md#required-before-every-ai-trader-change), [docs/trader-research.md](docs/trader-research.md), [docs/reproducibility.md](docs/reproducibility.md), [docs/benchmark.md](docs/benchmark.md), and [docs/benchmark-monitor.md](docs/benchmark-monitor.md).
 
