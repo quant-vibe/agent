@@ -75,7 +75,16 @@ Use the committed, deterministic verification scripts rather than ad-hoc HTTP/JS
 ./scripts/verify-trader-benchmarks.sh
 ./scripts/verify-trader-benchmarks.sh --skip-default-checks --benchmark-input /path/to/series.json --json
 ./scripts/verify-trader-benchmarks.sh --skip-default-checks --paired-study /path/to/study.json --trader short-term-alpha
+
+# 3. Reproducible real-AI-API benchmark restricted strictly to our Controlled Historical MCP server
+./scripts/run-controlled-ai-benchmark.sh validate-dataset --dataset /path/outside-repo/frozen-dataset --json
+OPENAI_API_KEY=... ./scripts/run-controlled-ai-benchmark.sh run-arm \
+  --dataset /path/outside-repo/frozen-dataset --desk short-term-alpha \
+  --baseline-file docs/studies/baselines/baseline-2026-12-23.json \
+  --model gpt-4.1-mini --temperature 0.0 --seed 42 --trials 3 --out-dir /path/outside-repo/run-01
+./scripts/run-controlled-ai-benchmark.sh replay-transcript \
+  --dataset /path/outside-repo/frozen-dataset --transcript /path/outside-repo/run-01/transcript-trial-1.json --json
 ```
 
-- **Fail-closed interpretation:** Public paper telemetry diagnostics and `--compare-baseline` deltas always report `approval=unproven` and `eligible_for_promotion: false` at the top level and on every desk gate. Passing software tests or descriptive paper snapshots never proves out-of-sample alpha or authorizes promotion; anchor paired studies to the frozen incumbent baseline in [docs/studies/baselines/README.md](docs/studies/baselines/README.md) and follow [AGENTS.md](AGENTS.md#required-before-every-ai-trader-change), [docs/trader-research.md](docs/trader-research.md), [docs/reproducibility.md](docs/reproducibility.md), [docs/benchmark.md](docs/benchmark.md), and [docs/benchmark-monitor.md](docs/benchmark-monitor.md).
+- **Fail-closed interpretation:** Public paper telemetry diagnostics, `--compare-baseline` deltas, and controlled MCP transcripts always report `approval=unproven` and `eligible_for_promotion: false` at the top level and on every desk gate. Passing software tests, descriptive paper snapshots, or offline transcript replay never proves out-of-sample alpha or authorizes promotion; anchor paired studies to the frozen incumbent baseline in [docs/studies/baselines/README.md](docs/studies/baselines/README.md) and follow [AGENTS.md](AGENTS.md#required-before-every-ai-trader-change), [docs/controlled-ai-benchmark.md](docs/controlled-ai-benchmark.md), [docs/trader-research.md](docs/trader-research.md), [docs/reproducibility.md](docs/reproducibility.md), [docs/benchmark.md](docs/benchmark.md), and [docs/benchmark-monitor.md](docs/benchmark-monitor.md).
 

@@ -134,7 +134,7 @@ and archive replay checks.
 Baseline checks (run by default unless --skip-default-checks is set):
   1. cargo test --offline --locked --lib mandate::tests
   2. cargo test --offline --locked --test benchmark
-  3. cargo test --offline --locked --example trader_evidence --example historical_screen --example benchmark_monitor
+  3. cargo test --offline --locked --example trader_evidence --example historical_screen --example benchmark_monitor --example ai_benchmark
   4. cargo run  --offline --locked --example trader_evidence -- check [--base <COMMIT_SHA>]
   5. cargo run  --offline --locked --example benchmark_monitor -- --verify-baseline <FILE> --repo-root .
      (for every committed docs/studies/baselines/baseline-*.json; fails closed if none exist)
@@ -559,8 +559,8 @@ if ((SKIP_DEFAULT == 0)); then
   echo "==> [2/5] Running offline benchmark CLI integration tests" >&2
   cargo test "${CARGO_NET_FLAGS[@]}" --test benchmark
 
-  echo "==> [3/5] Running trader_evidence, historical_screen, and benchmark_monitor tests" >&2
-  cargo test "${CARGO_NET_FLAGS[@]}" --example trader_evidence --example historical_screen --example benchmark_monitor
+  echo "==> [3/5] Running trader_evidence, historical_screen, benchmark_monitor, and ai_benchmark tests" >&2
+  cargo test "${CARGO_NET_FLAGS[@]}" --example trader_evidence --example historical_screen --example benchmark_monitor --example ai_benchmark
 
   CHECK_ARGS=(check)
   if ((NO_BASE == 0)); then
@@ -620,6 +620,7 @@ if ((RUN_FULL == 1)); then
   done
   ./scripts/verify-trader-performance.sh --help >/dev/null
   ./scripts/verify-trader-benchmarks.sh --help >/dev/null
+  ./scripts/run-controlled-ai-benchmark.sh --help >/dev/null
 fi
 
 if [[ -n "$VERIFY_BASELINE" ]]; then
