@@ -350,11 +350,7 @@ impl RegimePolicyOverrides {
         match (remote, baseline) {
             (None, None) => None,
             (None, Some(b)) => Some(b.clone()),
-            (Some(r), None) => {
-                if r.enabled == Some(false) {
-                    return Some(r.clone());
-                }
-                Some(Self {
+            (Some(r), None) => Some(Self {
                     enabled: r.enabled,
                     correction_watch_max_net_long_fraction: clamp_double_opt(
                         r.correction_watch_max_net_long_fraction,
@@ -391,8 +387,7 @@ impl RegimePolicyOverrides {
                         None,
                         defaults.max_short_vix_ratio,
                     ),
-                })
-            }
+                }),
             (Some(r), Some(b)) => {
                 let b_enabled = b.enabled.unwrap_or(true);
                 let enabled = if b_enabled {
@@ -487,7 +482,10 @@ fn find_cycle_field<'a>(root: &'a Value, keys: &[&str]) -> Option<&'a Value> {
 
 impl MarketCycleSnapshot {
     pub fn from_json(root: &Value) -> Result<Self, String> {
-        let available = root.get("available").and_then(Value::as_bool).unwrap_or(true);
+        let available = root
+            .get("available")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let as_of_date = root
             .get("as_of_date")
             .and_then(Value::as_str)
@@ -604,31 +602,36 @@ pub fn evaluate_regime_guidance(
 
     let Some(snap) = snapshot.filter(|s| s.available) else {
         return EffectiveRegimeGuidance {
-            active: false,
+            active: true,
             phase: None,
             max_net_long_fraction: None,
-            allow_new_shorts: true,
+            allow_new_shorts: false,
             bear_short_instrument_mode: policy.bear_short_instrument_mode,
-            block_reason_new_short: None,
+            block_reason_new_short: Some(
+                "market cycle snapshot unavailable while regime_policy is enabled".to_string(),
+            ),
             recommended_short_trim_fraction: None,
             bear_continuation_prob_pct: None,
             vix_ratio: None,
-            summary: "regime_policy enabled, market cycle snapshot unavailable".to_string(),
+            summary: "regime_policy enabled, market cycle snapshot unavailable (fail closed on new shorts)".to_string(),
         };
     };
 
     let Some(phase) = snap.phase else {
         return EffectiveRegimeGuidance {
-            active: false,
+            active: true,
             phase: None,
             max_net_long_fraction: None,
-            allow_new_shorts: true,
+            allow_new_shorts: false,
             bear_short_instrument_mode: policy.bear_short_instrument_mode,
-            block_reason_new_short: None,
+            block_reason_new_short: Some(
+                "market cycle phase missing while regime_policy is enabled".to_string(),
+            ),
             recommended_short_trim_fraction: None,
             bear_continuation_prob_pct: snap.bear_continuation_prob_pct,
             vix_ratio: snap.vix_ratio,
-            summary: "regime_policy enabled, market cycle phase missing".to_string(),
+            summary: "regime_policy enabled, market cycle phase missing (fail closed on new shorts)"
+                .to_string(),
         };
     };
 
@@ -636,14 +639,29 @@ pub fn evaluate_regime_guidance(
     let mut allow_new_shorts = true;
     let mut block_reason_new_short = None;
     let mut recommended_short_trim_fraction = None;
-    let mut short_mode = BearShortInstrumentMode::AnyPermitted;
+    let short_mode = policy.bear_short_instrument_mode;
 
-    if let (Some(cap), Some(vr)) = (policy.max_short_vix_ratio, snap.vix_ratio) {
-        if vr > cap {
-            allow_new_shorts = false;
-            block_reason_new_short = Some(format!(
-                "VIX ratio {vr} exceeds max_short_vix_ratio {cap}"
-            ));
+    if let Some(cap) = policy.max_short_vix_ratio {
+        match snap.vix_ratio {
+            Some(vr) if !vr.is_positive() => {
+                allow_new_shorts = false;
+                block_reason_new_short = Some(format!(
+                    "VIX ratio {vr} is non-positive (fail closed under max_short_vix_ratio {cap})"
+                ));
+            }
+            Some(vr) if vr > cap => {
+                allow_new_shorts = false;
+                block_reason_new_short = Some(format!(
+                    "VIX ratio {vr} exceeds max_short_vix_ratio {cap}"
+                ));
+            }
+            None => {
+                allow_new_shorts = false;
+                block_reason_new_short = Some(format!(
+                    "VIX ratio missing (fail closed under max_short_vix_ratio {cap})"
+                ));
+            }
+            _ => {}
         }
     }
 
@@ -654,7 +672,6 @@ pub fn evaluate_regime_guidance(
         }
         MarketCyclePhase::BearTrend => {
             max_net_long_fraction = policy.bear_trend_max_net_long_fraction;
-            short_mode = policy.bear_short_instrument_mode;
             if allow_new_shorts {
                 match snap.bear_continuation_prob_pct {
                     Some(prob) if prob < policy.bear_continuation_min_prob_pct => {
@@ -718,11 +735,9 @@ fn check_inverse_flag_in_json(v: &Value) -> Option<bool> {
             return Some(b);
         }
     }
-    for key in ["signed_leverage", "leverage"] {
-        if let Some(f) = v.get(key).and_then(Value::as_f64) {
-            if f.is_finite() && f != 0.0 {
-                return Some(f < 0.0);
-            }
+    if let Some(f) = v.get("signed_leverage").and_then(Value::as_f64) {
+        if f.is_finite() && f != 0.0 {
+            return Some(f < 0.0);
         }
     }
     for key in ["asset_class", "entity_type"] {

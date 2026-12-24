@@ -522,7 +522,18 @@ impl Curve {
     }
 }
 
+fn format_excess_status(excess_pp: f64, beat: bool, tol_pp: f64) -> String {
+    if excess_pp.abs() <= tol_pp {
+        return format!("0.00 pp (tie within {tol_pp:.0e} pp tol, beat={beat})");
+    }
+    if excess_pp.abs() < 0.005 {
+        return format!("{excess_pp:+.6} pp (beat={beat})");
+    }
+    format!("{excess_pp:+.2} pp (beat={beat})")
+}
+
 pub fn format_human_report(r: &BenchmarkReport) -> String {
+    let tol_pp = NET_RETURN_CONSISTENCY_TOL * 100.0;
     let mut out = format!(
         "QuantVibe Conditional Offline Net-vs-{} Check ({})\n  mode={:?} | predeclared_at={} | source={} | verification_ref={} | auto_promotion={}\n  both_system_traders={} | all_conditional_outperformed={}\n",
         r.benchmark_symbol, r.check_kind, r.evaluation_mode, r.predeclared_at, r.source_id,
@@ -530,14 +541,19 @@ pub fn format_human_report(r: &BenchmarkReport) -> String {
         r.both_system_traders_present, r.all_traders_conditional_offline_outperformed
     );
     for t in &r.traders {
+        let ex_1x = format_excess_status(t.net_excess_pct_pts, t.beats_spy_net_1x, tol_pp);
+        let ex_2x = format_excess_status(
+            t.stress_2x_excess_pct_pts,
+            t.beats_spy_net_2x_stress,
+            tol_pp,
+        );
         out.push_str(&format!(
-            "\n[{}] verdict={:?} | eligible_offline={} | dd_guard={}\n  window  : {}..{} ({} sessions / {}d; min {} / {}d)\n  returns : SPY={:+.2}% | gross={:+.2}% | net_1x={:+.2}% | net_2x={:+.2}%\n  excess  : net_1x={:+.2} pp (beat={}) | net_2x={:+.2} pp (beat={})\n  drawdown: SPY={:.2}% | net_1x={:.2}% (delta {:+.2} pp) | net_2x={:.2}%\n  friction: sum={:.2} bps | avg={:.2} bps/d | drag_1x={:.2} pp | drag_2x={:.2} pp\n",
+            "\n[{}] verdict={:?} | eligible_offline={} | dd_guard={}\n  window  : {}..{} ({} sessions / {}d; min {} / {}d)\n  returns : SPY={:+.2}% | gross={:+.2}% | net_1x={:+.2}% | net_2x={:+.2}%\n  excess  : net_1x={ex_1x} | net_2x={ex_2x}\n  drawdown: SPY={:.2}% | net_1x={:.2}% (delta {:+.2} pp) | net_2x={:.2}%\n  friction: sum={:.2} bps | avg={:.2} bps/d | drag_1x={:.2} pp | drag_2x={:.2} pp\n",
             t.trader_id, t.verdict, t.eligible_offline, t.respects_drawdown_guard,
             t.start_date, t.end_date, t.sample_count, t.calendar_span_days,
             t.min_sessions_required, t.min_calendar_days_required,
             t.spy_compounded_return_pct, t.gross_compounded_return_pct, t.net_compounded_return_pct,
-            t.stress_2x_compounded_return_pct, t.net_excess_pct_pts, t.beats_spy_net_1x,
-            t.stress_2x_excess_pct_pts, t.beats_spy_net_2x_stress, t.spy_max_drawdown_pct,
+            t.stress_2x_compounded_return_pct, t.spy_max_drawdown_pct,
             t.net_max_drawdown_pct, t.net_drawdown_delta_pct_pts, t.stress_2x_max_drawdown_pct,
             t.sum_daily_friction_bps, t.avg_daily_friction_bps, t.compounded_friction_drag_pct_pts,
             t.stress_2x_friction_drag_pct_pts
@@ -551,4 +567,79 @@ pub fn format_human_report(r: &BenchmarkReport) -> String {
     }
     out.push_str(&format!("\nNote: {}\n", r.disclaimer));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration;
+
+    fn sample_input(days: usize, friction_per_day: f64, extra_excess: f64) -> BenchmarkInput {
+        let mut dates = Vec::with_capacity(days);
+        let mut cur = NaiveDate::from_ymd_opt(2025, 1, 2).unwrap();
+        while dates.len() < days {
+            if !matches!(cur.weekday(), Weekday::Sat | Weekday::Sun) {
+                dates.push(cur.format("%Y-%m-%d").to_string());
+            }
+            cur += Duration::days(1);
+        }
+        BenchmarkInput {
+            benchmark_symbol: "SPY".to_string(),
+            benchmark_return_basis: BenchmarkReturnBasis::TotalReturn,
+            evaluation_mode: EvaluationMode::PredeclaredOutOfSample,
+            predeclared_at: "2025-01-01".to_string(),
+            source_id: "unit-test".to_string(),
+            verification_ref: Some("ref-1".to_string()),
+            spy_sessions: dates
+                .iter()
+                .map(|d| SpySession {
+                    date: d.clone(),
+                    total_return: 0.001,
+                })
+                .collect(),
+            traders: vec![TraderSeriesInput {
+                trader_id: "system-short-term-alpha".to_string(),
+                sessions: dates
+                    .iter()
+                    .map(|d| TraderSession {
+                        date: d.clone(),
+                        gross_return: 0.001 + 2.0 * friction_per_day + extra_excess,
+                        friction_cost: friction_per_day,
+                        reported_net_return: None,
+                    })
+                    .collect(),
+            }],
+        }
+    }
+
+    #[test]
+    fn sum_friction_at_or_below_tolerance_is_ineligible_and_tiny_excess_is_reported_honestly() {
+        assert_eq!(NET_RETURN_CONSISTENCY_TOL, 1e-9);
+        // Exact boundary: sum_friction == 1e-9 (placed on a single day among 65).
+        let mut at_tol = sample_input(65, 0.0, 0.001);
+        at_tol.traders[0].sessions[0].friction_cost = 1e-9;
+        let rep = evaluate_benchmark(&at_tol).unwrap();
+        assert!(!rep.traders[0].eligible_offline);
+        assert_eq!(rep.traders[0].verdict, BenchmarkVerdict::Ineligible);
+
+        // Just above 1e-9 with real excess passes friction gate.
+        let mut above_tol = sample_input(65, 0.0, 0.001);
+        above_tol.traders[0].sessions[0].friction_cost = 2e-9;
+        let rep_ok = evaluate_benchmark(&above_tol).unwrap();
+        assert!(rep_ok.traders[0].eligible_offline);
+
+        // Tiny excess within tie tolerance is not reported as outperformance or -0.00 pp.
+        let tied = sample_input(65, 0.0001, 0.0);
+        let rep_tied = evaluate_benchmark(&tied).unwrap();
+        assert!(!rep_tied.traders[0].beats_spy_net_2x_stress);
+        let text = format_human_report(&rep_tied);
+        assert!(text.contains("tie within 1e-7 pp tol"), "got:\n{text}");
+        assert!(!text.contains("-0.00 pp"), "got:\n{text}");
+
+        // Small nonzero excess above tolerance prints 6 decimals instead of "+0.00 pp".
+        let tiny_pos = format_excess_status(0.00025, true, 1e-7);
+        assert_eq!(tiny_pos, "+0.000250 pp (beat=true)");
+        let tiny_neg_tie = format_excess_status(-1e-9, false, 1e-7);
+        assert!(tiny_neg_tie.starts_with("0.00 pp (tie within"));
+    }
 }

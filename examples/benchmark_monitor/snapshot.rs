@@ -111,9 +111,12 @@ fn is_disallowed_remote_ipv6(ip: Ipv6Addr) -> bool {
     }
     let segs = ip.segments();
     let is_global_unicast = (segs[0] & 0xe000) == 0x2000;
+    // RFC 6890 / RFC 2928 IETF Protocol Assignments (2001::/23: 2001:0000:: - 2001:01ff:ffff:...)
+    let is_ietf_protocol = segs[0] == 0x2001 && (segs[1] & 0xfe00) == 0x0000;
     let is_doc = segs[0] == 0x2001 && segs[1] == 0x0db8;
     let is_6to4 = segs[0] == 0x2002;
     !is_global_unicast
+        || is_ietf_protocol
         || is_doc
         || is_6to4
         || ip.is_loopback()

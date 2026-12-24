@@ -94,6 +94,58 @@ pub fn symbols_equal(a: &str, b: &str) -> bool {
     canonicalize_symbol(a) == canonicalize_symbol(b)
 }
 
+/// Maps well-known compact (separator-less) OCC US share-class roots to their
+/// canonical dotted equity form (`BRKB` -> `BRK.B`, `BRKA` -> `BRK.A`,
+/// `BFB` -> `BF.B`, `BFA` -> `BF.A`).
+pub(crate) fn canonicalize_compact_share_class(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "BRKA" => Some("BRK.A"),
+        "BRKB" => Some("BRK.B"),
+        "BFA" => Some("BF.A"),
+        "BFB" => Some("BF.B"),
+        _ => None,
+    }
+}
+
+/// Canonicalizes an underlying ticker or OCC option root to its consistent dotted
+/// form (`BRKB` / `BRK-B` / `BRK.B` -> `BRK.B`, `BFB` / `BF-B` -> `BF.B`,
+/// standard tickers preserved uppercase).
+pub(crate) fn canonicalize_occ_underlying_root(raw: &str) -> String {
+    if let Some(dotted) = canonicalize_compact_share_class(raw) {
+        return dotted.to_string();
+    }
+    canonicalize_symbol(raw)
+}
+
+/// Returns a compact (separator-stripped) key for a US share-class ticker matching
+/// [`US_SHARE_CLASS_LETTERS`] (`BRK.B` / `BRK-B` / `BRKB` -> `BRKB`, `HEI.A` -> `HEIA`).
+/// Standard tickers, OCC contracts, and foreign suffixes (e.g. `AZN.L`) are unchanged.
+pub(crate) fn compact_share_class(raw: &str) -> String {
+    let canon = canonicalize_symbol(raw);
+    if let Some((root, class_ch)) = parse_us_share_class(&canon) {
+        return format!("{root}{class_ch}");
+    }
+    canon
+}
+
+fn compact_underlying_key(raw: &str) -> String {
+    let up = raw.trim().to_ascii_uppercase();
+    if let Some((root, _, _, _)) = parse_occ_option_symbol_full(&up) {
+        return compact_share_class(&root);
+    }
+    compact_share_class(&up)
+}
+
+/// Returns `true` when `a` and `b` resolve to the same underlying root across
+/// OCC option contracts and dotted/dashed/compact US share-class spellings
+/// matching [`US_SHARE_CLASS_LETTERS`] (e.g. `BRK.B` <-> `BRKB260619C00450000`,
+/// `BF-B` <-> `BFB`, `HEI.A` <-> `HEIA...`).
+pub(crate) fn same_underlying(a: &str, b: &str) -> bool {
+    let ka = compact_underlying_key(a);
+    let kb = compact_underlying_key(b);
+    !ka.is_empty() && ka == kb
+}
+
 /// Splits a cited metric key into `(canonical_symbol, metric_name)`, properly
 /// handling dotted US share-class prefixes such as `BRK.B.spot_price` and
 /// `brk.b.roic_5y_median` as well as dashed forms `BRK-B.spot_price` and
@@ -197,5 +249,28 @@ mod tests {
             Some(("NVDA".into(), "spot_price".into()))
         );
         assert_eq!(split_cited_metric_key("spot_price"), None);
+    }
+
+    #[test]
+    fn normalizes_compact_us_share_class_underlyings_without_altering_canonicalize_symbol() {
+        assert_eq!(canonicalize_symbol("BRK-B"), "BRK.B");
+        assert_eq!(canonicalize_symbol("BRKB"), "BRKB");
+        assert_eq!(canonicalize_occ_underlying_root("BRKB"), "BRK.B");
+        assert_eq!(canonicalize_occ_underlying_root("BRKA"), "BRK.A");
+        assert_eq!(canonicalize_occ_underlying_root("BFB"), "BF.B");
+        assert_eq!(canonicalize_occ_underlying_root("BFA"), "BF.A");
+        assert_eq!(canonicalize_occ_underlying_root("BRK-B"), "BRK.B");
+        assert_eq!(canonicalize_occ_underlying_root("NVDA"), "NVDA");
+
+        assert!(same_underlying("BRK.B", "BRKB"));
+        assert!(same_underlying("BRK-B", "BRKB260619C00450000"));
+        assert!(same_underlying("BRK.A", "BRKA260619P00600000"));
+        assert!(same_underlying("BF.B", "BFB260619C00040000"));
+        assert!(same_underlying("BF.A", "BFA"));
+        assert!(same_underlying("HEI.A", "HEIA260619C00200000"));
+        assert!(!same_underlying("BRK.A", "BRK.B"));
+        assert!(!same_underlying("BRK.A", "BRKB260619C00450000"));
+        assert!(!same_underlying("AZN.L", "AZNL"));
+        assert!(!same_underlying("NVDA", "MSFT"));
     }
 }

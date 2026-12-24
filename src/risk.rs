@@ -9,7 +9,10 @@ use crate::regime_policy::{
     evaluate_regime_guidance, is_inverse_etf_instrument, BearShortInstrumentMode,
     EffectiveRegimeGuidance, MarketCycleSnapshot, RegimePolicy,
 };
-use crate::symbols::{canonicalize_symbol, symbols_equal, to_dash_alias};
+use crate::symbols::{
+    canonicalize_occ_underlying_root, canonicalize_symbol, compact_share_class, same_underlying,
+    symbols_equal, to_dash_alias,
+};
 use crate::templates::TemplateRiskProfile;
 use crate::wire::{GroundTruthPackProto, HydratedOptionContract};
 use chrono::{DateTime, NaiveDate, Utc};
@@ -644,12 +647,108 @@ pub(crate) fn is_terminal_open_order_status(status: &str) -> bool {
     )
 }
 
+fn is_held_order_status(status: &str) -> bool {
+    status.trim().eq_ignore_ascii_case("held")
+}
+
+/// Collects non-terminal, non-held resting orders with positive `remaining_quantity` keyed by
+/// trimmed `broker_order_ref` so contingent `"held"` bracket/OTO child legs can be skipped while
+/// their parent entry order is still open/unfilled.
+fn unfilled_open_parents(open_orders: &[OpenOrder]) -> BTreeMap<&str, &OpenOrder> {
+    let mut map = BTreeMap::new();
+    for o in open_orders {
+        if is_terminal_open_order_status(&o.status) || is_held_order_status(&o.status) {
+            continue;
+        }
+        if !o.remaining_quantity.is_positive() {
+            continue;
+        }
+        let id = o.broker_order_ref.trim();
+        if !id.is_empty() {
+            map.insert(id, o);
+        }
+    }
+    map
+}
+
+/// Returns `true` when `open` is a contingent `"held"` child leg whose `parent_order_id` refers
+/// to a still-open/unfilled non-OCO entry order (or an opposite-side parent) in `unfilled_parents`.
+/// Same-side OCO siblings (where the parent has `order_class == "oco"` and matches `open.side`)
+/// are NOT skipped here; they are deduplicated by `oco_group_id`.
+fn is_held_child_of_unfilled_parent(
+    open: &OpenOrder,
+    unfilled_parents: &BTreeMap<&str, &OpenOrder>,
+) -> bool {
+    if !is_held_order_status(&open.status) {
+        return false;
+    }
+    let Some(pid) = open
+        .parent_order_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let Some(parent) = unfilled_parents.get(pid) else {
+        return false;
+    };
+    let parent_is_oco = parent
+        .order_class
+        .as_deref()
+        .is_some_and(|c| c.trim().eq_ignore_ascii_case("oco"));
+    !parent_is_oco || parent.side != open.side
+}
+
+fn short_option_collateral_value(
+    opt_type_u: &str,
+    strike: FixedDecimal,
+    qty: FixedDecimal,
+    premium: FixedDecimal,
+    underlying_spot: Option<FixedDecimal>,
+) -> FixedDecimal {
+    let opt_mult = AssetType::Option.contract_multiplier();
+    let Some(shares_equiv) = qty.checked_mul(opt_mult).ok() else {
+        return FixedDecimal::MAX;
+    };
+    if opt_type_u == "CALL" {
+        let spot_or_strike = underlying_spot.filter(|p| p.is_positive()).unwrap_or(strike);
+        let twenty_pct = FixedDecimal::from_str_exact("0.20").unwrap();
+        let call_base = spot_or_strike
+            .checked_mul(shares_equiv)
+            .and_then(|v| v.checked_mul(twenty_pct))
+            .unwrap_or(FixedDecimal::MAX);
+        call_base.saturating_add(premium).max(premium)
+    } else {
+        let strike_col = strike.checked_mul(shares_equiv).unwrap_or(FixedDecimal::MAX);
+        premium.max(strike_col)
+    }
+}
+
+fn underlying_long_shares(symbol_qty: &BTreeMap<String, FixedDecimal>, root: &str) -> FixedDecimal {
+    let mut sum = FixedDecimal::ZERO;
+    for (s, &q) in symbol_qty {
+        if q.is_positive()
+            && parse_occ_option_symbol_full(s).is_none()
+            && same_underlying(s, root)
+        {
+            sum = sum.saturating_add(q);
+        }
+    }
+    sum
+}
+
+fn encumbered_shares_key(sym_or_root: &str) -> String {
+    compact_share_class(&symbol_underlying_root(sym_or_root))
+}
+
 fn consume_free_long_shares(
     free_long_shares: &mut BTreeMap<String, FixedDecimal>,
     root: &str,
     shares_equiv: FixedDecimal,
 ) -> Result<FixedDecimal, String> {
-    let Some(avail) = free_long_shares.get_mut(root) else {
+    let key = encumbered_shares_key(root);
+    let Some(avail) = free_long_shares.get_mut(&key) else {
         return Ok(shares_equiv);
     };
     let used = (*avail).min(shares_equiv);
@@ -683,6 +782,133 @@ pub fn oco_group_id(order: &OpenOrder) -> Option<&str> {
     None
 }
 
+/// Returns `true` when `open` belongs to this agent (`agent_order_prefix` or `exit_ag_*`
+/// protective exits managed by `ExitOrderManager`; NEVER gateway-owned `exit_tp_*`/`exit_sl_*`
+/// or manual orders). Always returns `false` when `agent_order_prefix` is `None` (post-reconcile
+/// re-evaluation and approval execution) so any uncancelled order is counted fail-closed.
+fn is_agent_owned_open_order(open: &OpenOrder, agent_order_prefix: Option<&str>) -> bool {
+    agent_order_prefix.is_some_and(|p| {
+        !p.is_empty()
+            && (open.client_order_id.starts_with(p)
+                || open.client_order_id.starts_with("exit_ag_"))
+    })
+}
+
+/// Computes resting same-side quantity on `symbol` (deduplicated by `oco_group_id`, skipping
+/// terminal orders and `"held"` child legs of unfilled bracket/OTO parents, and deferring
+/// same-symbol agent-owned orders when `ctx.agent_order_prefix` is set).
+fn resting_same_side_qty(
+    symbol: &str,
+    side: OrderSide,
+    ctx: &RiskEvalContext<'_>,
+    unfilled_parents: &BTreeMap<&str, &OpenOrder>,
+) -> FixedDecimal {
+    let mut oco_max: BTreeMap<&str, FixedDecimal> = BTreeMap::new();
+    let mut standalone = FixedDecimal::ZERO;
+    for open in ctx.open_orders {
+        if is_terminal_open_order_status(&open.status)
+            || !open.remaining_quantity.is_positive()
+            || is_held_child_of_unfilled_parent(open, unfilled_parents)
+        {
+            continue;
+        }
+        if open.side != side || !symbols_equal(&open.symbol, symbol) {
+            continue;
+        }
+        if is_agent_owned_open_order(open, ctx.agent_order_prefix) {
+            continue;
+        }
+        if let Some(gid) = oco_group_id(open) {
+            let entry = oco_max.entry(gid).or_insert(FixedDecimal::ZERO);
+            if open.remaining_quantity > *entry {
+                *entry = open.remaining_quantity;
+            }
+        } else {
+            standalone = standalone.saturating_add(open.remaining_quantity);
+        }
+    }
+    oco_max
+        .into_values()
+        .fold(standalone, FixedDecimal::saturating_add)
+}
+
+fn is_order_strictly_risk_reducing(
+    order: &OrderIntent,
+    canon_sym: &str,
+    symbol_qty: &BTreeMap<String, FixedDecimal>,
+    ctx: &RiskEvalContext<'_>,
+    unfilled_parents: &BTreeMap<&str, &OpenOrder>,
+) -> bool {
+    if !order.quantity.is_positive() {
+        return false;
+    }
+    let held_qty = symbol_qty
+        .get(canon_sym)
+        .copied()
+        .unwrap_or(FixedDecimal::ZERO);
+    let held_long = held_qty.max(FixedDecimal::ZERO);
+    let abs_short = if held_qty.is_negative() {
+        held_qty.abs().unwrap_or(FixedDecimal::MAX)
+    } else {
+        FixedDecimal::ZERO
+    };
+    let resting_qty = resting_same_side_qty(canon_sym, order.side, ctx, unfilled_parents);
+    match order.side {
+        OrderSide::Sell => {
+            let unreserved_long = held_long
+                .checked_sub(resting_qty)
+                .unwrap_or(FixedDecimal::ZERO)
+                .max(FixedDecimal::ZERO);
+            unreserved_long.is_positive()
+                && order.quantity <= unreserved_long
+                && order.position_intent != Some(PositionIntentKind::SellToOpen)
+        }
+        OrderSide::Buy => {
+            let unreserved_short = abs_short
+                .checked_sub(resting_qty)
+                .unwrap_or(FixedDecimal::ZERO)
+                .max(FixedDecimal::ZERO);
+            unreserved_short.is_positive()
+                && order.quantity <= unreserved_short
+                && order.position_intent != Some(PositionIntentKind::BuyToOpen)
+        }
+    }
+}
+
+fn check_single_option_position_cap(
+    cap_opt: Option<FixedDecimal>,
+    equity_nav: FixedDecimal,
+    projected_mv: FixedDecimal,
+    label: &str,
+) -> Result<(), (&'static str, String)> {
+    let Some(single_opt_pct) = cap_opt else {
+        return Ok(());
+    };
+    if single_opt_pct.is_negative() {
+        return Err((
+            "MAX_SINGLE_OPTION_POSITION_EXCEEDED",
+            format!(
+                "invalid negative max_single_option_position_pct ({single_opt_pct}); failing closed"
+            ),
+        ));
+    }
+    let max_single_opt_usd = equity_nav.checked_mul(single_opt_pct).map_err(|_| {
+        (
+            "ARITHMETIC_ERROR",
+            "max single option position cap overflow".to_string(),
+        )
+    })?;
+    if projected_mv > max_single_opt_usd {
+        return Err((
+            "MAX_SINGLE_OPTION_POSITION_EXCEEDED",
+            format!(
+                "projected {label} {projected_mv} exceeds max single option cap {max_single_opt_usd} ({single_opt_pct} of equity {equity_nav})"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Computes total deployed capital in fixed-point USD across open positions (long market value,
 /// short non-option gross notional, and uncovered short-option collateral without double-counting
 /// covered-call equity shares) plus pending opening-order exposure.
@@ -704,7 +930,8 @@ pub fn compute_current_invested_usd(
             .map_err(|_| format!("position {sym} quantity overflow"))?;
         held_qty_by_sym.insert(sym.clone(), next);
         if pos.asset_type != AssetType::Option && pos.quantity.is_positive() {
-            let entry = free_long_shares.entry(sym).or_insert(FixedDecimal::ZERO);
+            let key = encumbered_shares_key(&sym);
+            let entry = free_long_shares.entry(key).or_insert(FixedDecimal::ZERO);
             *entry = entry
                 .checked_add(pos.quantity)
                 .map_err(|_| "long underlying share overflow".to_string())?;
@@ -740,6 +967,17 @@ pub fn compute_current_invested_usd(
                 .map_err(|_| format!("position {sym} notional overflow"))?
         };
         if !abs_mv.is_positive() {
+            let is_worthless_long_option = pos.asset_type == AssetType::Option
+                && pos.quantity.is_positive()
+                && !pos.market_value.is_negative()
+                && !pos.mark_price.is_negative()
+                && !spot_prices
+                    .get(&sym)
+                    .copied()
+                    .is_some_and(FixedDecimal::is_positive);
+            if is_worthless_long_option {
+                continue;
+            }
             return Err(format!(
                 "position {sym} lacks positive market_value or mark_price for target_invested_cap_usd check"
             ));
@@ -747,7 +985,7 @@ pub fn compute_current_invested_usd(
 
         if pos.asset_type == AssetType::Option && pos.quantity.is_negative() {
             let (root, opt_type_u, strike) = match parse_occ_option_symbol_full(&sym) {
-                Some((r, t, s, _)) => (r, t, s),
+                Some((r, t, s, _)) => (symbol_underlying_root(&r), t, s),
                 None => match (pos.option_type.as_deref(), pos.strike) {
                     (Some(t), Some(s)) if s.is_positive() => {
                         (symbol_underlying_root(&sym), t.trim().to_ascii_uppercase(), s)
@@ -799,9 +1037,13 @@ pub fn compute_current_invested_usd(
         }
     }
 
+    let unfilled_parents = unfilled_open_parents(open_orders);
     let mut oco_seen_max: BTreeMap<(String, String, u8), FixedDecimal> = BTreeMap::new();
     for open in open_orders {
-        if !open.remaining_quantity.is_positive() || is_terminal_open_order_status(&open.status) {
+        if !open.remaining_quantity.is_positive()
+            || is_terminal_open_order_status(&open.status)
+            || is_held_child_of_unfilled_parent(open, &unfilled_parents)
+        {
             continue;
         }
         let open_sym = canonicalize_symbol(&open.symbol);
@@ -831,7 +1073,7 @@ pub fn compute_current_invested_usd(
                     closed
                 }
                 OrderSide::Buy if held.is_negative() => {
-                    let abs_short = held.abs().unwrap_or(FixedDecimal::ZERO);
+                    let abs_short = held.abs().unwrap_or(FixedDecimal::MAX);
                     let closed = abs_short.min(incremental);
                     *held = held.checked_add(closed).unwrap_or(FixedDecimal::ZERO);
                     closed
@@ -851,12 +1093,13 @@ pub fn compute_current_invested_usd(
         }
 
         let open_exposure = if open.asset_type == AssetType::Option && open.side == OrderSide::Sell {
-            let Some((root, opt_type_u, strike, _)) = parse_occ_option_symbol_full(&open_sym) else {
+            let Some((raw_root, opt_type_u, strike, _)) = parse_occ_option_symbol_full(&open_sym) else {
                 return Err(format!(
                     "pending short option order {} has unparseable OCC symbol {open_sym}",
                     open.client_order_id
                 ));
             };
+            let root = symbol_underlying_root(&raw_root);
             let shares_equiv = opening_qty
                 .checked_mul(opt_mult)
                 .map_err(|_| format!("open order {} share-equivalent overflow", open.client_order_id))?;
@@ -902,7 +1145,7 @@ pub fn compute_current_invested_usd(
                     .map_err(|_| format!("open order {} put collateral overflow", open.client_order_id))?;
                 prem.max(strike_col)
             }
-        } else if opening_qty == open.remaining_quantity && open.notional.is_some_and(FixedDecimal::is_positive) {
+        } else if opening_qty == open.quantity && open.notional.is_some_and(FixedDecimal::is_positive) {
             open.notional.unwrap()
         } else if let Some(px) = open
             .limit_price
@@ -1022,18 +1265,53 @@ pub fn compute_daily_drawdown_status(
     snapshot: &AccountSnapshot,
     policy: &RiskPolicy,
 ) -> DailyDrawdownStatus {
+    let fail_closed = |effective_max_loss_usd: Option<FixedDecimal>,
+                       reason: String|
+     -> DailyDrawdownStatus {
+        DailyDrawdownStatus {
+            loss_usd: FixedDecimal::MAX,
+            loss_pct: FixedDecimal::ONE,
+            effective_max_loss_usd,
+            tripped: true,
+            reason: Some(reason),
+        }
+    };
+
+    if policy.max_daily_drawdown_pct.is_negative()
+        || policy
+            .max_daily_loss_usd
+            .is_some_and(FixedDecimal::is_negative)
+    {
+        return fail_closed(
+            Some(FixedDecimal::ZERO),
+            format!(
+                "invalid negative daily drawdown limit (pct={}, usd={:?}); failing closed",
+                policy.max_daily_drawdown_pct, policy.max_daily_loss_usd
+            ),
+        );
+    }
+
+    let abs_cap_usd = policy.max_daily_loss_usd.filter(|v| v.is_positive());
+    let has_limit = policy.max_daily_drawdown_pct.is_positive() || abs_cap_usd.is_some();
+
     let pct_cap_usd = if snapshot.last_equity.is_positive()
         && policy.max_daily_drawdown_pct.is_positive()
     {
-        snapshot
-            .last_equity
-            .checked_mul(policy.max_daily_drawdown_pct)
-            .ok()
-            .filter(|v| v.is_positive())
+        match snapshot.last_equity.checked_mul(policy.max_daily_drawdown_pct) {
+            Ok(v) => Some(v).filter(|x| x.is_positive()),
+            Err(_) => {
+                return fail_closed(
+                    abs_cap_usd,
+                    format!(
+                        "daily drawdown cap arithmetic overflow (last_equity={}, limit={}); failing closed",
+                        snapshot.last_equity, policy.max_daily_drawdown_pct
+                    ),
+                );
+            }
+        }
     } else {
         None
     };
-    let abs_cap_usd = policy.max_daily_loss_usd.filter(|v| v.is_positive());
     let effective_max_loss_usd = match (pct_cap_usd, abs_cap_usd) {
         (Some(p), Some(a)) => Some(p.min(a)),
         (Some(p), None) => Some(p),
@@ -1041,7 +1319,23 @@ pub fn compute_daily_drawdown_status(
         (None, None) => None,
     };
 
-    if !snapshot.last_equity.is_positive() || snapshot.equity_nav >= snapshot.last_equity {
+    if !snapshot.last_equity.is_positive() {
+        // Fail closed when prior-session baseline is negative or equity is negative under an
+        // active drawdown limit. (Snapshots with `last_equity == 0 && equity_nav >= 0` stay
+        // non-tripped for default-constructed test snapshots; `equity_nav == 0` is still halted
+        // by NON_POSITIVE_EQUITY on opening orders.)
+        if has_limit
+            && (snapshot.last_equity.is_negative()
+                || (snapshot.last_equity.is_zero() && snapshot.equity_nav.is_negative()))
+        {
+            return fail_closed(
+                effective_max_loss_usd,
+                format!(
+                    "invalid or negative daily drawdown baseline/equity (equity={}, last_equity={}); failing closed",
+                    snapshot.equity_nav, snapshot.last_equity
+                ),
+            );
+        }
         return DailyDrawdownStatus {
             loss_usd: FixedDecimal::ZERO,
             loss_pct: FixedDecimal::ZERO,
@@ -1051,12 +1345,34 @@ pub fn compute_daily_drawdown_status(
         };
     }
 
-    let loss_usd = snapshot
-        .last_equity
-        .checked_sub(snapshot.equity_nav)
-        .unwrap_or(FixedDecimal::ZERO);
-    let loss_pct = FixedDecimal::pct_ratio(loss_usd, snapshot.last_equity)
-        .unwrap_or(FixedDecimal::ZERO);
+    if snapshot.equity_nav >= snapshot.last_equity {
+        return DailyDrawdownStatus {
+            loss_usd: FixedDecimal::ZERO,
+            loss_pct: FixedDecimal::ZERO,
+            effective_max_loss_usd,
+            tripped: false,
+            reason: None,
+        };
+    }
+
+    let Ok(loss_usd) = snapshot.last_equity.checked_sub(snapshot.equity_nav) else {
+        return fail_closed(
+            effective_max_loss_usd,
+            format!(
+                "daily drawdown loss_usd arithmetic overflow (equity={}, last_equity={}); failing closed",
+                snapshot.equity_nav, snapshot.last_equity
+            ),
+        );
+    };
+    let Ok(loss_pct) = FixedDecimal::pct_ratio(loss_usd, snapshot.last_equity) else {
+        return fail_closed(
+            effective_max_loss_usd,
+            format!(
+                "daily drawdown loss_pct arithmetic overflow (loss_usd={loss_usd}, last_equity={}); failing closed",
+                snapshot.last_equity
+            ),
+        );
+    };
 
     let pct_tripped = policy.max_daily_drawdown_pct.is_positive()
         && loss_pct >= policy.max_daily_drawdown_pct;
@@ -1088,9 +1404,9 @@ pub fn compute_daily_drawdown_status(
 
 pub(crate) fn symbol_underlying_root(sym: &str) -> String {
     if let Some((root, _, _, _)) = parse_occ_option_symbol_full(sym) {
-        canonicalize_symbol(&root)
+        canonicalize_occ_underlying_root(&root)
     } else {
-        canonicalize_symbol(sym)
+        canonicalize_occ_underlying_root(sym)
     }
 }
 
@@ -1102,24 +1418,29 @@ fn underlying_other_symbols_mv(
 ) -> Result<FixedDecimal, DecimalError> {
     let mut sum = FixedDecimal::ZERO;
     for (s, mv) in symbol_mv {
-        if !symbols_equal(s, order_sym) && symbol_underlying_root(s) == root {
+        if !symbols_equal(s, order_sym) && same_underlying(s, root) {
             sum = sum.checked_add(*mv)?;
         }
     }
     for (s, mv) in agent_open_opening_mv {
-        if !symbols_equal(s, order_sym) && symbol_underlying_root(s) == root {
+        if !symbols_equal(s, order_sym) && same_underlying(s, root) {
             sum = sum.checked_add(*mv)?;
         }
     }
     Ok(sum)
 }
 
+fn map_lookup_with_dash<'a, T>(map: &'a BTreeMap<String, T>, sym: &str) -> Option<&'a T> {
+    map.get(sym)
+        .or_else(|| to_dash_alias(sym).and_then(|d| map.get(&d)))
+}
+
 fn sym_inverse_flag(sym: &str, ctx: &RiskEvalContext<'_>) -> Option<bool> {
-    let explicit = ctx.instrument_inverse_flags.get(sym).copied();
+    let explicit = map_lookup_with_dash(ctx.instrument_inverse_flags, sym).copied();
     is_inverse_etf_instrument(
-        ctx.quotes.and_then(|m| m.get(sym)),
-        ctx.ground_truth.and_then(|m| m.get(sym)),
-        ctx.desk_cards.and_then(|m| m.get(sym)),
+        ctx.quotes.and_then(|m| map_lookup_with_dash(m, sym)),
+        ctx.ground_truth.and_then(|m| map_lookup_with_dash(m, sym)),
+        ctx.desk_cards.and_then(|m| map_lookup_with_dash(m, sym)),
         explicit,
     )
 }
@@ -1129,20 +1450,23 @@ fn underlying_spot_for_root(
     spot_prices: &BTreeMap<String, FixedDecimal>,
     ctx: &RiskEvalContext<'_>,
 ) -> Option<FixedDecimal> {
-    if let Some(px) = spot_prices.get(root).copied().filter(|p| p.is_positive()) {
+    if let Some(px) = map_lookup_with_dash(spot_prices, root)
+        .copied()
+        .filter(|p| p.is_positive())
+    {
         return Some(px);
     }
-    if let Some(gt) = ctx.ground_truth.and_then(|m| m.get(root)) {
+    if let Some(gt) = ctx.ground_truth.and_then(|m| map_lookup_with_dash(m, root)) {
         if let Some(px) = gt.spot_fixed() {
             return Some(px);
         }
     }
-    if let Some(q) = ctx.live_quotes.get(root) {
+    if let Some(q) = map_lookup_with_dash(ctx.live_quotes, root) {
         let mid_or_last = match (
             q.bid_price.filter(|p| p.is_positive()),
             q.ask_price.filter(|p| p.is_positive()),
         ) {
-            (Some(b), Some(a)) => FixedDecimal::from_i64(2)
+            (Some(b), Some(a)) if b <= a => FixedDecimal::from_i64(2)
                 .ok()
                 .and_then(|two| b.checked_add(a).and_then(|s| s.checked_div(two)).ok()),
             _ => q.last_price.filter(|p| p.is_positive()),
@@ -1169,7 +1493,7 @@ fn compute_underlying_net_delta_usd(
     })?;
     let mut net_delta_usd = FixedDecimal::ZERO;
     for (sym, &qty) in symbol_qty {
-        if qty.is_zero() || symbol_underlying_root(sym) != order_root {
+        if qty.is_zero() || !same_underlying(sym, order_root) {
             continue;
         }
         let delta_usd = if let Some((_, _, _, _)) = parse_occ_option_symbol_full(sym) {
@@ -1203,40 +1527,69 @@ fn compute_underlying_net_delta_usd(
             .checked_add(delta_usd)
             .map_err(|_| ("ARITHMETIC_ERROR", "underlying net delta overflow".to_string()))?;
     }
+    let unfilled_parents = unfilled_open_parents(ctx.open_orders);
+    let mut oco_seen_max: BTreeMap<(String, String, u8), FixedDecimal> = BTreeMap::new();
+    let mut rem_qty_by_sym: BTreeMap<String, FixedDecimal> = symbol_qty
+        .iter()
+        .filter(|(s, q)| !q.is_zero() && same_underlying(s, order_root))
+        .map(|(s, &q)| (canonicalize_symbol(s), q))
+        .collect();
     for open in ctx.open_orders {
-        if is_terminal_open_order_status(&open.status) || !open.remaining_quantity.is_positive() {
+        if is_terminal_open_order_status(&open.status)
+            || !open.remaining_quantity.is_positive()
+            || is_held_child_of_unfilled_parent(open, &unfilled_parents)
+        {
             continue;
         }
         let open_sym = canonicalize_symbol(&open.symbol);
-        if symbol_underlying_root(&open_sym) != order_root {
+        if !same_underlying(&open_sym, order_root) {
             continue;
         }
-        let is_agent_owned = ctx
-            .agent_order_prefix
-            .is_some_and(|p| !p.is_empty() && open.client_order_id.starts_with(p));
-        if is_agent_owned && symbols_equal(&open_sym, order_sym) {
+        if is_agent_owned_open_order(open, ctx.agent_order_prefix)
+            && symbols_equal(&open_sym, order_sym)
+        {
             continue;
         }
-        let cur_qty = symbol_qty.get(&open_sym).copied().unwrap_or(FixedDecimal::ZERO);
-        let opening_qty = match open.side {
-            OrderSide::Buy => {
-                let abs_short = if cur_qty.is_negative() {
-                    cur_qty.abs().unwrap_or(FixedDecimal::ZERO)
-                } else {
-                    FixedDecimal::ZERO
-                };
-                open.remaining_quantity
-                    .checked_sub(abs_short)
-                    .unwrap_or(FixedDecimal::ZERO)
-                    .max(FixedDecimal::ZERO)
+        let side_disc = match open.side {
+            OrderSide::Buy => 0u8,
+            OrderSide::Sell => 1u8,
+        };
+        let group_key = oco_group_id(open).map(|gid| (gid.to_string(), open_sym.clone(), side_disc));
+        let prev_oco_seen = group_key
+            .as_ref()
+            .and_then(|k| oco_seen_max.get(k).copied())
+            .unwrap_or(FixedDecimal::ZERO);
+        let opening_qty = if open.remaining_quantity <= prev_oco_seen {
+            FixedDecimal::ZERO
+        } else {
+            let incremental = open
+                .remaining_quantity
+                .checked_sub(prev_oco_seen)
+                .unwrap_or(open.remaining_quantity);
+            let cur_qty = rem_qty_by_sym
+                .entry(open_sym.clone())
+                .or_insert(FixedDecimal::ZERO);
+            let closed = match open.side {
+                OrderSide::Buy if cur_qty.is_negative() => {
+                    let abs_short = cur_qty.abs().unwrap_or(FixedDecimal::MAX);
+                    let c = abs_short.min(incremental);
+                    *cur_qty = cur_qty.checked_add(c).unwrap_or(FixedDecimal::ZERO);
+                    c
+                }
+                OrderSide::Sell if cur_qty.is_positive() => {
+                    let c = (*cur_qty).min(incremental);
+                    *cur_qty = cur_qty.checked_sub(c).unwrap_or(FixedDecimal::ZERO);
+                    c
+                }
+                _ => FixedDecimal::ZERO,
+            };
+            if let Some(k) = group_key {
+                oco_seen_max.insert(k, open.remaining_quantity);
             }
-            OrderSide::Sell => {
-                let held_long = cur_qty.max(FixedDecimal::ZERO);
-                open.remaining_quantity
-                    .checked_sub(held_long)
-                    .unwrap_or(FixedDecimal::ZERO)
-                    .max(FixedDecimal::ZERO)
-            }
+            incremental
+                .checked_sub(closed)
+                .unwrap_or(FixedDecimal::ZERO)
+                .max(FixedDecimal::ZERO)
         };
         if !opening_qty.is_positive() {
             continue;
@@ -1444,6 +1797,11 @@ fn check_regime_policy_gate(
         && order.quantity > abs_short
         && is_inv;
 
+    let needs_inv_meta = (order.asset_type != AssetType::Option
+        && order.side == OrderSide::Buy
+        && order.quantity > abs_short)
+        || (order.asset_type == AssetType::Option && !is_covered_call);
+
     if guidance.bear_short_instrument_mode == BearShortInstrumentMode::InverseEtfOnly {
         if opens_direct_short_eq || opens_bearish_opt {
             return Err((
@@ -1454,10 +1812,6 @@ fn check_regime_policy_gate(
                 ),
             ));
         }
-        let needs_inv_meta = (order.asset_type != AssetType::Option
-            && order.side == OrderSide::Buy
-            && order.quantity > abs_short)
-            || (order.asset_type == AssetType::Option && !is_covered_call);
         if needs_inv_meta && inv_flag.is_none() {
             return Err((
                 "REGIME_BEAR_SHORT_METADATA_MISSING",
@@ -1467,6 +1821,20 @@ fn check_regime_policy_gate(
                 ),
             ));
         }
+    }
+
+    if !guidance.allow_new_shorts
+        && needs_inv_meta
+        && inv_flag.is_none()
+        && (ctx.market_cycle.is_some() || ctx.is_live)
+    {
+        return Err((
+            "REGIME_BEAR_SHORT_METADATA_MISSING",
+            format!(
+                "new shorts are disallowed by regime_policy; inverse-ETF metadata is required for {} (failing closed)",
+                order.symbol
+            ),
+        ));
     }
 
     if (opens_direct_short_eq || opens_bearish_opt || opens_inverse_etf) && !guidance.allow_new_shorts {
@@ -1596,12 +1964,19 @@ pub fn reconstruct_same_session_closed_symbols(
     if cooldown_mins == 0 || fills.is_empty() {
         return Vec::new();
     }
-    let cooldown_secs = (cooldown_mins as i64).saturating_mul(60);
+    let cooldown_secs = i64::try_from(cooldown_mins)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(60);
     let today_ny = now_utc.with_timezone(&New_York).date_naive();
 
+    let mut seen_fill_ids: BTreeSet<&str> = BTreeSet::new();
     let mut parsed: Vec<(DateTime<Utc>, &crate::broker::BrokerFill)> = fills
         .iter()
         .filter_map(|f| {
+            let cid = f.client_fill_id.trim();
+            if !cid.is_empty() && !seen_fill_ids.insert(cid) {
+                return None;
+            }
             let ts = DateTime::parse_from_rfc3339(f.executed_at_utc.trim())
                 .ok()?
                 .with_timezone(&Utc);
@@ -1622,13 +1997,45 @@ pub fn reconstruct_same_session_closed_symbols(
             continue;
         }
         let cur = net_qty.get(&sym).copied().unwrap_or(FixedDecimal::ZERO);
+        let cid_low = fill.client_fill_id.trim().to_ascii_lowercase();
+        let rat_low = fill.rationale.trim().to_ascii_lowercase();
+        let explicit_close_marker = cid_low.starts_with("exit_")
+            || match fill.side {
+                OrderSide::Sell => {
+                    rat_low.contains("sell_to_close") || rat_low.contains("sell to close")
+                }
+                OrderSide::Buy => {
+                    rat_low.contains("buy_to_close")
+                        || rat_low.contains("buy to close")
+                        || rat_low.contains("buy to cover")
+                }
+            };
         let is_closing = match fill.side {
-            OrderSide::Sell => cur.is_positive() || !fill.realized_pnl.is_zero(),
-            OrderSide::Buy => cur.is_negative() || !fill.realized_pnl.is_zero(),
+            OrderSide::Sell => {
+                cur.is_positive() || !fill.realized_pnl.is_zero() || explicit_close_marker
+            }
+            OrderSide::Buy => {
+                cur.is_negative() || !fill.realized_pnl.is_zero() || explicit_close_marker
+            }
         };
+        let is_prewindow_close = !fill.realized_pnl.is_zero() || explicit_close_marker;
         let next = match fill.side {
-            OrderSide::Buy => cur.checked_add(fill.quantity).unwrap_or(cur),
-            OrderSide::Sell => cur.checked_sub(fill.quantity).unwrap_or(cur),
+            OrderSide::Buy => {
+                let raw = cur.saturating_add(fill.quantity);
+                if is_prewindow_close && !cur.is_positive() {
+                    raw.min(FixedDecimal::ZERO)
+                } else {
+                    raw
+                }
+            }
+            OrderSide::Sell => {
+                let raw = cur.saturating_sub(fill.quantity);
+                if is_prewindow_close && !cur.is_negative() {
+                    raw.max(FixedDecimal::ZERO)
+                } else {
+                    raw
+                }
+            }
         };
         net_qty.insert(sym.clone(), next);
 
@@ -1652,12 +2059,16 @@ pub fn reconstruct_same_session_closed_symbols(
         }
     }
 
+    let cooldown_delta =
+        chrono::Duration::try_seconds(cooldown_secs).unwrap_or(chrono::Duration::MAX);
     latest_close_by_underlying
         .into_iter()
         .map(|(underlying, (ts, symbol))| {
-            let expires = ts + chrono::Duration::seconds(cooldown_secs);
+            let expires = ts
+                .checked_add_signed(cooldown_delta)
+                .unwrap_or(DateTime::<Utc>::MAX_UTC);
             let remaining_secs = expires.signed_duration_since(now_utc).num_seconds().max(1);
-            let remaining_mins = ((remaining_secs + 59) / 60) as u64;
+            let remaining_mins = (remaining_secs as u64).div_ceil(60);
             SameSessionClosedSymbol {
                 symbol,
                 underlying,
@@ -1703,7 +2114,8 @@ pub struct RiskEvalContext<'a> {
     pub broker_supports_bracket_orders: bool,
     /// Active IRS 30-day realized-loss wash-sale cooldowns reconstructed from broker fill history.
     pub wash_sale_cooldowns: &'a [crate::wash_sale::WashSaleCooldown],
-    /// True when broker fill fetch failed; opening BUYs reject fail-closed when `wash_sale_policy=block`.
+    /// True when broker fill fetch failed; surfaced as an advisory warning only (legacy
+    /// `wash_sale_policy=block` is normalized to advisory `warn` and does not block opening BUYs).
     pub wash_sale_history_unavailable: bool,
     /// Active same-session anti-churn cooldowns reconstructed from same-day closing fills.
     pub same_session_closed: &'a [SameSessionClosedSymbol],
@@ -2001,6 +2413,7 @@ pub(crate) fn evaluate_for_mandate(
     // Portfolio position state & short-call share encumbrance (P0-4)
     let mut symbol_qty: BTreeMap<String, FixedDecimal> = BTreeMap::new();
     let mut symbol_mv: BTreeMap<String, FixedDecimal> = BTreeMap::new();
+    let mut position_raw_mv: BTreeMap<String, FixedDecimal> = BTreeMap::new();
     let mut options_mv = FixedDecimal::ZERO;
     let mut gross_exposure = FixedDecimal::ZERO;
     let mut encumbered_short_call_shares: BTreeMap<String, FixedDecimal> = BTreeMap::new();
@@ -2008,30 +2421,59 @@ pub(crate) fn evaluate_for_mandate(
     for pos in &snapshot.positions {
         let sym = canonicalize_symbol(&pos.symbol);
         let cur_q = symbol_qty.get(&sym).copied().unwrap_or(FixedDecimal::ZERO);
-        if let Ok(sum_q) = cur_q.checked_add(pos.quantity) {
-            symbol_qty.insert(sym.clone(), sum_q);
-        }
-        let pos_abs_mv = pos.market_value.abs().unwrap_or(FixedDecimal::ZERO);
+        let sum_q = cur_q.saturating_add(pos.quantity);
+        symbol_qty.insert(sym.clone(), sum_q);
+        let raw_abs_mv = pos.market_value.abs().unwrap_or(FixedDecimal::MAX);
+        let cur_raw = position_raw_mv
+            .get(&sym)
+            .copied()
+            .unwrap_or(FixedDecimal::ZERO);
+        position_raw_mv.insert(sym.clone(), cur_raw.saturating_add(raw_abs_mv));
+
+        let pos_abs_mv = if pos.asset_type == AssetType::Option && pos.quantity.is_negative() {
+            let abs_q = pos.quantity.abs().unwrap_or(FixedDecimal::MAX);
+            match parse_occ_option_symbol_full(&sym) {
+                Some((_, occ_type, occ_strike, _)) => {
+                    let root = symbol_underlying_root(&sym);
+                    let und_spot = underlying_spot_for_root(&root, spot_prices, ctx);
+                    short_option_collateral_value(&occ_type, occ_strike, abs_q, raw_abs_mv, und_spot)
+                }
+                None => match (pos.option_type.as_deref(), pos.strike) {
+                    (Some(t), Some(s)) if s.is_positive() => {
+                        let root = symbol_underlying_root(&sym);
+                        let und_spot = underlying_spot_for_root(&root, spot_prices, ctx);
+                        short_option_collateral_value(
+                            &t.trim().to_ascii_uppercase(),
+                            s,
+                            abs_q,
+                            raw_abs_mv,
+                            und_spot,
+                        )
+                    }
+                    _ => FixedDecimal::MAX,
+                },
+            }
+        } else {
+            raw_abs_mv
+        };
         let cur_mv = symbol_mv.get(&sym).copied().unwrap_or(FixedDecimal::ZERO);
-        if let Ok(sum_mv) = cur_mv.checked_add(pos_abs_mv) {
-            symbol_mv.insert(sym.clone(), sum_mv);
-        }
-        gross_exposure = gross_exposure.checked_add(pos_abs_mv).unwrap_or(gross_exposure);
+        symbol_mv.insert(sym.clone(), cur_mv.saturating_add(pos_abs_mv));
+        gross_exposure = gross_exposure.saturating_add(pos_abs_mv);
         if pos.asset_type == AssetType::Option {
-            options_mv = options_mv.checked_add(pos_abs_mv).unwrap_or(options_mv);
+            options_mv = options_mv.saturating_add(pos_abs_mv);
             if pos.quantity.is_negative() {
-                if let Some((root, occ_type, _, _)) = parse_occ_option_symbol_full(&sym) {
+                if let Some((_, occ_type, _, _)) = parse_occ_option_symbol_full(&sym) {
                     if occ_type == "CALL" {
-                        if let Ok(shares) = pos
+                        let shares = pos
                             .quantity
                             .abs()
                             .and_then(|q| q.checked_mul(AssetType::Option.contract_multiplier()))
-                        {
-                            let entry = encumbered_short_call_shares
-                                .entry(root)
-                                .or_insert(FixedDecimal::ZERO);
-                            *entry = entry.checked_add(shares).unwrap_or(*entry);
-                        }
+                            .unwrap_or(FixedDecimal::MAX);
+                        let enc_key = encumbered_shares_key(&sym);
+                        let entry = encumbered_short_call_shares
+                            .entry(enc_key)
+                            .or_insert(FixedDecimal::ZERO);
+                        *entry = entry.saturating_add(shares);
                     }
                 }
             }
@@ -2039,6 +2481,7 @@ pub(crate) fn evaluate_for_mandate(
     }
 
     // Track resting open-order notional commitments & resting opening short-call encumbrances
+    let unfilled_parents = unfilled_open_parents(ctx.open_orders);
     let mut remaining_long_by_sym: BTreeMap<String, FixedDecimal> = snapshot
         .positions
         .iter()
@@ -2046,7 +2489,7 @@ pub(crate) fn evaluate_for_mandate(
         .fold(BTreeMap::new(), |mut acc, p| {
             let sym = canonicalize_symbol(&p.symbol);
             let e = acc.entry(sym).or_insert(FixedDecimal::ZERO);
-            *e = e.checked_add(p.quantity).unwrap_or(*e);
+            *e = e.saturating_add(p.quantity);
             acc
         });
     let mut remaining_short_by_sym: BTreeMap<String, FixedDecimal> = snapshot
@@ -2055,15 +2498,19 @@ pub(crate) fn evaluate_for_mandate(
         .filter(|p| p.quantity.is_negative())
         .fold(BTreeMap::new(), |mut acc, p| {
             let sym = canonicalize_symbol(&p.symbol);
-            let abs_q = p.quantity.abs().unwrap_or(FixedDecimal::ZERO);
+            let abs_q = p.quantity.abs().unwrap_or(FixedDecimal::MAX);
             let e = acc.entry(sym).or_insert(FixedDecimal::ZERO);
-            *e = e.checked_add(abs_q).unwrap_or(*e);
+            *e = e.saturating_add(abs_q);
             acc
         });
     let mut oco_seen_max: BTreeMap<(String, String, u8), FixedDecimal> = BTreeMap::new();
     let mut foreign_open_buy_notional = FixedDecimal::ZERO;
+    let mut foreign_open_short_bp = FixedDecimal::ZERO;
     let mut agent_open_buy_by_sym: BTreeMap<String, FixedDecimal> = BTreeMap::new();
+    let mut agent_open_short_bp_by_sym: BTreeMap<String, FixedDecimal> = BTreeMap::new();
     let mut agent_open_opening_mv_by_sym: BTreeMap<String, FixedDecimal> = BTreeMap::new();
+    let mut agent_open_gross_by_sym: BTreeMap<String, FixedDecimal> = BTreeMap::new();
+    let mut agent_open_options_mv_by_sym: BTreeMap<String, FixedDecimal> = BTreeMap::new();
     let mut open_mv_overflow_roots: BTreeSet<String> = BTreeSet::new();
     let mut net_long_overflow = false;
     let mut net_long_usd = {
@@ -2074,12 +2521,14 @@ pub(crate) fn evaluate_for_mandate(
             }
             let sym = canonicalize_symbol(&pos.symbol);
             let mv = pos.market_value.abs().unwrap_or_else(|_| {
-                let px = spot_prices.get(&sym).copied().unwrap_or(pos.mark_price);
+                let px = map_lookup_with_dash(spot_prices, &sym)
+                    .copied()
+                    .unwrap_or(pos.mark_price);
                 pos.quantity
                     .abs()
                     .and_then(|q| q.checked_mul(px))
                     .and_then(|v| v.checked_mul(pos.asset_type.contract_multiplier()))
-                    .unwrap_or(FixedDecimal::ZERO)
+                    .unwrap_or(FixedDecimal::MAX)
             });
             let contrib = if pos.asset_type == AssetType::Option {
                 let is_put = pos
@@ -2095,13 +2544,13 @@ pub(crate) fn evaluate_for_mandate(
                 if option_is_economically_bullish(is_put, pos.quantity.is_negative(), is_inv) {
                     mv
                 } else {
-                    mv.checked_neg().unwrap_or(FixedDecimal::ZERO)
+                    mv.checked_neg().unwrap_or(FixedDecimal::MIN)
                 }
             } else {
                 let is_inv = sym_inverse_flag(&sym, ctx) == Some(true);
                 match (pos.quantity.is_positive(), is_inv) {
                     (true, false) | (false, true) => mv,
-                    (true, true) | (false, false) => mv.checked_neg().unwrap_or(FixedDecimal::ZERO),
+                    (true, true) | (false, false) => mv.checked_neg().unwrap_or(FixedDecimal::MIN),
                 }
             };
             match nl.checked_add(contrib) {
@@ -2113,13 +2562,13 @@ pub(crate) fn evaluate_for_mandate(
     };
     let regime_guidance = evaluate_regime_guidance(&policy.regime_policy, ctx.market_cycle);
     for open in ctx.open_orders {
-        if is_terminal_open_order_status(&open.status) {
+        if is_terminal_open_order_status(&open.status)
+            || is_held_child_of_unfilled_parent(open, &unfilled_parents)
+        {
             continue;
         }
         let open_sym = canonicalize_symbol(&open.symbol);
-        let is_agent_owned = ctx
-            .agent_order_prefix
-            .is_some_and(|p| !p.is_empty() && open.client_order_id.starts_with(p));
+        let is_agent_owned = is_agent_owned_open_order(open, ctx.agent_order_prefix);
         let side_disc = match open.side {
             OrderSide::Buy => 0u8,
             OrderSide::Sell => 1u8,
@@ -2131,99 +2580,119 @@ pub(crate) fn evaluate_for_mandate(
             .unwrap_or(FixedDecimal::ZERO);
 
         if open.side == OrderSide::Buy {
-            let est_notional = open.notional.filter(|n| n.is_positive()).or_else(|| {
-                let px = open
-                    .limit_price
-                    .or_else(|| spot_prices.get(&open_sym).copied())?;
-                open.remaining_quantity
-                    .checked_mul(px)
-                    .and_then(|v| v.checked_mul(open.asset_type.contract_multiplier()))
-                    .ok()
-            });
-            if let Some(n) = est_notional.filter(|n| n.is_positive()) {
+            // Deduplicate OCO legs and net against `remaining_short_by_sym` BEFORE reserving
+            // buy-notional so buy-to-cover / OCO exit pairs never double-drain buying power.
+            let open_mv_opt = if open.remaining_quantity.is_positive() {
+                let open_part = if open.remaining_quantity <= prev_oco_seen {
+                    FixedDecimal::ZERO
+                } else {
+                    let incremental = open
+                        .remaining_quantity
+                        .checked_sub(prev_oco_seen)
+                        .unwrap_or(open.remaining_quantity);
+                    let rem_sh = remaining_short_by_sym
+                        .entry(open_sym.clone())
+                        .or_insert(FixedDecimal::ZERO);
+                    let closed = (*rem_sh).min(incremental);
+                    *rem_sh = rem_sh.checked_sub(closed).unwrap_or(FixedDecimal::ZERO);
+                    if let Some(k) = group_key {
+                        oco_seen_max.insert(k, open.remaining_quantity);
+                    }
+                    incremental
+                        .checked_sub(closed)
+                        .unwrap_or(FixedDecimal::ZERO)
+                        .max(FixedDecimal::ZERO)
+                };
+                if open_part.is_positive() {
+                    if open_part == open.quantity
+                        && open.notional.is_some_and(FixedDecimal::is_positive)
+                    {
+                        open.notional
+                    } else {
+                        let px = open
+                            .limit_price
+                            .or(open.stop_price)
+                            .or_else(|| map_lookup_with_dash(spot_prices, &open_sym).copied())
+                            .filter(|p| p.is_positive());
+                        px.map(|p| {
+                            open_part
+                                .checked_mul(p)
+                                .and_then(|v| v.checked_mul(open.asset_type.contract_multiplier()))
+                                .unwrap_or(FixedDecimal::MAX)
+                        })
+                    }
+                } else {
+                    None
+                }
+            } else if open.quantity.is_zero()
+                && open.filled_quantity.is_zero()
+                && prev_oco_seen.is_zero()
+            {
+                // Pure notional-only unfilled buy order (quantity unset by broker).
+                open.notional.filter(|n| n.is_positive())
+            } else {
+                None
+            };
+
+            if let Some(open_mv) = open_mv_opt.filter(|v| v.is_positive()) {
                 if is_agent_owned {
                     let entry = agent_open_buy_by_sym
                         .entry(open_sym.clone())
                         .or_insert(FixedDecimal::ZERO);
-                    *entry = entry.checked_add(n).unwrap_or(*entry);
-                } else {
-                    foreign_open_buy_notional = foreign_open_buy_notional
-                        .checked_add(n)
-                        .unwrap_or(foreign_open_buy_notional);
-                }
-                if open.remaining_quantity.is_positive() {
-                    let (closed_sh, open_part) = if open.remaining_quantity <= prev_oco_seen {
-                        (FixedDecimal::ZERO, FixedDecimal::ZERO)
-                    } else {
-                        let incremental = open
-                            .remaining_quantity
-                            .checked_sub(prev_oco_seen)
-                            .unwrap_or(open.remaining_quantity);
-                        let rem_sh = remaining_short_by_sym
+                    *entry = entry.saturating_add(open_mv);
+                    let g_entry = agent_open_gross_by_sym
+                        .entry(open_sym.clone())
+                        .or_insert(FixedDecimal::ZERO);
+                    *g_entry = g_entry.saturating_add(open_mv);
+                    if open.asset_type == AssetType::Option {
+                        let o_entry = agent_open_options_mv_by_sym
                             .entry(open_sym.clone())
                             .or_insert(FixedDecimal::ZERO);
-                        let closed = (*rem_sh).min(incremental);
-                        *rem_sh = rem_sh.checked_sub(closed).unwrap_or(FixedDecimal::ZERO);
-                        if let Some(k) = group_key {
-                            oco_seen_max.insert(k, open.remaining_quantity);
-                        }
-                        let part = incremental.checked_sub(closed).unwrap_or(FixedDecimal::ZERO);
-                        (closed, part)
-                    };
-                    if open_part.is_positive() {
-                        let open_part_notional = if closed_sh.is_zero() && prev_oco_seen.is_zero() {
-                            Some(n)
-                        } else {
-                            let px = open
-                                .limit_price
-                                .or_else(|| spot_prices.get(&open_sym).copied());
-                            px.and_then(|p| {
-                                open_part
-                                    .checked_mul(p)
-                                    .and_then(|v| v.checked_mul(open.asset_type.contract_multiplier()))
-                                    .ok()
-                            })
-                        };
-                        if let Some(open_mv) = open_part_notional.filter(|v| v.is_positive()) {
-                            let target_mv = if is_agent_owned {
-                                agent_open_opening_mv_by_sym
-                                    .entry(open_sym.clone())
-                                    .or_insert(FixedDecimal::ZERO)
-                            } else {
-                                symbol_mv
-                                    .entry(open_sym.clone())
-                                    .or_insert(FixedDecimal::ZERO)
-                            };
-                            match target_mv.checked_add(open_mv) {
-                                Ok(sum) => *target_mv = sum,
-                                Err(_) => {
-                                    open_mv_overflow_roots
-                                        .insert(symbol_underlying_root(&open_sym));
-                                }
-                            }
-                            let open_is_bullish = if open.asset_type == AssetType::Option {
-                                let is_put = parse_occ_option_symbol_full(&open_sym)
-                                    .map(|(_, t, _, _)| t == "PUT")
-                                    .unwrap_or(false);
-                                let root = symbol_underlying_root(&open_sym);
-                                let is_inv = sym_inverse_flag(&root, ctx) == Some(true);
-                                option_is_economically_bullish(is_put, false, is_inv)
-                            } else {
-                                sym_inverse_flag(&open_sym, ctx) != Some(true)
-                            };
-                            if open_is_bullish {
-                                match net_long_usd.checked_add(open_mv) {
-                                    Ok(sum) => net_long_usd = sum,
-                                    Err(_) => net_long_overflow = true,
-                                }
-                            }
-                        }
+                        *o_entry = o_entry.saturating_add(open_mv);
+                    }
+                } else {
+                    foreign_open_buy_notional = foreign_open_buy_notional.saturating_add(open_mv);
+                    gross_exposure = gross_exposure.saturating_add(open_mv);
+                    if open.asset_type == AssetType::Option {
+                        options_mv = options_mv.saturating_add(open_mv);
+                    }
+                }
+                let target_mv = if is_agent_owned {
+                    agent_open_opening_mv_by_sym
+                        .entry(open_sym.clone())
+                        .or_insert(FixedDecimal::ZERO)
+                } else {
+                    symbol_mv
+                        .entry(open_sym.clone())
+                        .or_insert(FixedDecimal::ZERO)
+                };
+                match target_mv.checked_add(open_mv) {
+                    Ok(sum) => *target_mv = sum,
+                    Err(_) => {
+                        *target_mv = FixedDecimal::MAX;
+                        open_mv_overflow_roots.insert(encumbered_shares_key(&open_sym));
+                    }
+                }
+                let open_is_bullish = if open.asset_type == AssetType::Option {
+                    let is_put = parse_occ_option_symbol_full(&open_sym)
+                        .map(|(_, t, _, _)| t == "PUT")
+                        .unwrap_or(false);
+                    let root = symbol_underlying_root(&open_sym);
+                    let is_inv = sym_inverse_flag(&root, ctx) == Some(true);
+                    option_is_economically_bullish(is_put, false, is_inv)
+                } else {
+                    sym_inverse_flag(&open_sym, ctx) != Some(true)
+                };
+                if open_is_bullish {
+                    match net_long_usd.checked_add(open_mv) {
+                        Ok(sum) => net_long_usd = sum,
+                        Err(_) => net_long_overflow = true,
                     }
                 }
             }
         } else if open.side == OrderSide::Sell && open.remaining_quantity.is_positive() {
-            let (closed, opening_qty) = if open.remaining_quantity <= prev_oco_seen {
-                (FixedDecimal::ZERO, FixedDecimal::ZERO)
+            let opening_qty = if open.remaining_quantity <= prev_oco_seen {
+                FixedDecimal::ZERO
             } else {
                 let incremental = open
                     .remaining_quantity
@@ -2237,72 +2706,117 @@ pub(crate) fn evaluate_for_mandate(
                 if let Some(k) = group_key {
                     oco_seen_max.insert(k, open.remaining_quantity);
                 }
-                let part = incremental
+                incremental
                     .checked_sub(closed)
-                    .unwrap_or(FixedDecimal::ZERO);
-                (closed, part)
+                    .unwrap_or(FixedDecimal::ZERO)
+                    .max(FixedDecimal::ZERO)
             };
             if opening_qty.is_positive() {
                 let mut open_sell_is_covered_call = false;
                 if open.asset_type == AssetType::Option {
-                    if let Some((root, occ_type, _, _)) = parse_occ_option_symbol_full(&open_sym) {
+                    if let Some((_, occ_type, _, _)) = parse_occ_option_symbol_full(&open_sym) {
                         if occ_type == "CALL" {
-                            if let Ok(shares) = opening_qty
+                            let shares = opening_qty
                                 .checked_mul(AssetType::Option.contract_multiplier())
-                            {
-                                let cur_long_shares = symbol_qty
-                                    .get(&root)
-                                    .copied()
-                                    .unwrap_or(FixedDecimal::ZERO)
-                                    .max(FixedDecimal::ZERO);
-                                let enc_entry = encumbered_short_call_shares
-                                    .entry(root)
-                                    .or_insert(FixedDecimal::ZERO);
-                                let free_shares = cur_long_shares
-                                    .checked_sub(*enc_entry)
-                                    .unwrap_or(FixedDecimal::ZERO)
-                                    .max(FixedDecimal::ZERO);
-                                if free_shares >= shares {
-                                    open_sell_is_covered_call = true;
-                                }
-                                *enc_entry = enc_entry.checked_add(shares).unwrap_or(*enc_entry);
+                                .unwrap_or(FixedDecimal::MAX);
+                            let root = symbol_underlying_root(&open_sym);
+                            let cur_long_shares = underlying_long_shares(&symbol_qty, &root);
+                            let enc_key = encumbered_shares_key(&root);
+                            let enc_entry = encumbered_short_call_shares
+                                .entry(enc_key)
+                                .or_insert(FixedDecimal::ZERO);
+                            let free_shares = cur_long_shares
+                                .checked_sub(*enc_entry)
+                                .unwrap_or(FixedDecimal::ZERO)
+                                .max(FixedDecimal::ZERO);
+                            if free_shares >= shares {
+                                open_sell_is_covered_call = true;
                             }
+                            *enc_entry = enc_entry.saturating_add(shares);
                         }
                     }
                 }
-                let open_sell_mv = if open.asset_type == AssetType::Option {
-                    let strike_val = parse_occ_option_symbol_full(&open_sym)
-                        .map(|(_, _, strike_dec, _)| strike_dec)
-                        .or(open.limit_price)
-                        .or_else(|| spot_prices.get(&open_sym).copied());
-                    strike_val.and_then(|px| {
-                        opening_qty
-                            .checked_mul(px)
-                            .and_then(|v| v.checked_mul(AssetType::Option.contract_multiplier()))
-                            .ok()
-                    })
-                } else if closed.is_zero() {
-                    open.notional.filter(|n| n.is_positive()).or_else(|| {
-                        let px = open
-                            .limit_price
-                            .or_else(|| spot_prices.get(&open_sym).copied())?;
-                        opening_qty
-                            .checked_mul(px)
-                            .and_then(|v| v.checked_mul(open.asset_type.contract_multiplier()))
-                            .ok()
-                    })
-                } else {
-                    let px = open
+                let (open_sell_mv, open_sell_bp) = if open.asset_type == AssetType::Option {
+                    let prem = open
                         .limit_price
-                        .or_else(|| spot_prices.get(&open_sym).copied());
-                    px.and_then(|p| {
-                        opening_qty
-                            .checked_mul(p)
-                            .and_then(|v| v.checked_mul(open.asset_type.contract_multiplier()))
-                            .ok()
-                    })
+                        .or(open.stop_price)
+                        .or_else(|| map_lookup_with_dash(spot_prices, &open_sym).copied())
+                        .filter(|p| p.is_positive())
+                        .map(|px| {
+                            opening_qty
+                                .checked_mul(px)
+                                .and_then(|v| v.checked_mul(AssetType::Option.contract_multiplier()))
+                                .unwrap_or(FixedDecimal::MAX)
+                        })
+                        .unwrap_or(FixedDecimal::ZERO);
+                    if open_sell_is_covered_call {
+                        (
+                            if prem.is_positive() { Some(prem) } else { None },
+                            FixedDecimal::ZERO,
+                        )
+                    } else if let Some((_, occ_type, strike_dec, _)) =
+                        parse_occ_option_symbol_full(&open_sym)
+                    {
+                        let root = symbol_underlying_root(&open_sym);
+                        let und_spot = underlying_spot_for_root(&root, spot_prices, ctx);
+                        let col = short_option_collateral_value(
+                            &occ_type,
+                            strike_dec,
+                            opening_qty,
+                            prem,
+                            und_spot,
+                        );
+                        (Some(col), col)
+                    } else {
+                        (Some(FixedDecimal::MAX), FixedDecimal::MAX)
+                    }
+                } else if opening_qty == open.quantity
+                    && open.notional.is_some_and(FixedDecimal::is_positive)
+                {
+                    let n = open.notional.unwrap();
+                    (Some(n), n)
+                } else {
+                    let mv = open
+                        .limit_price
+                        .or(open.stop_price)
+                        .or_else(|| map_lookup_with_dash(spot_prices, &open_sym).copied())
+                        .filter(|p| p.is_positive())
+                        .map(|p| {
+                            opening_qty
+                                .checked_mul(p)
+                                .and_then(|v| v.checked_mul(open.asset_type.contract_multiplier()))
+                                .unwrap_or(FixedDecimal::MAX)
+                        });
+                    (mv, mv.unwrap_or(FixedDecimal::ZERO))
                 };
+                if open_sell_bp.is_positive() {
+                    if is_agent_owned {
+                        let entry = agent_open_short_bp_by_sym
+                            .entry(open_sym.clone())
+                            .or_insert(FixedDecimal::ZERO);
+                        *entry = entry.saturating_add(open_sell_bp);
+                    } else {
+                        foreign_open_short_bp = foreign_open_short_bp.saturating_add(open_sell_bp);
+                    }
+                }
                 if let Some(open_mv) = open_sell_mv.filter(|v| v.is_positive()) {
+                    if is_agent_owned {
+                        let g_entry = agent_open_gross_by_sym
+                            .entry(open_sym.clone())
+                            .or_insert(FixedDecimal::ZERO);
+                        *g_entry = g_entry.saturating_add(open_mv);
+                        if open.asset_type == AssetType::Option {
+                            let o_entry = agent_open_options_mv_by_sym
+                                .entry(open_sym.clone())
+                                .or_insert(FixedDecimal::ZERO);
+                            *o_entry = o_entry.saturating_add(open_mv);
+                        }
+                    } else {
+                        gross_exposure = gross_exposure.saturating_add(open_mv);
+                        if open.asset_type == AssetType::Option {
+                            options_mv = options_mv.saturating_add(open_mv);
+                        }
+                    }
                     if !open_sell_is_covered_call {
                         let target_mv = if is_agent_owned {
                             agent_open_opening_mv_by_sym
@@ -2316,7 +2830,8 @@ pub(crate) fn evaluate_for_mandate(
                         match target_mv.checked_add(open_mv) {
                             Ok(sum) => *target_mv = sum,
                             Err(_) => {
-                                open_mv_overflow_roots.insert(symbol_underlying_root(&open_sym));
+                                *target_mv = FixedDecimal::MAX;
+                                open_mv_overflow_roots.insert(encumbered_shares_key(&open_sym));
                             }
                         }
                     }
@@ -2347,6 +2862,7 @@ pub(crate) fn evaluate_for_mandate(
     let mut daily_gross_notional = ctx
         .daily_stats
         .map_or(FixedDecimal::ZERO, |d| d.gross_notional_today_usd);
+    let mut opening_approved_in_cycle: usize = 0;
     let mut approved_symbols_in_cycle: BTreeSet<String> = BTreeSet::new();
     let effective_opening_invested_cap = policy.effective_headroom_invested_cap_usd();
     let mut cumulative_invested_cap_result: Option<Result<FixedDecimal, String>> =
@@ -2357,6 +2873,14 @@ pub(crate) fn evaluate_for_mandate(
                 compute_current_invested_usd(snapshot, ctx.open_orders, spot_prices)
             }
         });
+
+    // Process strictly risk-reducing exits before opening orders (stably preserving
+    // relative order within each bucket) so exits are never crowded out by entries.
+    let mut orders = orders;
+    orders.sort_by_key(|o| {
+        let canon = canonicalize_symbol(&o.symbol);
+        !is_order_strictly_risk_reducing(o, &canon, &symbol_qty, ctx, &unfilled_parents)
+    });
 
     for mut order in orders {
         order.symbol = canonicalize_symbol(&order.symbol);
@@ -2372,9 +2896,11 @@ pub(crate) fn evaluate_for_mandate(
 
         // 2. P1-8: Optional managed-symbols allowlist
         if let Some(allowed) = ctx.managed_symbols_allowlist {
-            let sym_allowed = allowed.contains(&order.symbol)
-                || parse_occ_option_symbol_full(&order.symbol)
-                    .is_some_and(|(root, _, _, _)| allowed.contains(&root));
+            let sym_allowed = allowed.iter().any(|a| symbols_equal(a, &order.symbol))
+                || allowed.iter().any(|a| {
+                    parse_occ_option_symbol_full(a).is_none()
+                        && same_underlying(a, &order.symbol)
+                });
             if !sym_allowed {
                 let sym = order.symbol.clone();
                 rejected.push(reject(
@@ -2416,16 +2942,6 @@ pub(crate) fn evaluate_for_mandate(
             continue;
         }
 
-        if approved.len() >= policy.max_orders_per_cycle {
-            let max_o = policy.max_orders_per_cycle;
-            rejected.push(reject(
-                order,
-                "MAX_ORDERS_PER_CYCLE",
-                &format!("exceeds max_orders_per_cycle limit ({max_o})"),
-            ));
-            continue;
-        }
-
         if !order.quantity.is_positive() {
             rejected.push(reject(
                 order,
@@ -2442,7 +2958,7 @@ pub(crate) fn evaluate_for_mandate(
             .unwrap_or(FixedDecimal::ZERO);
         let held_long = held_qty.max(FixedDecimal::ZERO);
         let abs_short = if held_qty.is_negative() {
-            held_qty.abs().unwrap_or(FixedDecimal::ZERO)
+            held_qty.abs().unwrap_or(FixedDecimal::MAX)
         } else {
             FixedDecimal::ZERO
         };
@@ -2477,18 +2993,32 @@ pub(crate) fn evaluate_for_mandate(
             }
         }
 
-        let is_risk_reducing = match order.side {
-            OrderSide::Sell => {
-                held_long.is_positive()
-                    && order.quantity <= held_long
-                    && order.position_intent != Some(PositionIntentKind::SellToOpen)
-            }
-            OrderSide::Buy => {
-                abs_short.is_positive()
-                    && order.quantity <= abs_short
-                    && order.position_intent != Some(PositionIntentKind::BuyToOpen)
-            }
-        };
+        let is_risk_reducing = is_order_strictly_risk_reducing(
+            &order,
+            &order.symbol,
+            &symbol_qty,
+            ctx,
+            &unfilled_parents,
+        );
+        if order.reduce_only && !is_risk_reducing {
+            rejected.push(reject(
+                order,
+                "REDUCE_ONLY_VIOLATION",
+                "order has reduce_only=true but does not strictly reduce unreserved position exposure",
+            ));
+            continue;
+        }
+
+        // Exempt strictly risk-reducing closing exits from `max_orders_per_cycle` (matching `max_orders_per_day`).
+        if !is_risk_reducing && opening_approved_in_cycle >= policy.max_orders_per_cycle {
+            let max_o = policy.max_orders_per_cycle;
+            rejected.push(reject(
+                order,
+                "MAX_ORDERS_PER_CYCLE",
+                &format!("exceeds max_orders_per_cycle limit ({max_o})"),
+            ));
+            continue;
+        }
 
         // 5. P0-11: Local kill-switch & daily drawdown circuit breakers
         if ctx.kill_switch_active && (!is_risk_reducing || !ctx.kill_switch_allow_risk_reducing) {
@@ -2565,7 +3095,7 @@ pub(crate) fn evaluate_for_mandate(
                 ));
                 continue;
             }
-            if snapshot.options_trading_level == Some(0) {
+            if snapshot.options_trading_level == Some(0) && !is_risk_reducing {
                 rejected.push(reject(
                     order,
                     "OPTIONS_LEVEL_INSUFFICIENT",
@@ -2637,7 +3167,7 @@ pub(crate) fn evaluate_for_mandate(
                 ));
                 continue;
             }
-            parsed_occ_root = Some(occ_root);
+            parsed_occ_root = Some(canonicalize_occ_underlying_root(&occ_root));
         }
 
         // 8. Order-type validation, stop-limit direction/buffer & tick alignment (P0-5, P1-6)
@@ -2787,6 +3317,20 @@ pub(crate) fn evaluate_for_mandate(
                     ));
                     continue;
                 }
+                if order.side == OrderSide::Sell
+                    && !is_risk_reducing
+                    && policy.allow_short_options
+                    && order.limit_price.is_some_and(|lp| tp_px >= lp)
+                {
+                    rejected.push(reject(
+                        order,
+                        "INVALID_BRACKET_GEOMETRY",
+                        &format!(
+                            "short option take_profit_price ({tp_px}) must be below entry limit_price"
+                        ),
+                    ));
+                    continue;
+                }
             }
             if let Some(sl_px) = order.stop_loss_price {
                 if !sl_px.is_positive() {
@@ -2825,6 +3369,20 @@ pub(crate) fn evaluate_for_mandate(
                             "INVALID_BRACKET_GEOMETRY",
                             &format!(
                                 "option stop_loss_limit_price ({sl_lim}) must be <= stop_loss_price ({sl_px})"
+                            ),
+                        ));
+                        continue;
+                    }
+                    if order.side == OrderSide::Sell
+                        && !is_risk_reducing
+                        && policy.allow_short_options
+                        && sl_lim < sl_px
+                    {
+                        rejected.push(reject(
+                            order,
+                            "INVALID_BRACKET_GEOMETRY",
+                            &format!(
+                                "short option stop_loss_limit_price ({sl_lim}) must be >= stop_loss_price ({sl_px})"
                             ),
                         ));
                         continue;
@@ -3030,9 +3588,12 @@ pub(crate) fn evaluate_for_mandate(
                 .open_orders
                 .iter()
                 .filter(|open| {
-                    let is_agent_owned = ctx
-                        .agent_order_prefix
-                        .is_some_and(|p| !p.is_empty() && open.client_order_id.starts_with(p));
+                    if is_terminal_open_order_status(&open.status)
+                        || is_held_child_of_unfilled_parent(open, &unfilled_parents)
+                    {
+                        return false;
+                    }
+                    let is_agent_owned = is_agent_owned_open_order(open, ctx.agent_order_prefix);
                     !(is_risk_reducing && is_agent_owned)
                 })
                 .cloned()
@@ -3087,7 +3648,7 @@ pub(crate) fn evaluate_for_mandate(
             let order_root = symbol_underlying_root(&order.symbol);
             if let Some(cd) = ctx.same_session_closed.iter().find(|c| {
                 symbols_equal(&order.symbol, &c.symbol)
-                    || symbols_equal(&order_root, &c.underlying)
+                    || same_underlying(&order_root, &c.underlying)
             }) {
                 let ord_sym_canon = canonicalize_symbol(&order.symbol);
                 rejected.push(reject(
@@ -3309,11 +3870,19 @@ pub(crate) fn evaluate_for_mandate(
         }
 
         // 11. P0-5 & P0-10: Live Quote Freshness/Spread & Mandatory Positive Verified Spot Price
+        let live_q_opt = ctx
+            .live_quotes
+            .get(&order.symbol)
+            .or_else(|| {
+                dash_order_sym
+                    .as_deref()
+                    .and_then(|d| ctx.live_quotes.get(d))
+            });
         if ctx.require_live_option_quotes
             && order.asset_type == AssetType::Option
             && !is_risk_reducing
         {
-            let has_two_sided_live = ctx.live_quotes.get(&order.symbol).is_some_and(|q| {
+            let has_two_sided_live = live_q_opt.is_some_and(|q| {
                 q.bid_price.is_some_and(|p| p.is_positive())
                     && q.ask_price.is_some_and(|p| p.is_positive())
             });
@@ -3329,49 +3898,40 @@ pub(crate) fn evaluate_for_mandate(
                 continue;
             }
         }
-        if let Some(live_q) = ctx.live_quotes.get(&order.symbol) {
+        let mut live_q_is_fresh = false;
+        if let Some(live_q) = live_q_opt {
+            let quote_fresh_res: Result<(), String> = match live_q
+                .timestamp_utc
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                None => Err("live quote missing timestamp_utc for opening order".to_string()),
+                Some(ts_str) => match DateTime::parse_from_rfc3339(ts_str) {
+                    Err(_) => Err(format!("live quote has unparseable timestamp_utc `{ts_str}`")),
+                    Ok(ts) => {
+                        let age_secs = ctx
+                            .now_utc
+                            .signed_duration_since(ts.with_timezone(&Utc))
+                            .num_seconds();
+                        if age_secs < -5 {
+                            Err(format!(
+                                "live quote timestamp_utc is in the future (age {age_secs}s < -5s)"
+                            ))
+                        } else if age_secs > effective_max_quote_age_seconds as i64 {
+                            Err(format!(
+                                "live quote age {age_secs}s exceeds max_quote_age_seconds {effective_max_quote_age_seconds}s"
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    }
+                },
+            };
+            live_q_is_fresh = quote_fresh_res.is_ok();
             if !is_risk_reducing {
-                let Some(ts_str) = live_q
-                    .timestamp_utc
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
-                    rejected.push(reject(
-                        order,
-                        "STALE_QUOTE",
-                        "live quote missing timestamp_utc for opening order",
-                    ));
-                    continue;
-                };
-                let Ok(ts) = DateTime::parse_from_rfc3339(ts_str) else {
-                    rejected.push(reject(
-                        order,
-                        "STALE_QUOTE",
-                        &format!("live quote has unparseable timestamp_utc `{ts_str}`"),
-                    ));
-                    continue;
-                };
-                let age_secs = ctx
-                    .now_utc
-                    .signed_duration_since(ts.with_timezone(&Utc))
-                    .num_seconds();
-                if age_secs < -5 {
-                    rejected.push(reject(
-                        order,
-                        "STALE_QUOTE",
-                        &format!("live quote timestamp_utc is in the future (age {age_secs}s < -5s)"),
-                    ));
-                    continue;
-                }
-                if age_secs > effective_max_quote_age_seconds as i64 {
-                    rejected.push(reject(
-                        order,
-                        "STALE_QUOTE",
-                        &format!(
-                            "live quote age {age_secs}s exceeds max_quote_age_seconds {effective_max_quote_age_seconds}s"
-                        ),
-                    ));
+                if let Err(msg) = quote_fresh_res {
+                    rejected.push(reject(order, "STALE_QUOTE", &msg));
                     continue;
                 }
             }
@@ -3380,46 +3940,49 @@ pub(crate) fn evaluate_for_mandate(
                 live_q.ask_price.filter(|p| p.is_positive()),
             ) {
                 if ask < bid {
-                    rejected.push(reject(
-                        order,
-                        "CROSSED_QUOTE",
-                        &format!("live quote is crossed (bid {bid} > ask {ask})"),
-                    ));
-                    continue;
-                }
-                let two = FixedDecimal::from_i64(2).unwrap();
-                let spread_ok = ask
-                    .checked_sub(bid)
-                    .and_then(|diff| {
+                    if !is_risk_reducing {
+                        rejected.push(reject(
+                            order,
+                            "CROSSED_QUOTE",
+                            &format!("live quote is crossed (bid {bid} > ask {ask})"),
+                        ));
+                        continue;
+                    }
+                } else {
+                    let two = FixedDecimal::from_i64(2).unwrap();
+                    let spread_ok = ask.checked_sub(bid).and_then(|diff| {
                         bid.checked_add(ask)
                             .and_then(|sum| sum.checked_div(two))
                             .and_then(|mid| FixedDecimal::pct_ratio(diff, mid))
                     });
-                let effective_spread_cap = if order.asset_type == AssetType::Option {
-                    policy.max_option_spread_pct
-                } else {
-                    policy.max_quote_spread_pct
-                };
-                match spread_ok {
-                    Ok(spread_ratio) if !is_risk_reducing && spread_ratio > effective_spread_cap => {
-                        rejected.push(reject(
-                            order,
-                            "EXCESSIVE_QUOTE_SPREAD",
-                            &format!(
-                                "live bid-ask spread {spread_ratio} exceeds cap {effective_spread_cap}"
-                            ),
-                        ));
-                        continue;
+                    let effective_spread_cap = if order.asset_type == AssetType::Option {
+                        policy.max_option_spread_pct
+                    } else {
+                        policy.max_quote_spread_pct
+                    };
+                    match spread_ok {
+                        Ok(spread_ratio)
+                            if !is_risk_reducing && spread_ratio > effective_spread_cap =>
+                        {
+                            rejected.push(reject(
+                                order,
+                                "EXCESSIVE_QUOTE_SPREAD",
+                                &format!(
+                                    "live bid-ask spread {spread_ratio} exceeds cap {effective_spread_cap}"
+                                ),
+                            ));
+                            continue;
+                        }
+                        Err(e) => {
+                            rejected.push(reject(
+                                order,
+                                "ARITHMETIC_ERROR",
+                                &format!("failed spread calculation: {e}"),
+                            ));
+                            continue;
+                        }
+                        _ => {}
                     }
-                    Err(e) => {
-                        rejected.push(reject(
-                            order,
-                            "ARITHMETIC_ERROR",
-                            &format!("failed spread calculation: {e}"),
-                        ));
-                        continue;
-                    }
-                    _ => {}
                 }
             }
         } else if ctx.is_live && !is_risk_reducing {
@@ -3434,18 +3997,24 @@ pub(crate) fn evaluate_for_mandate(
 
         let spot_opt = spot_prices
             .get(&order.symbol)
+            .or_else(|| dash_order_sym.as_deref().and_then(|d| spot_prices.get(d)))
             .copied()
             .filter(|p| p.is_positive())
             .or_else(|| {
-                ctx.live_quotes.get(&order.symbol).and_then(|q| {
+                live_q_opt.and_then(|q| {
                     match (
                         q.bid_price.filter(|p| p.is_positive()),
                         q.ask_price.filter(|p| p.is_positive()),
                     ) {
-                        (Some(b), Some(a)) => b
+                        (Some(b), Some(a)) if b <= a => b
                             .checked_add(a)
                             .and_then(|s| s.checked_div(FixedDecimal::from_i64(2).unwrap()))
                             .ok(),
+                        (Some(b), Some(a)) => q.last_price.filter(|p| p.is_positive()).or_else(|| {
+                            b.checked_add(a)
+                                .and_then(|s| s.checked_div(FixedDecimal::from_i64(2).unwrap()))
+                                .ok()
+                        }),
                         _ => q.last_price.filter(|p| p.is_positive()),
                     }
                 })
@@ -3459,16 +4028,15 @@ pub(crate) fn evaluate_for_mandate(
                     .filter(|p| p.is_positive())
             });
 
-        let live_q_opt = ctx.live_quotes.get(&order.symbol);
         let is_zero_bid_option_exit = is_risk_reducing
             && order.asset_type == AssetType::Option
             && order.side == OrderSide::Sell
             && order.order_type == OrderType::Limit
             && order.limit_price.is_some_and(FixedDecimal::is_positive)
-            && live_q_opt.is_some_and(|q| q.bid_price.is_none_or(|b| !b.is_positive()));
+            && live_q_opt.is_some_and(|q| q.bid_price == Some(FixedDecimal::ZERO));
 
         // P0-5: FAIL CLOSED if verified positive spot price is missing (NEVER bypass collar using LLM limit_price!),
-        // except when closing a strictly risk-reducing zero-bid long option via a positive limit order.
+        // except when closing a strictly risk-reducing zero-bid (`bid_price == Some(0)`) long option via a positive limit order.
         let Some(spot_px) = spot_opt.or_else(|| {
             if is_zero_bid_option_exit {
                 live_q_opt
@@ -3487,11 +4055,12 @@ pub(crate) fn evaluate_for_mandate(
             continue;
         };
 
-        // Limit price collar check against verified spot price in exact FixedDecimal arithmetic
-        if let Some(limit_px) = order.limit_price {
-            let inside_nbbo_exit = is_risk_reducing
-                && order.order_type == OrderType::Limit
-                && live_q_opt.is_some_and(|q| {
+        // Limit/stop price collar check against verified spot price in exact FixedDecimal arithmetic
+        let inside_nbbo_exit = is_risk_reducing
+            && order.order_type == OrderType::Limit
+            && live_q_is_fresh
+            && order.limit_price.is_some_and(|limit_px| {
+                live_q_opt.is_some_and(|q| {
                     matches!(
                         (
                             q.bid_price.filter(|p| p.is_positive()),
@@ -3499,14 +4068,17 @@ pub(crate) fn evaluate_for_mandate(
                         ),
                         (Some(b), Some(a)) if b <= a && limit_px >= b && limit_px <= a
                     )
-                });
-            let check_collar = match order.order_type {
-                OrderType::Limit => !inside_nbbo_exit,
-                // Opening stop-limit orders also obey collar; protective risk-reducing stops already validated buffer above
-                OrderType::StopLimit => !is_risk_reducing,
-                _ => false,
-            };
-            if check_collar {
+                })
+            });
+        let (collar_px_opt, check_collar) = match order.order_type {
+            OrderType::Limit => (order.limit_price, !inside_nbbo_exit),
+            // Opening stop/stop-limit orders obey collar; protective risk-reducing stops remain exempt
+            OrderType::StopLimit => (order.limit_price, !is_risk_reducing),
+            OrderType::Stop => (order.stop_price, !is_risk_reducing),
+            OrderType::Market => (None, false),
+        };
+        if check_collar {
+            if let Some(limit_px) = collar_px_opt {
                 let zero_bid_floor_ok = if is_zero_bid_option_exit {
                     let penny = FixedDecimal::from_str_exact("0.01").unwrap();
                     let upper_ref = live_q_opt
@@ -3550,9 +4122,10 @@ pub(crate) fn evaluate_for_mandate(
             }
         }
 
-        // P0-5: MARKET orders are ALWAYS valued at live spot; LIMIT/STOP_LIMIT at limit_price.
+        // P0-5: MARKET orders are ALWAYS valued at live spot; STOP at stop_price; LIMIT/STOP_LIMIT at limit_price.
         let effective_price = match order.order_type {
-            OrderType::Market | OrderType::Stop => spot_px,
+            OrderType::Market => spot_px,
+            OrderType::Stop => order.stop_price.unwrap_or(spot_px),
             OrderType::Limit | OrderType::StopLimit => order.limit_price.unwrap_or(spot_px),
         };
 
@@ -3569,6 +4142,20 @@ pub(crate) fn evaluate_for_mandate(
                     ));
                     continue;
                 }
+                if order.side == OrderSide::Sell
+                    && !is_risk_reducing
+                    && policy.allow_short_options
+                    && tp_px >= effective_price
+                {
+                    rejected.push(reject(
+                        order,
+                        "INVALID_BRACKET_GEOMETRY",
+                        &format!(
+                            "short option take_profit_price ({tp_px}) must be below entry price ({effective_price})"
+                        ),
+                    ));
+                    continue;
+                }
             }
             if let Some(sl_px) = order.stop_loss_price {
                 if order.side == OrderSide::Buy && sl_px >= effective_price {
@@ -3577,6 +4164,20 @@ pub(crate) fn evaluate_for_mandate(
                         "INVALID_BRACKET_GEOMETRY",
                         &format!(
                             "long option stop_loss_price ({sl_px}) must be below entry price ({effective_price})"
+                        ),
+                    ));
+                    continue;
+                }
+                if order.side == OrderSide::Sell
+                    && !is_risk_reducing
+                    && policy.allow_short_options
+                    && sl_px <= effective_price
+                {
+                    rejected.push(reject(
+                        order,
+                        "INVALID_BRACKET_GEOMETRY",
+                        &format!(
+                            "short option stop_loss_price ({sl_px}) must exceed entry price ({effective_price})"
                         ),
                     ));
                     continue;
@@ -3687,48 +4288,54 @@ pub(crate) fn evaluate_for_mandate(
                     continue;
                 }
                 if let Some(sl_px) = order.stop_loss_price {
-                let stop_dist = match order.side {
-                    OrderSide::Buy if effective_price > sl_px => effective_price.checked_sub(sl_px),
-                    OrderSide::Sell if sl_px > effective_price => sl_px.checked_sub(effective_price),
-                    _ => Ok(FixedDecimal::ZERO),
-                };
-                let trade_risk_res = order
-                    .quantity
-                    .checked_mul(effective_price)
-                    .and_then(|v| v.checked_mul(order.asset_type.contract_multiplier()))
-                    .and_then(|ord_notional| {
-                        stop_dist.and_then(|d| {
-                            if d.is_zero() {
-                                Ok(FixedDecimal::ZERO)
-                            } else {
-                                FixedDecimal::pct_ratio(d, effective_price)
-                                    .and_then(|stop_dist_pct| ord_notional.checked_mul(stop_dist_pct))
-                            }
-                        })
-                    });
-                let max_risk_usd_res = equity_nav.checked_mul(max_risk_pct);
-                match (trade_risk_res, max_risk_usd_res) {
-                    (Ok(trade_risk_usd), Ok(max_risk_usd)) => {
-                        if trade_risk_usd > max_risk_usd {
+                    let stop_dist = match order.side {
+                        OrderSide::Buy if effective_price > sl_px => {
+                            effective_price.checked_sub(sl_px)
+                        }
+                        OrderSide::Sell if sl_px > effective_price => {
+                            sl_px.checked_sub(effective_price)
+                        }
+                        _ => {
+                            let ord_side = order.side;
                             rejected.push(reject(
                                 order,
-                                "MAX_TRADE_RISK_EXCEEDED",
+                                "INVALID_BRACKET_GEOMETRY",
                                 &format!(
-                                    "opening trade stop-loss risk {trade_risk_usd} exceeds max_trade_risk_pct_nav cap {max_risk_usd} ({max_risk_pct} of equity {equity_nav})"
+                                    "opening {ord_side:?} stop_loss_price ({sl_px}) is on the wrong side of entry price ({effective_price})"
                                 ),
                             ));
                             continue;
                         }
+                    };
+                    let trade_risk_res = stop_dist.and_then(|d| {
+                        order
+                            .quantity
+                            .checked_mul(d)
+                            .and_then(|v| v.checked_mul(order.asset_type.contract_multiplier()))
+                    });
+                    let max_risk_usd_res = equity_nav.checked_mul(max_risk_pct);
+                    match (trade_risk_res, max_risk_usd_res) {
+                        (Ok(trade_risk_usd), Ok(max_risk_usd)) => {
+                            if trade_risk_usd > max_risk_usd {
+                                rejected.push(reject(
+                                    order,
+                                    "MAX_TRADE_RISK_EXCEEDED",
+                                    &format!(
+                                        "opening trade stop-loss risk {trade_risk_usd} exceeds max_trade_risk_pct_nav cap {max_risk_usd} ({max_risk_pct} of equity {equity_nav})"
+                                    ),
+                                ));
+                                continue;
+                            }
+                        }
+                        _ => {
+                            rejected.push(reject(
+                                order,
+                                "ARITHMETIC_ERROR",
+                                "max_trade_risk_pct_nav computation overflow",
+                            ));
+                            continue;
+                        }
                     }
-                    _ => {
-                        rejected.push(reject(
-                            order,
-                            "ARITHMETIC_ERROR",
-                            "max_trade_risk_pct_nav computation overflow",
-                        ));
-                        continue;
-                    }
-                }
                 }
             }
         }
@@ -3749,23 +4356,40 @@ pub(crate) fn evaluate_for_mandate(
             }
         };
 
-        // Compute resting open-buy commitment excluding agent-owned open orders on THIS symbol
+        // Compute resting open-order commitments excluding agent-owned open orders on THIS symbol
         // (which will be cancelled/replaced in reconciliation).
         let other_agent_open_buys: FixedDecimal = agent_open_buy_by_sym
             .iter()
             .filter(|(k, _)| *k != &order.symbol)
-            .fold(FixedDecimal::ZERO, |acc, (_, &v)| {
-                acc.checked_add(v).unwrap_or(acc)
-            });
-        let committed_open_buys = foreign_open_buy_notional
-            .checked_add(other_agent_open_buys)
-            .unwrap_or(foreign_open_buy_notional);
+            .fold(FixedDecimal::ZERO, |acc, (_, &v)| acc.saturating_add(v));
+        let other_agent_open_short_bp: FixedDecimal = agent_open_short_bp_by_sym
+            .iter()
+            .filter(|(k, _)| *k != &order.symbol)
+            .fold(FixedDecimal::ZERO, |acc, (_, &v)| acc.saturating_add(v));
+        let committed_open_buys = foreign_open_buy_notional.saturating_add(other_agent_open_buys);
+        let committed_open_short_bp =
+            foreign_open_short_bp.saturating_add(other_agent_open_short_bp);
+        let committed_open_bp = committed_open_buys.saturating_add(committed_open_short_bp);
         let available_buy_funds = base_buy_funds
-            .checked_sub(committed_open_buys)
+            .checked_sub(committed_open_bp)
             .unwrap_or(FixedDecimal::ZERO)
             .checked_sub(spent_buy_funds)
             .unwrap_or(FixedDecimal::ZERO)
             .max(FixedDecimal::ZERO);
+        let effective_remaining_bp = remaining_buying_power
+            .checked_sub(committed_open_bp)
+            .unwrap_or(FixedDecimal::ZERO)
+            .max(FixedDecimal::ZERO);
+        let other_agent_gross: FixedDecimal = agent_open_gross_by_sym
+            .iter()
+            .filter(|(k, _)| *k != &order.symbol)
+            .fold(FixedDecimal::ZERO, |acc, (_, &v)| acc.saturating_add(v));
+        let effective_gross_exposure = gross_exposure.saturating_add(other_agent_gross);
+        let other_agent_opt_mv: FixedDecimal = agent_open_options_mv_by_sym
+            .iter()
+            .filter(|(k, _)| *k != &order.symbol)
+            .fold(FixedDecimal::ZERO, |acc, (_, &v)| acc.saturating_add(v));
+        let effective_options_mv = options_mv.saturating_add(other_agent_opt_mv);
 
         // Daily order count cap (P0-11) — exempt strictly risk-reducing closing exits
         if !is_risk_reducing
@@ -3793,18 +4417,20 @@ pub(crate) fn evaluate_for_mandate(
                 .is_some_and(|t| t.trim().eq_ignore_ascii_case("CALL"))
             && order.quantity > held_long
             && {
-                let new_short_qty = order.quantity.checked_sub(held_long).unwrap_or(FixedDecimal::ZERO);
-                let occ_root = parsed_occ_root.clone().unwrap_or_default();
+                let new_short_qty = order
+                    .quantity
+                    .checked_sub(held_long)
+                    .unwrap_or(FixedDecimal::ZERO);
+                let occ_root = parsed_occ_root
+                    .clone()
+                    .unwrap_or_else(|| symbol_underlying_root(&order.symbol));
                 let needed_shares = new_short_qty
                     .checked_mul(AssetType::Option.contract_multiplier())
-                    .unwrap_or(FixedDecimal::ZERO);
-                let underlying_long = symbol_qty
-                    .get(&occ_root)
-                    .copied()
-                    .unwrap_or(FixedDecimal::ZERO)
-                    .max(FixedDecimal::ZERO);
+                    .unwrap_or(FixedDecimal::MAX);
+                let underlying_long = underlying_long_shares(&symbol_qty, &occ_root);
+                let enc_key = encumbered_shares_key(&occ_root);
                 let already_encumbered = encumbered_short_call_shares
-                    .get(&occ_root)
+                    .get(&enc_key)
                     .copied()
                     .unwrap_or(FixedDecimal::ZERO);
                 let free_shares = underlying_long
@@ -3843,9 +4469,11 @@ pub(crate) fn evaluate_for_mandate(
         let pre_match_gross = gross_exposure;
         let pre_match_opt_mv = options_mv;
         let pre_match_sym_mv = symbol_mv.get(&order.symbol).copied();
+        let pre_match_raw_mv = position_raw_mv.get(&order.symbol).copied();
         let pre_match_sym_qty = symbol_qty.get(&order.symbol).copied();
-        let pre_match_root = symbol_underlying_root(&order.symbol);
-        let pre_match_encumbered = encumbered_short_call_shares.get(&pre_match_root).copied();
+        let pre_match_enc_key = encumbered_shares_key(&order.symbol);
+        let pre_match_encumbered = encumbered_short_call_shares.get(&pre_match_enc_key).copied();
+        let mut risk_reducing_raw_reduced_mv = FixedDecimal::ZERO;
 
         match order.side {
             OrderSide::Buy => {
@@ -3944,8 +4572,18 @@ pub(crate) fn evaluate_for_mandate(
                             ));
                             continue;
                         }
+                        if new_long_notional > effective_remaining_bp {
+                            rejected.push(reject(
+                                order,
+                                "INSUFFICIENT_BUYING_POWER",
+                                &format!(
+                                    "opening long flip notional {new_long_notional} exceeds remaining buying_power {effective_remaining_bp}"
+                                ),
+                            ));
+                            continue;
+                        }
                         if let Err((code, msg)) = check_gross_leverage_cap(
-                            gross_exposure
+                            effective_gross_exposure
                                 .checked_sub(reduced_mv)
                                 .unwrap_or(FixedDecimal::ZERO)
                                 .checked_add(new_long_notional)
@@ -3969,7 +4607,7 @@ pub(crate) fn evaluate_for_mandate(
                             }
                         };
                         let order_root = symbol_underlying_root(&order.symbol);
-                        if open_mv_overflow_roots.contains(&order_root) {
+                        if open_mv_overflow_roots.contains(&encumbered_shares_key(&order_root)) {
                             rejected.push(reject(
                                 order,
                                 "ARITHMETIC_ERROR",
@@ -4019,39 +4657,31 @@ pub(crate) fn evaluate_for_mandate(
                             continue;
                         }
                         if order.asset_type == AssetType::Option {
-                            if let Some(single_opt_pct) = policy
-                                .max_single_option_position_pct
-                                .filter(|p| p.is_positive())
-                            {
-                                if let Ok(max_single_opt_usd) = equity_nav.checked_mul(single_opt_pct)
-                                {
-                                    if new_long_notional > max_single_opt_usd {
-                                        rejected.push(reject(
-                                            order,
-                                            "MAX_SINGLE_OPTION_POSITION_EXCEEDED",
-                                            &format!(
-                                                "projected option position {new_long_notional} exceeds max single option cap {max_single_opt_usd} ({single_opt_pct} of equity {equity_nav})"
-                                            ),
-                                        ));
-                                        continue;
-                                    }
-                                }
+                            if let Err((code, msg)) = check_single_option_position_cap(
+                                policy.max_single_option_position_pct,
+                                equity_nav,
+                                new_long_notional,
+                                "option position",
+                            ) {
+                                rejected.push(reject(order, code, &msg));
+                                continue;
                             }
-                            let base_opt_mv = options_mv
+                            let eff_base_opt_mv = effective_options_mv
                                 .checked_sub(reduced_mv)
                                 .unwrap_or(FixedDecimal::ZERO)
                                 .max(FixedDecimal::ZERO);
-                            let projected_opt_mv = match base_opt_mv.checked_add(new_long_notional) {
-                                Ok(v) => v,
-                                Err(_) => {
-                                    rejected.push(reject(
-                                        order,
-                                        "ARITHMETIC_ERROR",
-                                        "options mv overflow",
-                                    ));
-                                    continue;
-                                }
-                            };
+                            let projected_eff_opt_mv =
+                                match eff_base_opt_mv.checked_add(new_long_notional) {
+                                    Ok(v) => v,
+                                    Err(_) => {
+                                        rejected.push(reject(
+                                            order,
+                                            "ARITHMETIC_ERROR",
+                                            "options mv overflow",
+                                        ));
+                                        continue;
+                                    }
+                                };
                             let max_opt_usd =
                                 match equity_nav.checked_mul(policy.max_options_allocation_pct) {
                                     Ok(v) => v,
@@ -4064,32 +4694,53 @@ pub(crate) fn evaluate_for_mandate(
                                         continue;
                                     }
                                 };
-                            if projected_opt_mv > max_opt_usd {
+                            if projected_eff_opt_mv > max_opt_usd {
                                 rejected.push(reject(
                                     order,
                                     "MAX_OPTIONS_ALLOCATION_EXCEEDED",
                                     &format!(
-                                        "projected options allocation {projected_opt_mv} exceeds cap {max_opt_usd}"
+                                        "projected options allocation {projected_eff_opt_mv} exceeds cap {max_opt_usd}"
                                     ),
                                 ));
                                 continue;
                             }
-                            options_mv = projected_opt_mv;
+                            options_mv = options_mv
+                                .checked_sub(reduced_mv)
+                                .unwrap_or(FixedDecimal::ZERO)
+                                .max(FixedDecimal::ZERO)
+                                .saturating_add(new_long_notional);
                         }
-                        spent_buy_funds = spent_buy_funds
-                            .checked_add(new_long_notional)
-                            .unwrap_or(spent_buy_funds);
+                        spent_buy_funds = spent_buy_funds.saturating_add(new_long_notional);
                         remaining_buying_power = remaining_buying_power
                             .checked_sub(new_long_notional)
                             .unwrap_or(FixedDecimal::ZERO);
                         gross_exposure = gross_exposure
                             .checked_sub(reduced_mv)
                             .unwrap_or(FixedDecimal::ZERO)
-                            .checked_add(new_long_notional)
-                            .unwrap_or(gross_exposure);
+                            .saturating_add(new_long_notional);
                         symbol_mv.insert(order.symbol.clone(), new_long_notional);
+                        position_raw_mv.insert(order.symbol.clone(), new_long_notional);
                     } else {
                         // P0-4: Pure buy-to-cover strictly reduces short risk exposure — EXEMPT from opening cash-buffer traps!
+                        let existing_raw = position_raw_mv
+                            .get(&order.symbol)
+                            .copied()
+                            .unwrap_or(FixedDecimal::ZERO);
+                        let (red_raw, rem_raw) = if cover_qty == abs_short {
+                            (existing_raw, FixedDecimal::ZERO)
+                        } else {
+                            let ratio = FixedDecimal::pct_ratio(cover_qty, abs_short)
+                                .unwrap_or(FixedDecimal::ZERO);
+                            let red = existing_raw.checked_mul(ratio).unwrap_or(FixedDecimal::ZERO);
+                            let rem = existing_raw
+                                .checked_sub(red)
+                                .unwrap_or(FixedDecimal::ZERO)
+                                .max(FixedDecimal::ZERO);
+                            (red, rem)
+                        };
+                        risk_reducing_raw_reduced_mv =
+                            if red_raw.is_positive() { red_raw } else { notional };
+                        position_raw_mv.insert(order.symbol.clone(), rem_raw);
                         symbol_mv.insert(order.symbol.clone(), remaining_short_mv);
                         gross_exposure = gross_exposure
                             .checked_sub(reduced_mv)
@@ -4155,8 +4806,18 @@ pub(crate) fn evaluate_for_mandate(
                         ));
                         continue;
                     }
+                    if notional > effective_remaining_bp {
+                        rejected.push(reject(
+                            order,
+                            "INSUFFICIENT_BUYING_POWER",
+                            &format!(
+                                "order notional {notional} exceeds remaining buying_power {effective_remaining_bp}"
+                            ),
+                        ));
+                        continue;
+                    }
                     if let Err((code, msg)) = check_gross_leverage_cap(
-                        gross_exposure.checked_add(notional).ok(),
+                        effective_gross_exposure.checked_add(notional).ok(),
                         equity_nav,
                         policy.max_gross_leverage,
                     ) {
@@ -4179,7 +4840,7 @@ pub(crate) fn evaluate_for_mandate(
                         }
                     };
                     let order_root = symbol_underlying_root(&order.symbol);
-                    if open_mv_overflow_roots.contains(&order_root) {
+                    if open_mv_overflow_roots.contains(&encumbered_shares_key(&order_root)) {
                         rejected.push(reject(
                             order,
                             "ARITHMETIC_ERROR",
@@ -4232,24 +4893,17 @@ pub(crate) fn evaluate_for_mandate(
                     }
 
                     if order.asset_type == AssetType::Option {
-                        if let Some(single_opt_pct) = policy
-                            .max_single_option_position_pct
-                            .filter(|p| p.is_positive())
-                        {
-                            if let Ok(max_single_opt_usd) = equity_nav.checked_mul(single_opt_pct) {
-                                if projected_mv > max_single_opt_usd {
-                                    rejected.push(reject(
-                                        order,
-                                        "MAX_SINGLE_OPTION_POSITION_EXCEEDED",
-                                        &format!(
-                                            "projected option position {projected_mv} exceeds max single option cap {max_single_opt_usd} ({single_opt_pct} of equity {equity_nav})"
-                                        ),
-                                    ));
-                                    continue;
-                                }
-                            }
+                        if let Err((code, msg)) = check_single_option_position_cap(
+                            policy.max_single_option_position_pct,
+                            equity_nav,
+                            projected_mv,
+                            "option position",
+                        ) {
+                            rejected.push(reject(order, code, &msg));
+                            continue;
                         }
-                        let projected_opt_mv = match options_mv.checked_add(notional) {
+                        let projected_eff_opt_mv = match effective_options_mv.checked_add(notional)
+                        {
                             Ok(v) => v,
                             Err(_) => {
                                 rejected.push(reject(
@@ -4272,39 +4926,42 @@ pub(crate) fn evaluate_for_mandate(
                                     continue;
                                 }
                             };
-                        if projected_opt_mv > max_opt_usd {
+                        if projected_eff_opt_mv > max_opt_usd {
                             rejected.push(reject(
                                 order,
                                 "MAX_OPTIONS_ALLOCATION_EXCEEDED",
                                 &format!(
-                                    "projected options allocation {projected_opt_mv} exceeds cap {max_opt_usd}"
+                                    "projected options allocation {projected_eff_opt_mv} exceeds cap {max_opt_usd}"
                                 ),
                             ));
                             continue;
                         }
-                        options_mv = projected_opt_mv;
+                        options_mv = options_mv.saturating_add(notional);
                     }
 
-                    spent_buy_funds = spent_buy_funds.checked_add(notional).unwrap_or(spent_buy_funds);
+                    spent_buy_funds = spent_buy_funds.saturating_add(notional);
                     remaining_buying_power = remaining_buying_power
                         .checked_sub(notional)
                         .unwrap_or(FixedDecimal::ZERO);
-                    gross_exposure = gross_exposure.checked_add(notional).unwrap_or(gross_exposure);
+                    gross_exposure = gross_exposure.saturating_add(notional);
                     symbol_mv.insert(order.symbol.clone(), projected_mv);
+                    let cur_raw = position_raw_mv
+                        .get(&order.symbol)
+                        .copied()
+                        .unwrap_or(FixedDecimal::ZERO);
+                    position_raw_mv.insert(order.symbol.clone(), cur_raw.saturating_add(notional));
                 }
 
-                let new_qty = held_qty
-                    .checked_add(order.quantity)
-                    .unwrap_or(order.quantity);
+                let new_qty = held_qty.saturating_add(order.quantity);
                 symbol_qty.insert(order.symbol.clone(), new_qty);
             }
             OrderSide::Sell => {
                 // Prevent covered-call leg-lifting: underlying equity/ETF shares backing open or
                 // resting short call contracts cannot be sold before closing the short calls.
                 if order.asset_type != AssetType::Option && held_long.is_positive() {
-                    let root = symbol_underlying_root(&order.symbol);
+                    let enc_key = encumbered_shares_key(&order.symbol);
                     let encumbered = encumbered_short_call_shares
-                        .get(&root)
+                        .get(&enc_key)
                         .copied()
                         .unwrap_or(FixedDecimal::ZERO);
                     if encumbered.is_positive() {
@@ -4412,7 +5069,10 @@ pub(crate) fn evaluate_for_mandate(
                             .trim()
                             .to_ascii_uppercase();
                         let strike = order.strike.unwrap_or(FixedDecimal::ZERO);
-                        let occ_root = parsed_occ_root.clone().unwrap_or_default();
+                        let occ_root = parsed_occ_root
+                            .clone()
+                            .unwrap_or_else(|| symbol_underlying_root(&order.symbol));
+                        let enc_key = encumbered_shares_key(&occ_root);
                         let needed_shares = match new_short_qty
                             .checked_mul(AssetType::Option.contract_multiplier())
                         {
@@ -4426,13 +5086,9 @@ pub(crate) fn evaluate_for_mandate(
                                 continue;
                             }
                         };
-                        let underlying_long = symbol_qty
-                            .get(&occ_root)
-                            .copied()
-                            .unwrap_or(FixedDecimal::ZERO)
-                            .max(FixedDecimal::ZERO);
+                        let underlying_long = underlying_long_shares(&symbol_qty, &occ_root);
                         let already_encumbered = encumbered_short_call_shares
-                            .get(&occ_root)
+                            .get(&enc_key)
                             .copied()
                             .unwrap_or(FixedDecimal::ZERO);
                         let free_shares = underlying_long
@@ -4575,16 +5231,29 @@ pub(crate) fn evaluate_for_mandate(
                                 ));
                                 continue;
                             }
-                            if required_collateral > remaining_buying_power {
+                            if required_collateral > effective_remaining_bp {
                                 rejected.push(reject(
                                     order,
                                     "INSUFFICIENT_BUYING_POWER",
                                     &format!(
-                                        "short option collateral {required_collateral} exceeds buying_power {remaining_buying_power}"
+                                        "short option collateral {required_collateral} exceeds buying_power {effective_remaining_bp}"
                                     ),
                                 ));
                                 continue;
                             }
+                        }
+
+                        if let Err((code, msg)) = check_gross_leverage_cap(
+                            effective_gross_exposure
+                                .checked_sub(reduced_long_mv)
+                                .unwrap_or(FixedDecimal::ZERO)
+                                .checked_add(exposure_notional)
+                                .ok(),
+                            equity_nav,
+                            policy.max_gross_leverage,
+                        ) {
+                            rejected.push(reject(order, code, &msg));
+                            continue;
                         }
 
                         let existing_short_mv = if held_qty.is_negative() {
@@ -4622,7 +5291,7 @@ pub(crate) fn evaluate_for_mandate(
                         let other_underlying_mv = if is_covered_call {
                             FixedDecimal::ZERO
                         } else {
-                            if open_mv_overflow_roots.contains(&order_root) {
+                            if open_mv_overflow_roots.contains(&encumbered_shares_key(&order_root)) {
                                 rejected.push(reject(
                                     order,
                                     "ARITHMETIC_ERROR",
@@ -4672,38 +5341,31 @@ pub(crate) fn evaluate_for_mandate(
                             rejected.push(reject(order, "MAX_SINGLE_POSITION_EXCEEDED", &msg));
                             continue;
                         }
-                        if let Some(single_opt_pct) = policy
-                            .max_single_option_position_pct
-                            .filter(|p| p.is_positive())
-                        {
-                            if let Ok(max_single_opt_usd) = equity_nav.checked_mul(single_opt_pct) {
-                                if projected_short_mv > max_single_opt_usd {
-                                    rejected.push(reject(
-                                        order,
-                                        "MAX_SINGLE_OPTION_POSITION_EXCEEDED",
-                                        &format!(
-                                            "projected short option position {projected_short_mv} exceeds max single option cap {max_single_opt_usd} ({single_opt_pct} of equity {equity_nav})"
-                                        ),
-                                    ));
-                                    continue;
-                                }
-                            }
+                        if let Err((code, msg)) = check_single_option_position_cap(
+                            policy.max_single_option_position_pct,
+                            equity_nav,
+                            projected_short_mv,
+                            "short option position",
+                        ) {
+                            rejected.push(reject(order, code, &msg));
+                            continue;
                         }
-                        let base_opt_mv = options_mv
+                        let eff_base_opt_mv = effective_options_mv
                             .checked_sub(reduced_long_mv)
                             .unwrap_or(FixedDecimal::ZERO)
                             .max(FixedDecimal::ZERO);
-                        let projected_opt_mv = match base_opt_mv.checked_add(exposure_notional) {
-                            Ok(v) => v,
-                            Err(_) => {
-                                rejected.push(reject(
-                                    order,
-                                    "ARITHMETIC_ERROR",
-                                    "options mv overflow",
-                                ));
-                                continue;
-                            }
-                        };
+                        let projected_eff_opt_mv =
+                            match eff_base_opt_mv.checked_add(exposure_notional) {
+                                Ok(v) => v,
+                                Err(_) => {
+                                    rejected.push(reject(
+                                        order,
+                                        "ARITHMETIC_ERROR",
+                                        "options mv overflow",
+                                    ));
+                                    continue;
+                                }
+                            };
                         let max_opt_usd =
                             match equity_nav.checked_mul(policy.max_options_allocation_pct) {
                                 Ok(v) => v,
@@ -4716,12 +5378,12 @@ pub(crate) fn evaluate_for_mandate(
                                     continue;
                                 }
                             };
-                        if projected_opt_mv > max_opt_usd {
+                        if projected_eff_opt_mv > max_opt_usd {
                             rejected.push(reject(
                                 order,
                                 "MAX_OPTIONS_ALLOCATION_EXCEEDED",
                                 &format!(
-                                    "projected short option exposure {projected_opt_mv} exceeds options cap {max_opt_usd}"
+                                    "projected short option exposure {projected_eff_opt_mv} exceeds options cap {max_opt_usd}"
                                 ),
                             ));
                             continue;
@@ -4729,24 +5391,37 @@ pub(crate) fn evaluate_for_mandate(
 
                         if is_covered_call {
                             let entry = encumbered_short_call_shares
-                                .entry(occ_root)
+                                .entry(enc_key)
                                 .or_insert(FixedDecimal::ZERO);
-                            *entry = entry.checked_add(needed_shares).unwrap_or(*entry);
+                            *entry = entry.saturating_add(needed_shares);
                         } else if required_collateral.is_positive() {
-                            spent_buy_funds = spent_buy_funds
-                                .checked_add(required_collateral)
-                                .unwrap_or(spent_buy_funds);
+                            spent_buy_funds = spent_buy_funds.saturating_add(required_collateral);
                             remaining_buying_power = remaining_buying_power
                                 .checked_sub(required_collateral)
                                 .unwrap_or(FixedDecimal::ZERO);
                         }
-                        options_mv = projected_opt_mv;
+                        options_mv = options_mv
+                            .checked_sub(reduced_long_mv)
+                            .unwrap_or(FixedDecimal::ZERO)
+                            .max(FixedDecimal::ZERO)
+                            .saturating_add(exposure_notional);
                         gross_exposure = gross_exposure
                             .checked_sub(reduced_long_mv)
                             .unwrap_or(FixedDecimal::ZERO)
-                            .checked_add(exposure_notional)
-                            .unwrap_or(gross_exposure);
+                            .saturating_add(exposure_notional);
                         symbol_mv.insert(order.symbol.clone(), projected_short_mv);
+                        let base_raw = if held_qty.is_negative() {
+                            position_raw_mv
+                                .get(&order.symbol)
+                                .copied()
+                                .unwrap_or(FixedDecimal::ZERO)
+                        } else {
+                            FixedDecimal::ZERO
+                        };
+                        position_raw_mv.insert(
+                            order.symbol.clone(),
+                            base_raw.saturating_add(premium_or_short_notional),
+                        );
                     } else {
                         // Opening Equity/ETF Short Sale (P0-4 & P0-9)
                         if !snapshot.shorting_enabled {
@@ -4793,17 +5468,27 @@ pub(crate) fn evaluate_for_mandate(
                                 continue;
                             }
                         }
-                        if premium_or_short_notional > remaining_buying_power {
+                        if premium_or_short_notional > effective_remaining_bp {
                             rejected.push(reject(
                                 order,
                                 "INSUFFICIENT_BUYING_POWER",
                                 &format!(
-                                    "short order notional {premium_or_short_notional} exceeds remaining buying_power {remaining_buying_power}"
+                                    "short order notional {premium_or_short_notional} exceeds remaining buying_power {effective_remaining_bp}"
                                 ),
                             ));
                             continue;
                         }
-                        let Ok(projected_gross) = gross_exposure
+                        if !policy.allow_margin && premium_or_short_notional > available_buy_funds {
+                            rejected.push(reject(
+                                order,
+                                "INSUFFICIENT_CASH",
+                                &format!(
+                                    "short order notional {premium_or_short_notional} exceeds available non-margin buy funds {available_buy_funds} (allow_margin=false)"
+                                ),
+                            ));
+                            continue;
+                        }
+                        let Ok(projected_eff_gross) = effective_gross_exposure
                             .checked_sub(reduced_long_mv)
                             .unwrap_or(FixedDecimal::ZERO)
                             .checked_add(premium_or_short_notional)
@@ -4816,7 +5501,7 @@ pub(crate) fn evaluate_for_mandate(
                             continue;
                         };
                         if let Err((code, msg)) = check_gross_leverage_cap(
-                            Some(projected_gross),
+                            Some(projected_eff_gross),
                             equity_nav,
                             policy.max_gross_leverage,
                         ) {
@@ -4854,7 +5539,7 @@ pub(crate) fn evaluate_for_mandate(
                                 }
                             };
                         let order_root = symbol_underlying_root(&order.symbol);
-                        if open_mv_overflow_roots.contains(&order_root) {
+                        if open_mv_overflow_roots.contains(&encumbered_shares_key(&order_root)) {
                             rejected.push(reject(
                                 order,
                                 "ARITHMETIC_ERROR",
@@ -4904,14 +5589,51 @@ pub(crate) fn evaluate_for_mandate(
                             continue;
                         }
 
+                        spent_buy_funds = spent_buy_funds.saturating_add(premium_or_short_notional);
                         remaining_buying_power = remaining_buying_power
                             .checked_sub(premium_or_short_notional)
                             .unwrap_or(FixedDecimal::ZERO);
-                        gross_exposure = projected_gross;
+                        gross_exposure = gross_exposure
+                            .checked_sub(reduced_long_mv)
+                            .unwrap_or(FixedDecimal::ZERO)
+                            .saturating_add(premium_or_short_notional);
                         symbol_mv.insert(order.symbol.clone(), projected_short_mv);
+                        let base_raw = if held_qty.is_negative() {
+                            position_raw_mv
+                                .get(&order.symbol)
+                                .copied()
+                                .unwrap_or(FixedDecimal::ZERO)
+                        } else {
+                            FixedDecimal::ZERO
+                        };
+                        position_raw_mv.insert(
+                            order.symbol.clone(),
+                            base_raw.saturating_add(premium_or_short_notional),
+                        );
                     }
                 } else {
                     // Purely closing/trimming an existing long position reduces symbol & option exposure.
+                    if held_long.is_positive() && close_long_qty.is_positive() {
+                        let existing_raw = position_raw_mv
+                            .get(&order.symbol)
+                            .copied()
+                            .unwrap_or(FixedDecimal::ZERO);
+                        let (red_raw, rem_raw) = if close_long_qty == held_long {
+                            (existing_raw, FixedDecimal::ZERO)
+                        } else {
+                            let ratio = FixedDecimal::pct_ratio(close_long_qty, held_long)
+                                .unwrap_or(FixedDecimal::ZERO);
+                            let red = existing_raw.checked_mul(ratio).unwrap_or(FixedDecimal::ZERO);
+                            let rem = existing_raw
+                                .checked_sub(red)
+                                .unwrap_or(FixedDecimal::ZERO)
+                                .max(FixedDecimal::ZERO);
+                            (red, rem)
+                        };
+                        risk_reducing_raw_reduced_mv =
+                            if red_raw.is_positive() { red_raw } else { notional };
+                        position_raw_mv.insert(order.symbol.clone(), rem_raw);
+                    }
                     symbol_mv.insert(order.symbol.clone(), remaining_long_mv);
                     gross_exposure = gross_exposure
                         .checked_sub(reduced_long_mv)
@@ -4924,9 +5646,7 @@ pub(crate) fn evaluate_for_mandate(
                     }
                 }
 
-                let new_qty = held_qty
-                    .checked_sub(order.quantity)
-                    .unwrap_or(FixedDecimal::ZERO);
+                let new_qty = held_qty.saturating_sub(order.quantity);
                 symbol_qty.insert(order.symbol.clone(), new_qty);
             }
         }
@@ -4992,6 +5712,14 @@ pub(crate) fn evaluate_for_mandate(
                         symbol_mv.remove(&order.symbol);
                     }
                 }
+                match pre_match_raw_mv {
+                    Some(v) => {
+                        position_raw_mv.insert(order.symbol.clone(), v);
+                    }
+                    None => {
+                        position_raw_mv.remove(&order.symbol);
+                    }
+                }
                 match pre_match_sym_qty {
                     Some(v) => {
                         symbol_qty.insert(order.symbol.clone(), v);
@@ -5002,10 +5730,10 @@ pub(crate) fn evaluate_for_mandate(
                 }
                 match pre_match_encumbered {
                     Some(v) => {
-                        encumbered_short_call_shares.insert(pre_match_root, v);
+                        encumbered_short_call_shares.insert(pre_match_enc_key, v);
                     }
                     None => {
-                        encumbered_short_call_shares.remove(&pre_match_root);
+                        encumbered_short_call_shares.remove(&pre_match_enc_key);
                     }
                 }
                 rejected.push(reject(order, code, &msg));
@@ -5016,16 +5744,44 @@ pub(crate) fn evaluate_for_mandate(
         if !is_risk_reducing {
             if let Some(Ok(ref mut cur_inv)) = cumulative_invested_cap_result {
                 let added = order_cap_exposure_notional.unwrap_or(order_exposure_notional);
-                *cur_inv = cur_inv.checked_add(added).unwrap_or(*cur_inv);
+                *cur_inv = cur_inv.saturating_add(added);
             }
             match net_long_usd.checked_add(order_net_long_delta) {
                 Ok(sum) => net_long_usd = sum,
                 Err(_) => net_long_overflow = true,
             }
             orders_today += 1;
-            daily_gross_notional = daily_gross_notional
-                .checked_add(order_exposure_notional)
-                .unwrap_or(daily_gross_notional);
+            opening_approved_in_cycle += 1;
+            daily_gross_notional = daily_gross_notional.saturating_add(order_exposure_notional);
+        } else if risk_reducing_raw_reduced_mv.is_positive() {
+            // Conservatively update `net_long_usd` when a same-cycle risk-reducing exit closes
+            // bearish exposure (e.g. short cover, short call buy-to-close, or long inverse ETF
+            // sale) so a subsequent opening long cannot exceed the regime net-long cap.
+            let close_is_bullish = if order.asset_type == AssetType::Option {
+                let is_put = order
+                    .option_type
+                    .as_deref()
+                    .map(|t| t.trim().eq_ignore_ascii_case("PUT"))
+                    .or_else(|| {
+                        parse_occ_option_symbol_full(&order.symbol).map(|(_, t, _, _)| t == "PUT")
+                    })
+                    .unwrap_or(false);
+                let root = symbol_underlying_root(&order.symbol);
+                let is_inv = sym_inverse_flag(&root, ctx) == Some(true);
+                option_is_economically_bullish(is_put, order.side == OrderSide::Sell, is_inv)
+            } else {
+                let is_inv = sym_inverse_flag(&order.symbol, ctx) == Some(true);
+                match (order.side, is_inv) {
+                    (OrderSide::Buy, false) | (OrderSide::Sell, true) => true,
+                    (OrderSide::Buy, true) | (OrderSide::Sell, false) => false,
+                }
+            };
+            if close_is_bullish {
+                match net_long_usd.checked_add(risk_reducing_raw_reduced_mv) {
+                    Ok(sum) => net_long_usd = sum,
+                    Err(_) => net_long_overflow = true,
+                }
+            }
         }
         approved_symbols_in_cycle.insert(order.symbol.clone());
         approved.push(order);
@@ -5035,13 +5791,18 @@ pub(crate) fn evaluate_for_mandate(
 }
 
 /// Computes exact exposure notional for Stage B permission policy checks (uses strike collateral
-/// for short puts so monetary thresholds cannot be bypassed by tiny option premiums).
+/// for opening short options so monetary thresholds cannot be bypassed by tiny option premiums;
+/// saturates to `FixedDecimal::MAX` on overflow and uses premium notional for `SellToClose`).
 pub fn compute_order_exposure_notional(
     order: &OrderIntent,
     spot_price: FixedDecimal,
 ) -> FixedDecimal {
     let px = match order.order_type {
-        OrderType::Market | OrderType::Stop => spot_price,
+        OrderType::Market => spot_price,
+        OrderType::Stop => order
+            .stop_price
+            .filter(|p| p.is_positive())
+            .unwrap_or(spot_price),
         OrderType::Limit | OrderType::StopLimit => order.limit_price.unwrap_or(spot_price),
     };
     let mult = order.asset_type.contract_multiplier();
@@ -5049,14 +5810,21 @@ pub fn compute_order_exposure_notional(
         .quantity
         .checked_mul(px)
         .and_then(|v| v.checked_mul(mult))
-        .unwrap_or(FixedDecimal::ZERO);
-    if order.asset_type == AssetType::Option && order.side == OrderSide::Sell {
-        if let Some(strike) = order.strike.filter(|s| s.is_positive()) {
+        .unwrap_or(FixedDecimal::MAX);
+    if order.asset_type == AssetType::Option
+        && order.side == OrderSide::Sell
+        && order.position_intent != Some(PositionIntentKind::SellToClose)
+    {
+        let strike_opt = order
+            .strike
+            .filter(|s| s.is_positive())
+            .or_else(|| parse_occ_option_symbol_full(&order.symbol).map(|(_, _, s, _)| s));
+        if let Some(strike) = strike_opt {
             let strike_notional = order
                 .quantity
                 .checked_mul(strike)
                 .and_then(|v| v.checked_mul(mult))
-                .unwrap_or(FixedDecimal::ZERO);
+                .unwrap_or(FixedDecimal::MAX);
             return premium_notional.max(strike_notional);
         }
     }
@@ -6479,7 +7247,12 @@ mod tests {
         short_snap.shorting_enabled = true;
         let mut short_app = simple_limit_buy("short-over-opt", "APP", "30", "433.89");
         short_app.side = OrderSide::Sell;
-        let e_short_over_opt = evaluate_order_batch(&policy, &short_snap, &spots, vec![short_app]);
+        // Provide a policy with regime_policy disabled so this sub-check isolates
+        // MAX_SINGLE_POSITION_EXCEEDED (missing MarketCycleSnapshot now fails closed on shorts).
+        let mut short_stack_policy = policy.clone();
+        short_stack_policy.regime_policy.enabled = false;
+        let e_short_over_opt =
+            evaluate_order_batch(&short_stack_policy, &short_snap, &spots, vec![short_app]);
         assert_eq!(e_short_over_opt.rejected[0].code, "MAX_SINGLE_POSITION_EXCEEDED");
         assert!(e_short_over_opt.rejected[0].reason.contains("combined underlying exposure for APP"));
 

@@ -1,7 +1,7 @@
 use crate::adapters::codex::build_sanitized_child_env;
 use crate::adapters::{
     compact_desk_cards_for_cycle,
-    compact_ground_truth_for_prompt, compact_open_orders_for_prompt,
+    compact_ground_truth_for_cycle, compact_open_orders_for_prompt,
     daily_drawdown_prompt_banner, decision_output_contract_prompt,
     effective_buy_funds_prompt_banner, hydrated_options_prompt_banner,
     invested_capital_cap_prompt_banner, parse_adapter_decision_json,
@@ -11,7 +11,10 @@ use crate::adapters::{
     DecisionAdapter, TrajectoryEvent, MAX_TRAJECTORY_EVENTS,
 };
 use crate::dlp::{redact_secrets, scan_text, DlpScanMode};
-use crate::quantvibe_client::assert_no_broker_headers;
+use crate::quantvibe_client::{
+    assert_no_broker_headers, read_response_bytes_bounded, read_response_text_bounded,
+    QuantVibeClientError, MAX_HTTP_RESPONSE_BYTES,
+};
 use agent_swarm_client::{AgentSwarmClient, SwarmClientConfig, SwarmClientError};
 use agent_swarm_core::{
     HarnessKind, IsolationMode, PayerMode, SandboxTier, SessionPolicy, TaskId, TaskRequest,
@@ -293,6 +296,15 @@ impl AgentSwarmAdapter {
         );
     }
 
+    fn build_http_client(timeout: Duration) -> Result<reqwest::Client, reqwest::Error> {
+        reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(timeout.min(Duration::from_secs(300)))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+    }
+
     pub fn new(
         mode: SwarmAdapterMode,
         endpoint: impl Into<String>,
@@ -331,10 +343,7 @@ impl AgentSwarmAdapter {
             poll_interval,
         );
 
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(timeout_secs.min(300)))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+        let http = Self::build_http_client(timeout)?;
 
         Ok(Self {
             mode,
@@ -418,6 +427,15 @@ impl AgentSwarmAdapter {
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout.max(Duration::from_millis(50));
         self.rebuild_swarm_client();
+        match Self::build_http_client(self.timeout) {
+            Ok(http) => self.http = http,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to rebuild agent-swarm HTTP client after timeout update"
+                );
+            }
+        }
         self
     }
 
@@ -517,6 +535,16 @@ impl AgentSwarmAdapter {
             .await
     }
 
+    fn map_body_read_error(err: QuantVibeClientError) -> AdapterError {
+        match err {
+            QuantVibeClientError::Transport(e) => AdapterError::Transport(e),
+            QuantVibeClientError::ResponseTooLarge(limit) => AdapterError::Parse(format!(
+                "agent-swarm response body exceeded {limit} byte limit"
+            )),
+            other => AdapterError::Process(format!("agent-swarm response read error: {other}")),
+        }
+    }
+
     async fn call_protobuf_with_redaction<Req: Message, Resp: Message + Default>(
         &self,
         rpc_path: &str,
@@ -558,7 +586,9 @@ impl AgentSwarmAdapter {
                 ct.to_ascii_lowercase().starts_with(PROTOBUF_CONTENT_TYPE)
                     || ct.to_ascii_lowercase().starts_with("application/protobuf")
             });
-        let raw_bytes = resp.bytes().await.unwrap_or_default();
+        let raw_bytes = read_response_bytes_bounded(resp, MAX_HTTP_RESPONSE_BYTES)
+            .await
+            .map_err(Self::map_body_read_error)?;
 
         if !status.is_success() {
             let extra = self.extra_secrets_with(api_key);
@@ -622,7 +652,9 @@ impl AgentSwarmAdapter {
                 .await
                 .map_err(|e| AdapterError::Transport(e.without_url()))?;
             let status = resp.status();
-            let body_text = resp.text().await.unwrap_or_default();
+            let body_text = read_response_text_bounded(resp, 1024 * 1024)
+                .await
+                .map_err(Self::map_body_read_error)?;
             if !status.is_success() {
                 let extra = self.extra_secrets();
                 return Err(AdapterError::HttpStatus {
@@ -732,19 +764,22 @@ impl AgentSwarmAdapter {
         if task_id.trim().is_empty() {
             return;
         }
-        match (self.agent_ai_api_key.as_ref(), self.swarm_client.as_ref()) {
-            (None, Some(client)) => {
-                let _ = client.cancel_task(&TaskId::new(task_id)).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            match (self.agent_ai_api_key.as_ref(), self.swarm_client.as_ref()) {
+                (None, Some(client)) => {
+                    let _ = client.cancel_task(&TaskId::new(task_id)).await;
+                }
+                _ => {
+                    let req = pb::CancelTaskRequest {
+                        task_id: task_id.to_string(),
+                    };
+                    let _ = self
+                        .call_protobuf::<_, pb::CancelResponse>(rpc_paths::CANCEL_TASK, &req)
+                        .await;
+                }
             }
-            _ => {
-                let req = pb::CancelTaskRequest {
-                    task_id: task_id.to_string(),
-                };
-                let _ = self
-                    .call_protobuf::<_, pb::CancelResponse>(rpc_paths::CANCEL_TASK, &req)
-                    .await;
-            }
-        }
+        })
+        .await;
     }
 
     async fn await_task_completion(
@@ -753,19 +788,29 @@ impl AgentSwarmAdapter {
         initial_result: Option<pb::TaskResult>,
         api_key: Option<&str>,
     ) -> Result<pb::TaskResult, AdapterError> {
+        const MAX_TRANSIENT_POLL_RETRIES: u32 = 5;
         if let Some(res) = initial_result {
             return Ok(res);
         }
         let deadline = Instant::now() + self.timeout;
+        let mut transient_errors = 0u32;
         loop {
-            let status_resp: pb::TaskStatusResponse =
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.best_effort_cancel_task(task_id).await;
+                return Err(AdapterError::Timeout(format!(
+                    "agent-swarm task `{task_id}` exceeded {:?}",
+                    self.timeout
+                )));
+            }
+            let poll_fut = async {
                 match (self.agent_ai_api_key.as_ref(), self.swarm_client.as_ref()) {
                     (None, Some(client)) => {
                         let _ = self.build_rpc_headers()?;
                         client
                             .get_task(&TaskId::new(task_id))
                             .await
-                            .map_err(|e| self.map_swarm_client_error(e, api_key))?
+                            .map_err(|e| self.map_swarm_client_error(e, api_key))
                     }
                     _ => {
                         self.call_protobuf_with_redaction(
@@ -775,7 +820,52 @@ impl AgentSwarmAdapter {
                             },
                             api_key,
                         )
-                        .await?
+                        .await
+                    }
+                }
+            };
+            let status_resp: pb::TaskStatusResponse =
+                match tokio::time::timeout(remaining, poll_fut).await {
+                    Ok(Ok(resp)) => {
+                        transient_errors = 0;
+                        resp
+                    }
+                    Ok(Err(err @ AdapterError::HttpStatus { status: 502 | 503, .. }))
+                        if transient_errors < MAX_TRANSIENT_POLL_RETRIES =>
+                    {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            self.best_effort_cancel_task(task_id).await;
+                            return Err(AdapterError::Timeout(format!(
+                                "agent-swarm task `{task_id}` exceeded {:?}",
+                                self.timeout
+                            )));
+                        }
+                        let backoff = self
+                            .poll_interval
+                            .saturating_mul(1u32 << transient_errors.min(4))
+                            .min(Duration::from_secs(2))
+                            .min(left);
+                        transient_errors += 1;
+                        tracing::debug!(
+                            task_id,
+                            attempt = transient_errors,
+                            error = %err,
+                            "transient HTTP 502/503 polling agent-swarm task; retrying"
+                        );
+                        tokio::time::sleep(backoff).await;
+                        continue;
+                    }
+                    Ok(Err(err)) => {
+                        self.best_effort_cancel_task(task_id).await;
+                        return Err(err);
+                    }
+                    Err(_) => {
+                        self.best_effort_cancel_task(task_id).await;
+                        return Err(AdapterError::Timeout(format!(
+                            "agent-swarm task `{task_id}` exceeded {:?}",
+                            self.timeout
+                        )));
                     }
                 };
             let state =
@@ -806,15 +896,102 @@ impl AgentSwarmAdapter {
                 pb::TaskState::Queued | pb::TaskState::Running | pb::TaskState::Unspecified => {}
             }
 
-            if Instant::now() >= deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
                 self.best_effort_cancel_task(task_id).await;
                 return Err(AdapterError::Timeout(format!(
                     "agent-swarm task `{task_id}` exceeded {:?}",
                     self.timeout
                 )));
             }
-            tokio::time::sleep(self.poll_interval).await;
+            tokio::time::sleep(self.poll_interval.min(left)).await;
         }
+    }
+
+    /// Executes an immutable prompt task through `agent-swarm` without injecting broker credentials
+    /// or external QuantVibe endpoints, cleanly hiding underlying sandbox/harness details.
+    pub(crate) async fn run_prompt_task(
+        &self,
+        prompt: String,
+        tenant_id: Option<String>,
+        metadata: BTreeMap<String, String>,
+    ) -> Result<pb::TaskResult, AdapterError> {
+        let report = scan_text(&prompt, DlpScanMode::ConfigFile);
+        if !report.passed {
+            return Err(AdapterError::Configuration(format!(
+                "pre-flight DLP scan blocked agent-swarm prompt ({} secret violation(s))",
+                report.violations.len()
+            )));
+        }
+        let (primary_harness, fallback_harnesses) = self.resolve_effective_harness().await;
+        let timeout_ms = self.timeout.as_millis().clamp(1_000, u64::MAX as u128) as u64;
+        let mut task_req = TaskRequest::new(primary_harness, prompt);
+        task_req.task_id = TaskId::new(String::new());
+        task_req.tenant_id = tenant_id;
+        task_req.fallback_harnesses = fallback_harnesses;
+        task_req.model = self.model.clone();
+        task_req.timeout_ms = Some(timeout_ms);
+        task_req.payer = PayerMode::ByokApi;
+        task_req.metadata = metadata;
+        match self.isolation_policy {
+            SwarmIsolationPolicy::SharedSandbox => {
+                task_req.policy = SessionPolicy::FreshSession {
+                    reuse_warm_sandbox: true,
+                    workspace_mode: WorkspaceIsolation::CleanScratch,
+                };
+                task_req.isolation_mode = Some(IsolationMode::SharedSandbox);
+            }
+            SwarmIsolationPolicy::PerSessionMicroVm => {
+                task_req.policy = SessionPolicy::FreshSandbox {
+                    min_tier: SandboxTier::MicroVm,
+                    teardown_on_complete: true,
+                };
+                task_req.min_tier = Some(SandboxTier::MicroVm);
+                task_req.isolation_mode = Some(IsolationMode::PerSessionMicroVm);
+                task_req.sandbox_tier = Some(SandboxTier::MicroVm);
+            }
+        }
+        let submitted: pb::SubmitTaskResponse =
+            match (self.agent_ai_api_key.as_ref(), self.swarm_client.as_ref()) {
+                (None, Some(client)) => {
+                    let _ = self.build_rpc_headers()?;
+                    client
+                        .submit_task(&task_req, false)
+                        .await
+                        .map_err(|e| self.map_swarm_client_error(e, None))?
+                }
+                _ => {
+                    let submit_req = pb::SubmitTaskRequest {
+                        task: Some(task_request_to_pb(&task_req)),
+                        wait: false,
+                    };
+                    self.call_protobuf_with_redaction(rpc_paths::SUBMIT_TASK, &submit_req, None)
+                        .await?
+                }
+            };
+        let task_result = self
+            .await_task_completion(&submitted.task_id, submitted.result, None)
+            .await?;
+        let session_id = task_result.session_id.clone();
+        self.best_effort_close_session(&session_id).await;
+        let status =
+            pb::TaskStatus::try_from(task_result.status).unwrap_or(pb::TaskStatus::Unspecified);
+        if status != pb::TaskStatus::Completed {
+            let extra = self.extra_secrets();
+            let err_msg = task_result
+                .error
+                .unwrap_or_else(|| format!("task finished with status `{status:?}`"));
+            return Err(AdapterError::Process(format!(
+                "agent-swarm task `{}` failed: {}",
+                submitted.task_id,
+                redact_secrets(&err_msg, &extra)
+            )));
+        }
+        Ok(task_result)
+    }
+
+    pub(crate) fn configured_model(&self) -> Option<&str> {
+        self.model.as_deref()
     }
 }
 
@@ -828,7 +1005,7 @@ pub(crate) fn build_swarm_prompt_with_tools(
     allow_tools: bool,
 ) -> Result<String, AdapterError> {
     let compact_cards = compact_desk_cards_for_cycle(ctx);
-    let compact_ground_truth = compact_ground_truth_for_prompt(&ctx.ground_truth);
+    let compact_ground_truth = compact_ground_truth_for_cycle(&ctx.ground_truth, &ctx.desk_cards);
     let compact_open_orders = compact_open_orders_for_prompt(&ctx.open_orders);
     let effective_buy_funds = ctx.effective_buy_funds_summary();
     let invested_cap = ctx.invested_cap_state();

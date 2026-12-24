@@ -4,6 +4,9 @@ pub(crate) fn sign_tail(n: usize, wins: usize) -> f64 {
     if wins == 0 {
         return 1.0;
     }
+    if wins > n {
+        return 0.0;
+    }
     let complement = wins <= n / 2;
     let last = if complement { wins - 1 } else { n - wins };
     let mut log_mass = -(n as f64) * std::f64::consts::LN_2;

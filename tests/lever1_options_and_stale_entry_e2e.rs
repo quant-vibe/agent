@@ -557,6 +557,14 @@ async fn e2e_options_prehydration_prompt_adapters_dexter_grounding_and_graceful_
                     "focus_strategy": "short_term_alpha"
                 }),
             ),
+            "/api/v1/market-cycle" => (
+                200,
+                json!({
+                    "available": true,
+                    "phase": "BULL_EXPANSION",
+                    "vix_ratio": 0.92
+                }),
+            ),
             "/api/v1/platform/discover" => (
                 200,
                 json!({
@@ -1405,7 +1413,7 @@ async fn e2e_stale_opening_entry_limit_cleanup_cancels_stale_and_preserves_exits
                 order_class: Some("oco".into()),
                 time_in_force: Some("gtc".into()),
                 submitted_at_utc: Some(stale_ts.clone()),
-                parent_order_id: None,
+                parent_order_id: Some("ord-tp-aapl".into()),
             },
             // 4. Plain closing SELL exit limit on held QQQ (45m old) -> PRESERVE!
             OpenOrder {

@@ -180,6 +180,13 @@ async fn replay_arm_transcript_detects_every_field_tamper_and_empty_traders() {
     let mut bad = tr.clone();
     bad.reproducibility_mode = "deterministic_transcript_replay".to_owned();
     assert!(replay_arm_transcript(Arc::clone(&pack), &bad, &tpl).is_err());
+
+    let mut bad = tr.clone();
+    bad.mandate = Mandate::LongTerm;
+    let err = replay_arm_transcript(Arc::clone(&pack), &bad, &tpl)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("mandate"), "unexpected err: {err}");
 }
 
 #[tokio::test]
@@ -649,4 +656,133 @@ fn mandate_parity_etf_core_embedded_metrics_and_stage_a_fixed_point_rollback() {
         .rejected_orders
         .iter()
         .any(|r| r.symbol == "AAPL" && r.code == "LONG_TERM_MARGIN_OF_SAFETY"));
+
+    // 4. LongTerm OCC option resolves underlying root via symbol_underlying_root and enforces
+    //    LONG_TERM_EXPIRY (>= 6 months / two quarters).
+    use crate::mandate_scope::symbol_underlying_root;
+    use chrono::TimeZone;
+    assert_eq!(symbol_underlying_root("AAPL260220C00105000"), "AAPL");
+    assert_eq!(symbol_underlying_root("BRK.B"), quant_agent::symbols::canonicalize_symbol("BRK.B"));
+
+    let mut opt_cards = BTreeMap::new();
+    opt_cards.insert(
+        "AAPL".to_owned(),
+        json!({"symbol": "AAPL", "verdict": "BUY", "vetoes": [], "margin_of_safety_pct": 20.0}),
+    );
+    let opt_ctx = RiskEvalContext {
+        now_utc: chrono::Utc.with_ymd_and_hms(2026, 1, 5, 21, 0, 0).unwrap(),
+        is_live: true,
+        desk_cards: Some(&opt_cards),
+        ..RiskEvalContext::default()
+    };
+    let near_opt = make_order("AAPL260320C00105000", AssetType::Option); // < 6 months -> vetoed
+    assert_eq!(
+        mandate_entry_veto(Mandate::LongTerm, &near_opt, entry, min_rr, &opt_ctx).map(|(c, _)| c),
+        Some("LONG_TERM_EXPIRY")
+    );
+    let leap_opt = make_order("AAPL260918C00105000", AssetType::Option); // >= 6 months -> allowed
+    assert_eq!(
+        mandate_entry_veto(Mandate::LongTerm, &leap_opt, entry, min_rr, &opt_ctx),
+        None
+    );
+    // Missing underlying desk card still returns LONG_TERM_CARD_CONFLICT (not expiry).
+    let unbacked_opt = make_order("MSFT260918C00400000", AssetType::Option);
+    assert_eq!(
+        mandate_entry_veto(Mandate::LongTerm, &unbacked_opt, entry, min_rr, &opt_ctx)
+            .map(|(c, _)| c),
+        Some("LONG_TERM_CARD_CONFLICT")
+    );
 }
+
+#[test]
+fn manifest_inverse_etfs_validated_and_enforced_by_stage_a_regime_gate() {
+    // 1. manifest.inverse_etfs symbol outside manifest.universe fails closed.
+    let d_bad = TempDir::new().unwrap();
+    write_real_frozen_dataset(d_bad.path(), false);
+    mutate_json_file(d_bad.path(), "manifest.json", |v| {
+        v["inverse_etfs"] = json!(["SQQQ"]);
+    });
+    assert!(DatasetPack::load(d_bad.path()).is_err());
+
+    // 2. Marking AAPL in manifest.inverse_etfs causes Stage A regime_policy (market_cycle=None ->
+    //    allow_new_shorts=false) to block BUY AAPL while still allowing non-inverse BUY MSFT.
+    let d_inv = TempDir::new().unwrap();
+    write_real_frozen_dataset(d_inv.path(), false);
+    mutate_json_file(d_inv.path(), "manifest.json", |v| {
+        v["inverse_etfs"] = json!(["AAPL"]);
+    });
+    let pack = DatasetPack::load(d_inv.path()).unwrap();
+    let st_tpl = resolve_template("system-short-term-alpha").unwrap();
+    let risk_policy = build_benchmark_risk_policy(&st_tpl).unwrap();
+    let mut ledger = PortfolioLedger::new(100_000.0).unwrap();
+    let d05 = parse_weekday_date("2026-01-05", "d").unwrap();
+    let d06 = parse_weekday_date("2026-01-06", "d").unwrap();
+    let snap = pack.snapshot_for(d05).unwrap();
+    let acct = ledger
+        .to_account_snapshot(&pack, d05, &snap.as_of_utc, risk_policy.allow_short, risk_policy.allow_margin)
+        .unwrap();
+    let ctx = build_prompt_cycle_context(&pack, &st_tpl, &risk_policy, &acct, "bench_inv", d05, 1);
+    let mcp = ControlledMcpServer::new(
+        Arc::new(pack.clone()),
+        Mandate::ShortTerm,
+        st_tpl.clone(),
+        "bench_inv",
+        d05,
+    )
+    .unwrap();
+    let q_res = mcp.dispatch_tool_call("quantvibe_get_quotes", json!({"symbols": ["AAPL", "MSFT"]}));
+    let inference = SessionInferenceOutput {
+        as_of_session: d05.to_string(),
+        requested_model: "gpt-4.1-mini".to_owned(),
+        response_models: vec!["gpt-4.1-mini".to_owned()],
+        system_fingerprints: vec![],
+        temperature: Some(0.0),
+        seed: None,
+        total_prompt_tokens: 10,
+        total_completion_tokens: 10,
+        rounds: vec![],
+        mcp_trace: vec![q_res.trace],
+        final_assistant_text: json!({
+            "orders": [
+                {
+                    "symbol": "AAPL", "asset_type": "EQUITY", "side": "BUY",
+                    "order_type": "LIMIT", "order_class": "bracket", "time_in_force": "gtc",
+                    "quantity": "10", "limit_price": "100.50", "stop_loss_price": "95.00", "take_profit_price": "115.00"
+                },
+                {
+                    "symbol": "MSFT", "asset_type": "EQUITY", "side": "BUY",
+                    "order_type": "LIMIT", "order_class": "bracket", "time_in_force": "gtc",
+                    "quantity": "5", "limit_price": "401.00", "stop_loss_price": "380.00", "take_profit_price": "450.00"
+                }
+            ],
+            "cited_metrics": { "AAPL.spot_price": 100.0, "MSFT.spot_price": 400.0 },
+            "reviewed_investments": [],
+            "thinking_process": ["Attempt inverse AAPL and long MSFT."]
+        })
+        .to_string(),
+    };
+    let rec = evaluate_and_execute_session(
+        &pack,
+        Mandate::ShortTerm,
+        &st_tpl,
+        &risk_policy,
+        &mut ledger,
+        &ctx,
+        d05,
+        d06,
+        snap,
+        inference,
+    )
+    .unwrap();
+    assert_eq!(rec.approved_orders, 1);
+    assert_eq!(rec.fills.len(), 1);
+    assert_eq!(rec.fills[0].symbol, "MSFT");
+    assert!(
+        rec.rejected_orders
+            .iter()
+            .any(|r| r.symbol == "AAPL" && r.code.starts_with("REGIME_")),
+        "expected REGIME_* rejection for inverse ETF AAPL, got: {:?}",
+        rec.rejected_orders
+    );
+}
+

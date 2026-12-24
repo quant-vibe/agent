@@ -26,7 +26,11 @@ use crate::engine::{
     build_config_sync_request, is_kill_switch_active, run_once_cycle,
     CycleOptions,
 };
-use crate::exit_manager::{handle_order_filled_http_request, FillCallbackHandlerContext};
+use crate::exit_manager::{
+    handle_verified_order_filled_bytes, resolve_gateway_callback_secret,
+    verify_gateway_callback_signature, FillCallbackHandlerContext, HEADER_GATEWAY_SIGNATURE,
+    HEADER_GATEWAY_TIMESTAMP, MAX_CALLBACK_BODY_BYTES,
+};
 use crate::permission::{
     infer_us_market_session_with_mode, resolve_effective_schedule_mode, MarketSession, ScheduleMode,
     TurboModeKind,
@@ -38,8 +42,8 @@ use crate::state::{candidate_sentinel_paths, RuntimeStateStore};
 use crate::symbols::canonicalize_symbol;
 use crate::templates::{get_bundled_template, list_bundled_templates};
 use crate::ui_config::{
-    apply_ui_overrides, compose_effective_template, PromptMode, UiConfigOverrides, UiHistoryStore,
-    UiOverridesStore, PROMPT_MODULES,
+    apply_ui_overrides, compose_effective_template, merge_risk_overrides, PromptMode,
+    UiConfigOverrides, UiHistoryStore, UiOverridesStore, PROMPT_MODULES,
 };
 use bytes::Bytes;
 use chrono::Utc;
@@ -48,7 +52,7 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
@@ -58,7 +62,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
-use tokio::sync::{watch, Notify, RwLock};
+use tokio::sync::{watch, Mutex, Notify, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 use url::Url;
 
@@ -67,6 +71,9 @@ const APP_CSS: &str = include_str!("assets/app.css");
 const APP_JS: &str = include_str!("assets/app.js");
 
 const MAX_UI_BODY_BYTES: usize = 256 * 1024;
+const MAX_UI_CONCURRENT_CONNS: usize = 128;
+const UI_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const UI_CONNECTION_TIMEOUT: Duration = Duration::from_secs(300);
 const LIVE_CONFIRM_PHRASE: &str = "ENABLE LIVE TRADING";
 
 const CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
@@ -126,6 +133,10 @@ pub struct UiControlState {
     /// When `true` (`QUANTVIBE_STRICT_SWARM_ONLY=1`), blocks direct `openai_compatible` LLM API
     /// selection in favor of isolated `agent_acp` / `agent_codex` / `agent_swarm` or `$0 deterministic`.
     pub strict_swarm_only: bool,
+    /// When `true`, embedded callback and on-demand handlers run in dry-run mode (no live exits/orders).
+    pub dry_run: bool,
+    /// Serializes `--no-scheduler` on-demand `POST /api/control/run-now` cycles (`409 Conflict` if busy).
+    pub run_now_lock: Arc<Mutex<()>>,
 }
 
 fn read_non_empty_env_lower(key: &str) -> Option<String> {
@@ -208,7 +219,15 @@ impl UiControlState {
             trusted_email,
             sign_out_url,
             strict_swarm_only,
+            dry_run: false,
+            run_now_lock: Arc::new(Mutex::new(())),
         }
+    }
+
+    /// Configures whether the UI server runs embedded callback and on-demand cycles in dry-run mode.
+    pub fn with_dry_run(mut self, dry_run: bool) -> Self {
+        self.dry_run = dry_run;
+        self
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -241,12 +260,15 @@ impl UiControlState {
             trusted_email: None,
             sign_out_url: None,
             strict_swarm_only: read_env_truthy("QUANTVIBE_STRICT_SWARM_ONLY"),
+            dry_run: false,
+            run_now_lock: Arc::new(Mutex::new(())),
         }
     }
 
     /// Loads the live effective config (`base_config` + local UI overrides) and whether paused.
+    /// Corrupt overrides files are quarantined fail-closed with `paused = true`.
     pub fn effective_config_and_overrides(&self) -> (AgentConfig, UiConfigOverrides) {
-        let overrides = self.overrides_store.load().unwrap_or_default();
+        let (overrides, _quarantined) = self.overrides_store.load_or_quarantine();
         let mut cfg = self.base_config.clone();
         apply_ui_overrides(&mut cfg, &overrides);
         (cfg, overrides)
@@ -279,25 +301,50 @@ pub async fn spawn_ui_server(
         .map_err(|e| format!("failed to resolve Web UI local_addr: {e}"))?;
 
     let join_handle = tokio::spawn(async move {
+        let conn_sem = Arc::new(Semaphore::new(MAX_UI_CONCURRENT_CONNS));
         loop {
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
                 }
                 accept_res = listener.accept() => {
                     match accept_res {
                         Ok((stream, _peer)) => {
+                            let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                                tracing::warn!(
+                                    limit = MAX_UI_CONCURRENT_CONNS,
+                                    "Web UI concurrent connection limit reached; dropping connection"
+                                );
+                                drop(stream);
+                                continue;
+                            };
                             let ctl = Arc::clone(&control);
                             let io = TokioIo::new(stream);
                             tokio::spawn(async move {
+                                let _permit = permit;
                                 let svc = service_fn(move |req| {
                                     let ctl = Arc::clone(&ctl);
                                     async move { Ok::<_, std::convert::Infallible>(handle_request(req, ctl).await) }
                                 });
-                                if let Err(err) = http1::Builder::new().serve_connection(io, svc).await {
-                                    tracing::debug!(error = %err, "Web UI HTTP connection closed");
+                                let mut builder = http1::Builder::new();
+                                builder
+                                    .timer(TokioTimer::new())
+                                    .header_read_timeout(UI_HEADER_READ_TIMEOUT);
+                                match tokio::time::timeout(
+                                    UI_CONNECTION_TIMEOUT,
+                                    builder.serve_connection(io, svc),
+                                )
+                                .await
+                                {
+                                    Ok(Err(err)) => {
+                                        tracing::debug!(error = %err, "Web UI HTTP connection closed");
+                                    }
+                                    Err(_) => {
+                                        tracing::debug!("Web UI HTTP connection timed out");
+                                    }
+                                    Ok(Ok(())) => {}
                                 }
                             });
                         }
@@ -672,9 +719,48 @@ async fn handle_order_filled_callback_via_ui(
     req: Request<Incoming>,
     ctl: Arc<UiControlState>,
 ) -> Response<Full<Bytes>> {
+    // Authenticate HMAC signature BEFORE reading effective config or constructing a broker.
+    let ts_hdr = req
+        .headers()
+        .get(HEADER_GATEWAY_TIMESTAMP)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let sig_hdr = req
+        .headers()
+        .get(HEADER_GATEWAY_SIGNATURE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let body_bytes = match Limited::new(req.into_body(), MAX_CALLBACK_BODY_BYTES)
+        .collect()
+        .await
+    {
+        Ok(collected) => collected.to_bytes(),
+        Err(_) => {
+            return json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "callback body exceeds 64 KiB limit",
+            );
+        }
+    };
+    let Some(secret) = resolve_gateway_callback_secret(&ctl.secret_store) else {
+        return json_error(
+            StatusCode::UNAUTHORIZED,
+            "gateway callback signing secret is not configured",
+        );
+    };
+    if let Err(reason) = verify_gateway_callback_signature(
+        &secret,
+        ts_hdr.as_deref(),
+        sig_hdr.as_deref(),
+        &body_bytes,
+        Utc::now().timestamp(),
+    ) {
+        return json_error(StatusCode::UNAUTHORIZED, reason);
+    }
+
     let (cfg, _) = ctl.effective_config_and_overrides();
     let opts = CycleOptions {
-        dry_run: false,
+        dry_run: ctl.dry_run,
         no_telemetry: ctl.no_telemetry,
         allow_live: ctl.allow_live,
         now_override: None,
@@ -685,7 +771,7 @@ async fn handle_order_filled_callback_via_ui(
             Err(err) => {
                 return json_error(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    &format!("broker unavailable for fill callback: {err}"),
+                    &ctl.scrub_error(&format!("broker unavailable for fill callback: {err}")),
                 );
             }
         };
@@ -694,9 +780,12 @@ async fn handle_order_filled_callback_via_ui(
     let tpl_profile = get_bundled_template(&cfg.normalized_template_slug())
         .map(|t| t.risk_profile)
         .unwrap_or_default();
-    let policy =
+    let mut policy =
         RiskPolicy::from_template_and_overrides_with_env(&tpl_profile, &cfg.risk_overrides, is_live)
             .unwrap_or_default();
+    if ctl.dry_run {
+        policy.auto_place_exit_orders = false;
+    }
     let handler_ctx = Arc::new(FillCallbackHandlerContext {
         broker,
         state_store: RuntimeStateStore::from_config(&cfg),
@@ -704,7 +793,7 @@ async fn handle_order_filled_callback_via_ui(
         secret_store: ctl.secret_store.clone(),
         priority_review_notify: Some(Arc::clone(&ctl.run_now_notify)),
     });
-    handle_order_filled_http_request(req, handler_ctx).await
+    handle_verified_order_filled_bytes(&body_bytes, handler_ctx).await
 }
 
 async fn handle_request(
@@ -799,7 +888,7 @@ async fn handle_request(
         (Method::POST, "/api/control/pause") => handle_pause_toggle(true, ctl).await,
         (Method::POST, "/api/control/resume") => handle_pause_toggle(false, ctl).await,
         (Method::POST, "/api/control/kill-switch") => handle_kill_switch(req, ctl).await,
-        (Method::POST, "/api/control/run-now") => handle_run_now(ctl).await,
+        (Method::POST, "/api/control/run-now") => handle_run_now(req, ctl).await,
         (Method::POST, "/api/control/sync-config") => handle_sync_config_now(ctl).await,
         (Method::POST, "/api/control/test-notification") => {
             handle_test_notification(req, ctl).await
@@ -2044,289 +2133,229 @@ async fn handle_update_config(
         }
     }
 
-    let (current_cfg, mut ov) = ctl.effective_config_and_overrides();
+    let stored_vals = ctl.secret_store.stored_values_for_redaction();
+    if let Err(err) = ctl.overrides_store.update(|ov| {
+        let mut current_cfg = ctl.base_config.clone();
+        apply_ui_overrides(&mut current_cfg, ov);
 
-    if let Some(slug) = obj.get("template_slug").and_then(Value::as_str) {
-        let trimmed = slug.trim();
-        if !trimmed.is_empty() {
-            ov.template_slug = Some(AgentConfig::normalize_template_slug(trimmed));
-        }
-    }
-    if let Some(mode_val) = obj.get("prompt_mode") {
-        let parsed_mode = mode_val
-            .as_str()
-            .ok_or_else(|| "prompt_mode must be a string".to_string())
-            .and_then(PromptMode::parse);
-        match parsed_mode {
-            Ok(m) => ov.prompt_mode = Some(m),
-            Err(err) => {
-                return json_error(StatusCode::BAD_REQUEST, &err);
-            }
-        }
-    }
-    if let Some(mods) = obj.get("enabled_prompt_modules").and_then(Value::as_array) {
-        let allowed: Vec<&str> = PROMPT_MODULES.iter().map(|m| m.id).collect();
-        let mut clean = Vec::new();
-        for item in mods {
-            let Some(id) = item.as_str() else {
-                continue;
-            };
-            let trimmed = id.trim();
-            if !allowed.contains(&trimmed) {
-                return json_error(
-                    StatusCode::BAD_REQUEST,
-                    &format!("unknown prompt module `{trimmed}`"),
-                );
-            }
-            if !clean.iter().any(|x| x == trimmed) {
-                clean.push(trimmed.to_string());
-            }
-        }
-        ov.enabled_prompt_modules = Some(clean);
-    }
-    if let Some(prompt) = obj.get("custom_system_prompt").and_then(Value::as_str) {
-        ov.custom_system_prompt = Some(prompt.to_string());
-    }
-    if let Some(adapter_str) = obj.get("adapter").and_then(Value::as_str) {
-        match AdapterKind::parse(adapter_str) {
-            Ok(AdapterKind::OpenAiCompatible) => {
-                if ctl.strict_swarm_only {
-                    return json_error(
-                        StatusCode::BAD_REQUEST,
-                        "direct LLM API adapter (`openai_compatible`) is disabled when QUANTVIBE_STRICT_SWARM_ONLY=1; select `agent_acp`, `agent_codex`, `agent_swarm`, or `deterministic`",
-                    );
-                }
-                ov.adapter = Some(AdapterKind::OpenAiCompatible);
-            }
-            Ok(AdapterKind::CodexCli) => ov.adapter = Some(AdapterKind::AgentCodex),
-            Ok(AdapterKind::McpExternal) => ov.adapter = Some(AdapterKind::AgentAcp),
-            Ok(a) => ov.adapter = Some(a),
-            Err(_) => {
-                return json_error(
-                    StatusCode::BAD_REQUEST,
-                    &format!("invalid adapter `{adapter_str}` (expected deterministic | openai_compatible | agent_acp | agent_codex | agent_swarm)"),
-                );
-            }
-        }
-    }
-    if obj.contains_key("openai_base_url") || obj.contains_key("openai_model") {
-        if ctl.strict_swarm_only {
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                "LLM API endpoints/models belong exclusively inside your isolated AI sidecar when QUANTVIBE_STRICT_SWARM_ONLY=1",
-            );
-        }
-        if let Some(url) = obj.get("openai_base_url").and_then(Value::as_str) {
-            let trimmed = url.trim();
+        if let Some(slug) = obj.get("template_slug").and_then(Value::as_str) {
+            let trimmed = slug.trim();
             if !trimmed.is_empty() {
-                if let Err(err) = crate::adapters::openai::validate_openai_base_url(trimmed) {
-                    return json_error(
-                        StatusCode::BAD_REQUEST,
-                        &format!("invalid openai_base_url: {err}"),
-                    );
+                ov.template_slug = Some(AgentConfig::normalize_template_slug(trimmed));
+            }
+        }
+        if let Some(mode_val) = obj.get("prompt_mode") {
+            let parsed_mode = mode_val
+                .as_str()
+                .ok_or_else(|| "prompt_mode must be a string".to_string())
+                .and_then(PromptMode::parse)?;
+            ov.prompt_mode = Some(parsed_mode);
+        }
+        if let Some(mods) = obj.get("enabled_prompt_modules").and_then(Value::as_array) {
+            let allowed: Vec<&str> = PROMPT_MODULES.iter().map(|m| m.id).collect();
+            let mut clean = Vec::new();
+            for item in mods {
+                let Some(id) = item.as_str() else {
+                    continue;
+                };
+                let trimmed = id.trim();
+                if !allowed.contains(&trimmed) {
+                    return Err(format!("unknown prompt module `{trimmed}`"));
+                }
+                if !clean.iter().any(|x| x == trimmed) {
+                    clean.push(trimmed.to_string());
                 }
             }
-            ov.openai_base_url = Some(trimmed.to_string());
+            ov.enabled_prompt_modules = Some(clean);
         }
-        if let Some(model) = obj.get("openai_model").and_then(Value::as_str) {
-            ov.openai_model = Some(model.trim().to_string());
+        if let Some(prompt) = obj.get("custom_system_prompt").and_then(Value::as_str) {
+            ov.custom_system_prompt = Some(prompt.to_string());
         }
-    }
-    if let Some(ep) = obj.get("swarm_endpoint").and_then(Value::as_str) {
-        ov.swarm_endpoint = Some(ep.trim().to_string());
-    }
-    if let Some(h) = obj.get("swarm_harness").and_then(Value::as_str) {
-        ov.swarm_harness = Some(h.trim().to_string());
-    }
-    if let Some(m) = obj.get("swarm_model").and_then(Value::as_str) {
-        ov.swarm_model = Some(m.trim().to_string());
-    }
-    if let Some(broker_str) = obj.get("broker").and_then(Value::as_str) {
-        match BrokerKind::parse(broker_str) {
-            Ok(BrokerKind::TradeGateway) => ov.broker = Some(BrokerKind::TradeGateway),
-            Ok(BrokerKind::Alpaca) => {
-                return json_error(
-                    StatusCode::BAD_REQUEST,
-                    "direct broker execution (`alpaca`) is disabled in quant-agent; all trades must route via `trade_gateway` (quantvibe-trade-gateway) so broker keys, user preferences, guardrails, and alerts are enforced in the gateway",
-                );
-            }
-            Err(reason) => {
-                return json_error(StatusCode::BAD_REQUEST, &reason);
-            }
-        }
-    }
-    if let Some(gw_url) = obj.get("trade_gateway_url").and_then(Value::as_str) {
-        ov.trade_gateway_url = Some(gw_url.trim().to_string());
-    }
-    if let Some(env_str) = obj.get("execution_env").and_then(Value::as_str) {
-        let parsed_env = match env_str.trim().to_ascii_lowercase().as_str() {
-            "paper" => ExecutionEnv::Paper,
-            "live" => ExecutionEnv::Live,
-            other => {
-                return json_error(
-                    StatusCode::BAD_REQUEST,
-                    &format!("invalid execution_env `{other}` (expected paper | live)"),
-                );
-            }
-        };
-        if parsed_env == ExecutionEnv::Live && current_cfg.execution_env != ExecutionEnv::Live {
-            let phrase = obj
-                .get("confirm_live_phrase")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            if phrase != LIVE_CONFIRM_PHRASE {
-                return json_error(
-                    StatusCode::BAD_REQUEST,
-                    "switching to LIVE real-money trading requires explicit confirm_live_phrase == \"ENABLE LIVE TRADING\"",
-                );
-            }
-        }
-        ov.execution_env = Some(parsed_env);
-        ov.alpaca_paper = Some(parsed_env != ExecutionEnv::Live);
-        ov.confirm_live_trading = Some(parsed_env == ExecutionEnv::Live);
-    }
-    if let Some(interval) = obj.get("interval_seconds").and_then(Value::as_u64) {
-        if !(10..=86_400).contains(&interval) {
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                "interval_seconds must be between 10 and 86400",
-            );
-        }
-        ov.interval_seconds = Some(interval);
-    }
-    if let Some(closed_interval) = obj.get("closed_interval_seconds").and_then(Value::as_u64) {
-        if closed_interval > 86_400 {
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                "closed_interval_seconds must be <= 86400",
-            );
-        }
-        ov.closed_interval_seconds = Some(closed_interval);
-    }
-    if let Some(weekend_interval) = obj.get("weekend_interval_seconds").and_then(Value::as_u64) {
-        if weekend_interval > 86_400 {
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                "weekend_interval_seconds must be <= 86400",
-            );
-        }
-        ov.weekend_interval_seconds = Some(weekend_interval);
-    }
-    if let Some(syms) = obj.get("symbols").and_then(Value::as_array) {
-        let mut clean = Vec::new();
-        for item in syms {
-            if let Some(s) = item.as_str() {
-                let canon = canonicalize_symbol(s);
-                if !canon.is_empty() && !clean.contains(&canon) {
-                    clean.push(canon);
+        if let Some(adapter_str) = obj.get("adapter").and_then(Value::as_str) {
+            match AdapterKind::parse(adapter_str) {
+                Ok(AdapterKind::OpenAiCompatible) => {
+                    if ctl.strict_swarm_only {
+                        return Err("direct LLM API adapter (`openai_compatible`) is disabled when QUANTVIBE_STRICT_SWARM_ONLY=1; select `agent_acp`, `agent_codex`, `agent_swarm`, or `deterministic`".to_string());
+                    }
+                    ov.adapter = Some(AdapterKind::OpenAiCompatible);
+                }
+                Ok(AdapterKind::CodexCli) => ov.adapter = Some(AdapterKind::AgentCodex),
+                Ok(AdapterKind::McpExternal) => ov.adapter = Some(AdapterKind::AgentAcp),
+                Ok(a) => ov.adapter = Some(a),
+                Err(_) => {
+                    return Err(format!("invalid adapter `{adapter_str}` (expected deterministic | openai_compatible | agent_acp | agent_codex | agent_swarm)"));
                 }
             }
         }
-        ov.symbols = Some(clean);
-    }
-    if let Some(bench) = obj.get("benchmark_symbol").and_then(Value::as_str) {
-        let canon = canonicalize_symbol(bench);
-        if !canon.is_empty() {
-            ov.benchmark_symbol = Some(canon);
-        }
-    }
-    if let Some(api_base) = obj.get("api_base_url").and_then(Value::as_str) {
-        ov.api_base_url = Some(api_base.trim().to_string());
-    }
-    if let Some(up_str) = obj.get("upload_policy").and_then(Value::as_str) {
-        match UploadPolicy::parse(up_str) {
-            Ok(p) => ov.upload_policy = Some(p),
-            Err(_) => {
-                return json_error(
-                    StatusCode::BAD_REQUEST,
-                    &format!("invalid upload_policy `{up_str}`"),
-                );
+        if obj.contains_key("openai_base_url") || obj.contains_key("openai_model") {
+            if ctl.strict_swarm_only {
+                return Err("LLM API endpoints/models belong exclusively inside your isolated AI sidecar when QUANTVIBE_STRICT_SWARM_ONLY=1".to_string());
             }
-        }
-    }
-    if let Some(v) = obj
-        .get("manage_only_configured_symbols")
-        .and_then(Value::as_bool)
-    {
-        ov.manage_only_configured_symbols = Some(v);
-    }
-    if let Some(v) = obj.get("sync_all_account_fills").and_then(Value::as_bool) {
-        ov.sync_all_account_fills = Some(v);
-    }
-    if let Some(mode_str) = obj.get("schedule_mode").and_then(Value::as_str) {
-        match ScheduleMode::parse(mode_str) {
-            Ok(parsed) => ov.schedule_mode = Some(parsed.as_str().to_string()),
-            Err(_) => {
-                return json_error(
-                    StatusCode::BAD_REQUEST,
-                    &format!(
-                        "invalid schedule_mode `{mode_str}` (expected 23_5 | 24_5_ats | legacy_16h)"
-                    ),
-                );
-            }
-        }
-    }
-    if let Some(risk_val) = obj.get("risk_overrides") {
-        let incoming_cap_field = risk_val
-            .as_object()
-            .and_then(|m| m.get("target_invested_cap_usd"));
-        match serde_json::from_value::<RiskOverrides>(risk_val.clone()) {
-            Ok(r) => {
-                match incoming_cap_field {
-                    Some(Value::Null) => ov.clear_target_invested_cap = true,
-                    Some(_) => ov.clear_target_invested_cap = false,
-                    None => {}
+            if let Some(url) = obj.get("openai_base_url").and_then(Value::as_str) {
+                let trimmed = url.trim();
+                if !trimmed.is_empty() {
+                    crate::adapters::openai::validate_openai_base_url(trimmed)
+                        .map_err(|err| format!("invalid openai_base_url: {err}"))?;
                 }
-                ov.risk_overrides = Some(r);
+                ov.openai_base_url = Some(trimmed.to_string());
             }
-            Err(e) => {
-                return json_error(
-                    StatusCode::BAD_REQUEST,
-                    &ctl.scrub_error(&format!("invalid risk_overrides: {e}")),
-                );
+            if let Some(model) = obj.get("openai_model").and_then(Value::as_str) {
+                ov.openai_model = Some(model.trim().to_string());
             }
         }
-    }
-
-    // Validate the resulting merged AgentConfig before persisting!
-    let mut candidate = ctl.base_config.clone();
-    apply_ui_overrides(&mut candidate, &ov);
-    if let Err(err) = candidate.validate() {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            &ctl.scrub_error(&format!("invalid configuration: {err}")),
-        );
-    }
-    if candidate.broker == Some(BrokerKind::TradeGateway)
-        && candidate
-            .trade_gateway_url
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or("")
-            .is_empty()
-    {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "trade_gateway_url is required when broker is set to trade_gateway",
-        );
-    }
-
-    // Also block persisting any exact currently-stored vault secret value (even custom non-prefixed tokens).
-    if let Ok(serialized_ov) = serde_json::to_string(&ov) {
-        let stored_vals = ctl.secret_store.stored_values_for_redaction();
-        if stored_vals
-            .iter()
-            .any(|s| s.len() >= 6 && serialized_ov.contains(s.as_str()))
+        if let Some(ep) = obj.get("swarm_endpoint").and_then(Value::as_str) {
+            ov.swarm_endpoint = Some(ep.trim().to_string());
+        }
+        if let Some(h) = obj.get("swarm_harness").and_then(Value::as_str) {
+            ov.swarm_harness = Some(h.trim().to_string());
+        }
+        if let Some(m) = obj.get("swarm_model").and_then(Value::as_str) {
+            ov.swarm_model = Some(m.trim().to_string());
+        }
+        if let Some(broker_str) = obj.get("broker").and_then(Value::as_str) {
+            match BrokerKind::parse(broker_str) {
+                Ok(BrokerKind::TradeGateway) => ov.broker = Some(BrokerKind::TradeGateway),
+                Ok(BrokerKind::Alpaca) => {
+                    return Err("direct broker execution (`alpaca`) is disabled in quant-agent; all trades must route via `trade_gateway` (quantvibe-trade-gateway) so broker keys, user preferences, guardrails, and alerts are enforced in the gateway".to_string());
+                }
+                Err(reason) => return Err(reason),
+            }
+        }
+        if let Some(gw_url) = obj.get("trade_gateway_url").and_then(Value::as_str) {
+            ov.trade_gateway_url = Some(gw_url.trim().to_string());
+        }
+        if let Some(env_str) = obj.get("execution_env").and_then(Value::as_str) {
+            let parsed_env = match env_str.trim().to_ascii_lowercase().as_str() {
+                "paper" => ExecutionEnv::Paper,
+                "live" => ExecutionEnv::Live,
+                other => {
+                    return Err(format!("invalid execution_env `{other}` (expected paper | live)"));
+                }
+            };
+            if parsed_env == ExecutionEnv::Live && current_cfg.execution_env != ExecutionEnv::Live {
+                let phrase = obj
+                    .get("confirm_live_phrase")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if phrase != LIVE_CONFIRM_PHRASE {
+                    return Err("switching to LIVE real-money trading requires explicit confirm_live_phrase == \"ENABLE LIVE TRADING\"".to_string());
+                }
+            }
+            ov.execution_env = Some(parsed_env);
+            ov.alpaca_paper = Some(parsed_env != ExecutionEnv::Live);
+            ov.confirm_live_trading = Some(parsed_env == ExecutionEnv::Live);
+        }
+        if let Some(interval) = obj.get("interval_seconds").and_then(Value::as_u64) {
+            if !(10..=86_400).contains(&interval) {
+                return Err("interval_seconds must be between 10 and 86400".to_string());
+            }
+            ov.interval_seconds = Some(interval);
+        }
+        if let Some(closed_interval) = obj.get("closed_interval_seconds").and_then(Value::as_u64) {
+            if closed_interval > 86_400 {
+                return Err("closed_interval_seconds must be <= 86400".to_string());
+            }
+            ov.closed_interval_seconds = Some(closed_interval);
+        }
+        if let Some(weekend_interval) = obj.get("weekend_interval_seconds").and_then(Value::as_u64)
         {
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                "refused to save configuration: detected a stored secret value inside non-secret settings",
+            if weekend_interval > 86_400 {
+                return Err("weekend_interval_seconds must be <= 86400".to_string());
+            }
+            ov.weekend_interval_seconds = Some(weekend_interval);
+        }
+        if let Some(syms) = obj.get("symbols").and_then(Value::as_array) {
+            let mut clean = Vec::new();
+            for item in syms {
+                if let Some(s) = item.as_str() {
+                    let canon = canonicalize_symbol(s);
+                    if !canon.is_empty() && !clean.contains(&canon) {
+                        clean.push(canon);
+                    }
+                }
+            }
+            ov.symbols = Some(clean);
+        }
+        if let Some(bench) = obj.get("benchmark_symbol").and_then(Value::as_str) {
+            let canon = canonicalize_symbol(bench);
+            if !canon.is_empty() {
+                ov.benchmark_symbol = Some(canon);
+            }
+        }
+        if let Some(api_base) = obj.get("api_base_url").and_then(Value::as_str) {
+            ov.api_base_url = Some(api_base.trim().to_string());
+        }
+        if let Some(up_str) = obj.get("upload_policy").and_then(Value::as_str) {
+            let p = UploadPolicy::parse(up_str)
+                .map_err(|_| format!("invalid upload_policy `{up_str}`"))?;
+            ov.upload_policy = Some(p);
+        }
+        if let Some(v) = obj
+            .get("manage_only_configured_symbols")
+            .and_then(Value::as_bool)
+        {
+            ov.manage_only_configured_symbols = Some(v);
+        }
+        if let Some(v) = obj.get("sync_all_account_fills").and_then(Value::as_bool) {
+            ov.sync_all_account_fills = Some(v);
+        }
+        if let Some(mode_str) = obj.get("schedule_mode").and_then(Value::as_str) {
+            let parsed = ScheduleMode::parse(mode_str).map_err(|_| {
+                format!(
+                    "invalid schedule_mode `{mode_str}` (expected 23_5 | 24_5_ats | legacy_16h)"
+                )
+            })?;
+            ov.schedule_mode = Some(parsed.as_str().to_string());
+        }
+        if let Some(risk_val) = obj.get("risk_overrides") {
+            let incoming_cap_field = risk_val
+                .as_object()
+                .and_then(|m| m.get("target_invested_cap_usd"));
+            let r = serde_json::from_value::<RiskOverrides>(risk_val.clone())
+                .map_err(|e| format!("invalid risk_overrides: {e}"))?;
+            let dst = ov.risk_overrides.get_or_insert_with(RiskOverrides::default);
+            merge_risk_overrides(dst, &r);
+            match incoming_cap_field {
+                Some(Value::Null) => {
+                    dst.target_invested_cap_usd = None;
+                    ov.clear_target_invested_cap = true;
+                }
+                Some(_) => ov.clear_target_invested_cap = false,
+                None => {}
+            }
+        }
+
+        // Validate the resulting merged AgentConfig before persisting!
+        let mut candidate = ctl.base_config.clone();
+        apply_ui_overrides(&mut candidate, ov);
+        candidate
+            .validate()
+            .map_err(|err| format!("invalid configuration: {err}"))?;
+        if candidate.broker == Some(BrokerKind::TradeGateway)
+            && candidate
+                .trade_gateway_url
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+        {
+            return Err(
+                "trade_gateway_url is required when broker is set to trade_gateway".to_string(),
             );
         }
-    }
 
-    if let Err(err) = ctl.overrides_store.save(&ov) {
+        // Also block persisting any exact currently-stored vault secret value (even custom non-prefixed tokens).
+        if let Ok(serialized_ov) = serde_json::to_string(ov) {
+            if stored_vals
+                .iter()
+                .any(|s| s.len() >= 6 && serialized_ov.contains(s.as_str()))
+            {
+                return Err("refused to save configuration: detected a stored secret value inside non-secret settings".to_string());
+            }
+        }
+        Ok(())
+    }) {
         return json_error(StatusCode::BAD_REQUEST, &ctl.scrub_error(&err));
     }
     ctl.config_changed_notify.notify_waiters();
@@ -2433,9 +2462,10 @@ async fn handle_sync_config_now(ctl: Arc<UiControlState>) -> Response<Full<Bytes
 }
 
 async fn handle_pause_toggle(paused: bool, ctl: Arc<UiControlState>) -> Response<Full<Bytes>> {
-    let mut ov = ctl.overrides_store.load().unwrap_or_default();
-    ov.paused = paused;
-    if let Err(err) = ctl.overrides_store.save(&ov) {
+    if let Err(err) = ctl.overrides_store.update(|ov| {
+        ov.paused = paused;
+        Ok(())
+    }) {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, &ctl.scrub_error(&err));
     }
     {
@@ -2512,26 +2542,45 @@ async fn handle_kill_switch(
     let active_now = is_kill_switch_active(&cfg);
     // Also propagate emergency kill switch state to the isolated Trade Gateway when connected.
     let mut gateway_synced = false;
+    let mut gateway_error: Option<String> = None;
     if let Ok((_, broker)) = build_gateway_client_for_ui(&cfg, ctl.allow_live, &ctl.secret_store) {
-        if broker
-            .set_gateway_kill_switch(
-                payload.active,
-                if payload.active {
-                    "engaged via quant-agent Live Control UI"
-                } else {
-                    "cleared via quant-agent Live Control UI"
-                },
-            )
+        let reason = if payload.active {
+            "engaged via quant-agent Live Control UI"
+        } else {
+            "cleared via quant-agent Live Control UI"
+        };
+        match broker
+            .set_gateway_kill_switch_with_options(payload.active, reason, true)
             .await
-            .is_ok()
         {
-            gateway_synced = true;
+            Ok(_) => gateway_synced = true,
+            Err(err) => {
+                gateway_error = Some(ctl.scrub_error(&format!(
+                    "local kill switch updated, but failed to propagate to trade gateway: {err}"
+                )));
+            }
         }
     }
     let cloud_synced = matches!(
         sync_config_to_cloud(&ctl, "local_ui_kill_switch").await,
         Ok(Some(_))
     );
+    if let Some(err_msg) = gateway_error {
+        let body = serde_json::to_vec(&json!({
+            "ok": false,
+            "kill_switch_active": active_now,
+            "gateway_synced": false,
+            "cloud_synced": cloud_synced,
+            "error": err_msg,
+        }))
+        .unwrap_or_else(|_| b"{}".to_vec());
+        return with_security_headers(
+            StatusCode::BAD_GATEWAY,
+            "application/json; charset=utf-8",
+            "no-store",
+            Bytes::from(body),
+        );
+    }
     json_ok(&json!({
         "ok": true,
         "kill_switch_active": active_now,
@@ -2565,7 +2614,16 @@ async fn handle_gateway_approval(
     req: Request<Incoming>,
     ctl: Arc<UiControlState>,
 ) -> Response<Full<Bytes>> {
-    let body = read_json_value(req, &ctl).await.unwrap_or_else(|_| json!({}));
+    let body = match read_json_value(req, &ctl).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if !body.is_object() {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "gateway approval body must be a JSON object",
+        );
+    }
     let note = body.get("note").and_then(Value::as_str);
     let (cfg, _) = ctl.effective_config_and_overrides();
     let (_, broker) = match build_gateway_client_for_ui(&cfg, ctl.allow_live, &ctl.secret_store) {
@@ -2637,7 +2695,10 @@ async fn handle_test_notification(
     }))
 }
 
-async fn handle_run_now(ctl: Arc<UiControlState>) -> Response<Full<Bytes>> {
+async fn handle_run_now(
+    req: Request<Incoming>,
+    ctl: Arc<UiControlState>,
+) -> Response<Full<Bytes>> {
     if ctl.scheduler_enabled {
         ctl.run_now_notify.notify_one();
         return json_ok(&json!({
@@ -2646,8 +2707,46 @@ async fn handle_run_now(ctl: Arc<UiControlState>) -> Response<Full<Bytes>> {
         }));
     }
 
-    // Standalone `--no-scheduler` mode: run one cycle on demand.
-    let (cfg, _) = ctl.effective_config_and_overrides();
+    let body = match Limited::new(req.into_body(), MAX_UI_BODY_BYTES)
+        .collect()
+        .await
+    {
+        Ok(collected) => collected.to_bytes(),
+        Err(_) => {
+            return json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request body exceeded 256 KiB limit",
+            );
+        }
+    };
+    let force = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        false
+    } else {
+        match serde_json::from_slice::<Value>(&body) {
+            Ok(v) => v.get("force").and_then(Value::as_bool).unwrap_or(false),
+            Err(e) => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    &ctl.scrub_error(&format!("invalid JSON body: {e}")),
+                );
+            }
+        }
+    };
+
+    // Standalone `--no-scheduler` mode: guard against overlapping cycles and respect `paused`.
+    let Ok(_run_guard) = ctl.run_now_lock.clone().try_lock_owned() else {
+        return json_error(
+            StatusCode::CONFLICT,
+            "a trading cycle is already running; wait for it to finish",
+        );
+    };
+    let (cfg, overrides) = ctl.effective_config_and_overrides();
+    if overrides.paused && !force {
+        return json_error(
+            StatusCode::CONFLICT,
+            "agent is paused; resume the agent or pass {\"force\": true} to run a cycle",
+        );
+    }
     let api_key = ctl
         .secret_store
         .resolve_runtime_secret(SecretKeyName::QuantvibeApiKey);
@@ -2656,7 +2755,7 @@ async fn handle_run_now(ctl: Arc<UiControlState>) -> Response<Full<Bytes>> {
         Err(err) => return json_error(StatusCode::BAD_REQUEST, &ctl.scrub_error(&err.to_string())),
     };
     let opts = CycleOptions {
-        dry_run: false,
+        dry_run: ctl.dry_run,
         no_telemetry: ctl.no_telemetry,
         allow_live: ctl.allow_live,
         now_override: None,
@@ -2670,6 +2769,7 @@ async fn handle_run_now(ctl: Arc<UiControlState>) -> Response<Full<Bytes>> {
         Err(err) => return json_error(StatusCode::BAD_REQUEST, &ctl.scrub_error(&err.to_string())),
     };
 
+    let restored_state = if overrides.paused { "paused" } else { "active" };
     {
         let mut rt = ctl.runtime_status.write().await;
         rt.state = "running_cycle".to_string();
@@ -2679,7 +2779,7 @@ async fn handle_run_now(ctl: Arc<UiControlState>) -> Response<Full<Bytes>> {
         Ok(summary) => {
             {
                 let mut rt = ctl.runtime_status.write().await;
-                rt.state = "active".to_string();
+                rt.state = restored_state.to_string();
                 rt.last_cycle_utc = Some(Utc::now().to_rfc3339());
                 rt.last_error = None;
                 rt.cycles_completed += 1;
@@ -2699,7 +2799,7 @@ async fn handle_run_now(ctl: Arc<UiControlState>) -> Response<Full<Bytes>> {
             let safe = ctl.scrub_error(&err.to_string());
             {
                 let mut rt = ctl.runtime_status.write().await;
-                rt.state = "active".to_string();
+                rt.state = restored_state.to_string();
                 rt.last_error = Some(safe.clone());
             }
             json_error(StatusCode::INTERNAL_SERVER_ERROR, &safe)

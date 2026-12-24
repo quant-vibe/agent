@@ -1,15 +1,18 @@
 //! Multi-trial stochastic dispersion statistics, frozen baseline binding verification,
 //! and `trader_evidence`-compatible private run artifact persistence (`run.sha256`).
 
-use crate::dataset::DatasetPack;
+use crate::dataset::{parse_rfc3339_utc, DatasetPack};
 use crate::execution::ArmTrialTranscript;
 use crate::fs_safe::{
     create_private_output_dir, format_sha256_manifest, is_clean_opaque_id, is_non_zero_lower_hex,
     read_regular_file, sha256_hex, write_file_noclobber, MAX_DATASET_FILE_BYTES,
 };
 use anyhow::{ensure, Context, Result};
+use chrono::NaiveDate;
+use chrono_tz::America::New_York;
 use quant_agent::benchmark::{BenchmarkVerdict, TraderBenchmarkReport};
 use quant_agent::mandate::Mandate;
+use quant_agent::symbols::canonicalize_symbol;
 use quant_agent::templates::ParsedTemplate;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -173,14 +176,18 @@ pub fn compute_dispersion(values: &[f64]) -> Result<MetricDispersion> {
         (sorted[count / 2 - 1] + sorted[count / 2]) / 2.0
     };
     let mean = sorted.iter().sum::<f64>() / count as f64;
-    let variance = sorted
-        .iter()
-        .map(|v| {
-            let d = *v - mean;
-            d * d
-        })
-        .sum::<f64>()
-        / count as f64;
+    let variance = if count >= 2 {
+        sorted
+            .iter()
+            .map(|v| {
+                let d = *v - mean;
+                d * d
+            })
+            .sum::<f64>()
+            / (count - 1) as f64
+    } else {
+        0.0
+    };
     let std_dev = variance.sqrt();
     ensure!(
         min.is_finite()
@@ -240,8 +247,9 @@ pub fn verify_baseline_binding(
         .context("baseline JSON missing incumbent.git_commit")?
         .to_owned();
     ensure!(
-        is_non_zero_lower_hex(&incumbent_commit, 40),
-        "baseline incumbent.git_commit `{incumbent_commit}` must be a 40-char lowercase hex SHA"
+        is_non_zero_lower_hex(&incumbent_commit, 40)
+            || is_non_zero_lower_hex(&incumbent_commit, 64),
+        "baseline incumbent.git_commit `{incumbent_commit}` must be a 40- or 64-char lowercase hex SHA"
     );
     let incumbent_strategy_fingerprint = inc
         .get("strategy_fingerprint")
@@ -439,14 +447,25 @@ pub fn write_arm_run_artifacts(
     let mut written = BTreeMap::new();
     let arm = summarize_arm_trials(trials, "transcript", &mut written, &dir)?;
 
+    let arm_unanimous = (arm.decision_trace_exact_match_rate - 1.0).abs() <= 1e-12;
     let first = &trials[0];
-    let bench_bytes = serde_json::to_vec_pretty(&first.benchmark_input)?;
-    write_file_noclobber(&dir.join("benchmark-input.json"), &bench_bytes, 0o600)?;
-    written.insert("benchmark-input.json".to_owned(), sha256_hex(&bench_bytes));
+    if arm_unanimous {
+        let bench_bytes = serde_json::to_vec_pretty(&first.benchmark_input)?;
+        write_file_noclobber(&dir.join("benchmark-input.json"), &bench_bytes, 0o600)?;
+        written.insert("benchmark-input.json".to_owned(), sha256_hex(&bench_bytes));
 
-    let trace_bytes = serde_json::to_vec_pretty(&first.trace_days)?;
-    write_file_noclobber(&dir.join("trace.json"), &trace_bytes, 0o600)?;
-    written.insert("trace.json".to_owned(), sha256_hex(&trace_bytes));
+        let trace_bytes = serde_json::to_vec_pretty(&first.trace_days)?;
+        write_file_noclobber(&dir.join("trace.json"), &trace_bytes, 0o600)?;
+        written.insert("trace.json".to_owned(), sha256_hex(&trace_bytes));
+    }
+
+    let caveat = if !arm_unanimous {
+        "Controlled historical MCP real-AI arm run. Multi-trial outputs diverged across repeated fresh inference calls (decision_trace_exact_match_rate < 1.0); canonical benchmark-input.json/trace.json were withheld to avoid cherry-picking Trial 1 (all trial transcripts are retained). Unproven / research only."
+            .to_owned()
+    } else {
+        "Controlled historical MCP real-AI arm run. Unproven / research only; promotion requires paired OOS evidence, 2x friction hurdles, two independent reproduction receipts, five independent reviews, and external approval."
+            .to_owned()
+    };
 
     let summary = ArmRunSummary {
         schema_version: RUN_SUMMARY_SCHEMA_VERSION.to_owned(),
@@ -461,8 +480,7 @@ pub fn write_arm_run_artifacts(
         arm,
         approval: "unproven".to_owned(),
         eligible_for_promotion: false,
-        caveat: "Controlled historical MCP real-AI arm run. Unproven / research only; promotion requires paired OOS evidence, 2x friction hurdles, two independent reproduction receipts, five independent reviews, and external approval."
-            .to_owned(),
+        caveat,
     };
     let summary_bytes = serde_json::to_vec_pretty(&summary)?;
     write_file_noclobber(&dir.join("summary.json"), &summary_bytes, 0o600)?;
@@ -475,11 +493,12 @@ pub fn write_arm_run_artifacts(
 }
 
 /// Writes private artifacts (`0700` dir, `0600` files, noclobber) for a paired before-vs-after run.
-/// When `provenance` is provided AND every trial in each arm agrees identically on the decision
-/// trace (`decision_trace_exact_match_rate == 1.0`), also emits exact `trader_evidence`-compatible
+/// When `provenance` is provided, BOTH arms completed at least 2 trials (`trials_completed >= 2`),
+/// AND every trial in each arm agrees identically on the decision trace
+/// (`decision_trace_exact_match_rate == 1.0`), also emits exact `trader_evidence`-compatible
 /// `study.json`, `before.json`, `after.json`, and `execution.json` alongside all multi-trial transcripts.
-/// If multi-trial outputs diverge (`exact_match_rate < 1.0`), `trader_evidence_bundle_emitted` stays
-/// `false` so Trial-1-only cherry-picking cannot enter the deterministic receipt pipeline.
+/// Single unrepeated trials or divergent multi-trial outputs keep `trader_evidence_bundle_emitted`
+/// `false` so unrepeated or Trial-1-only cherry-picked runs cannot enter the deterministic receipt pipeline.
 pub fn write_paired_run_artifacts(
     out_dir: &Path,
     dataset: &DatasetPack,
@@ -520,8 +539,10 @@ pub fn write_paired_run_artifacts(
     let b0 = &before_trials[0];
     let a0 = &after_trials[0];
 
-    let deterministic_agreement = (before.decision_trace_exact_match_rate - 1.0).abs() <= 1e-12
+    let arms_unanimous = (before.decision_trace_exact_match_rate - 1.0).abs() <= 1e-12
         && (after.decision_trace_exact_match_rate - 1.0).abs() <= 1e-12;
+    let deterministic_agreement =
+        before.trials_completed >= 2 && after.trials_completed >= 2 && arms_unanimous;
 
     let mut bundle_emitted = false;
     if let Some(meta) = provenance {
@@ -536,6 +557,7 @@ pub fn write_paired_run_artifacts(
 
             let first_session = dataset.session_dates[0].to_string();
             let last_session = dataset.session_dates[dataset.session_dates.len() - 1].to_string();
+            let (news, vetoes) = collect_study_attribution(dataset, b0, a0)?;
             let study_doc = json!({
                 "before_source": meta.before_source,
                 "after_source": meta.after_source,
@@ -544,8 +566,8 @@ pub fn write_paired_run_artifacts(
                 "first_session": first_session,
                 "last_session": last_session,
                 "attempted_variants": meta.attempted_variants,
-                "news": [],
-                "vetoes": [],
+                "news": news,
+                "vetoes": vetoes,
                 "before": b0.benchmark_input,
                 "after": a0.benchmark_input,
             });
@@ -574,8 +596,13 @@ pub fn write_paired_run_artifacts(
     }
 
     let caveat = if provenance.is_some() && !deterministic_agreement {
-        "Paired controlled historical MCP real-AI benchmark run. Multi-trial outputs diverged across repeated fresh inference calls (decision_trace_exact_match_rate < 1.0); per the stochastic reproducibility contract, trader_evidence study.json/execution.json were withheld (research-only, zero cherry-picking). All trials are retained; stays Unproven / research only."
-            .to_owned()
+        if !arms_unanimous {
+            "Paired controlled historical MCP real-AI benchmark run. Multi-trial outputs diverged across repeated fresh inference calls (decision_trace_exact_match_rate < 1.0); per the stochastic reproducibility contract, trader_evidence study.json/execution.json were withheld (research-only, zero cherry-picking). All trials are retained; stays Unproven / research only."
+                .to_owned()
+        } else {
+            "Paired controlled historical MCP real-AI benchmark run. Fewer than 2 trials completed per arm (both before and after require trials >= 2 to verify deterministic agreement); trader_evidence study.json/execution.json were withheld (research-only). All trials are retained; stays Unproven / research only."
+                .to_owned()
+        }
     } else {
         "Paired controlled historical MCP real-AI benchmark run. All trials are retained without cherry-picking; stays Unproven / research only until full OOS hurdles, independent reproduction receipts, five independent reviews, and external approval."
             .to_owned()
@@ -606,4 +633,192 @@ pub fn write_paired_run_artifacts(
     write_file_noclobber(&dir.join("run.sha256"), manifest_text.as_bytes(), 0o600)?;
 
     Ok(summary)
+}
+
+fn sanitize_veto_token(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('_');
+    if trimmed.is_empty() {
+        "all".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn net_usd_to_bp(net_usd: f64, initial_nav: f64) -> Result<f64> {
+    ensure!(
+        net_usd.is_finite() && initial_nav.is_finite() && initial_nav > 0.0,
+        "non-finite or non-positive attribution NAV/PnL ({net_usd} / {initial_nav})"
+    );
+    let bp = (net_usd / initial_nav) * 10_000.0;
+    ensure!(bp.is_finite(), "attribution basis points overflowed");
+    Ok(bp)
+}
+
+/// Collects `trader_evidence::attribution::{News, Veto}`-compatible records from the paired trials.
+/// `trader_evidence::attribution::audit` requires every `decided_at` (in NY time),
+/// `decision_session`, and `exit_session` to lie inside `dataset.session_dates` (which excludes
+/// `anchor_session`), so only events whose decision session falls inside `session_dates` are emitted.
+fn collect_study_attribution(
+    dataset: &DatasetPack,
+    before: &ArmTrialTranscript,
+    after: &ArmTrialTranscript,
+) -> Result<(Vec<Value>, Vec<Value>)> {
+    let study_dates: BTreeSet<NaiveDate> = dataset.session_dates.iter().copied().collect();
+    let last_session = *dataset
+        .session_dates
+        .last()
+        .context("dataset has no evaluated sessions")?;
+
+    let mut seen_news: BTreeSet<(NaiveDate, String)> = BTreeSet::new();
+    let mut news = Vec::new();
+    for sess in &after.sessions {
+        let dec_date = NaiveDate::parse_from_str(&sess.decision_session, "%Y-%m-%d")
+            .with_context(|| format!("invalid session decision_session `{}`", sess.decision_session))?;
+        let decided_at = parse_rfc3339_utc(&sess.as_of_utc, "session.as_of_utc")?;
+        let ny_day = decided_at.with_timezone(&New_York).date_naive();
+        if !study_dates.contains(&ny_day) {
+            continue;
+        }
+        let gt_symbols: BTreeSet<String> = sess
+            .inference
+            .mcp_trace
+            .iter()
+            .filter(|e| !e.is_error && e.tool_name == "quantvibe_get_ground_truth")
+            .flat_map(|e| e.queried_symbols.iter().map(|s| canonicalize_symbol(s)))
+            .collect();
+        if gt_symbols.is_empty() {
+            continue;
+        }
+        let snap = dataset.snapshot_for(dec_date)?;
+        for item in &snap.news {
+            if item.source_ref.trim().is_empty() {
+                continue;
+            }
+            let matched: Vec<String> = item
+                .symbols
+                .iter()
+                .map(|s| canonicalize_symbol(s))
+                .filter(|s| gt_symbols.contains(s))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            if matched.is_empty() {
+                continue;
+            }
+            let avail = parse_rfc3339_utc(&item.available_at_utc, "news.available_at_utc")?;
+            if !(avail < decided_at) || !seen_news.insert((ny_day, item.source_ref.clone())) {
+                continue;
+            }
+            news.push(json!({
+                "source_ref": item.source_ref,
+                "available_at": avail.to_rfc3339(),
+                "decided_at": decided_at.to_rfc3339(),
+                "rule": format!("mcp_ground_truth:{}", matched.join(",")),
+            }));
+        }
+    }
+
+    let mut seen_veto_ids: BTreeSet<String> = BTreeSet::new();
+    let mut vetoes = Vec::new();
+    let initial_nav = before.starting_cash_usd;
+    for (idx, (a_sess, b_sess)) in after.sessions.iter().zip(&before.sessions).enumerate() {
+        let dec_date = NaiveDate::parse_from_str(&a_sess.decision_session, "%Y-%m-%d")
+            .with_context(|| format!("invalid session decision_session `{}`", a_sess.decision_session))?;
+        let fill_date = NaiveDate::parse_from_str(&a_sess.fill_session, "%Y-%m-%d")
+            .with_context(|| format!("invalid session fill_session `{}`", a_sess.fill_session))?;
+        if !study_dates.contains(&dec_date)
+            || !study_dates.contains(&fill_date)
+            || !(dec_date < fill_date)
+        {
+            continue;
+        }
+        let mut used_incumbent_fills: BTreeSet<usize> = BTreeSet::new();
+        for (rej_idx, rej) in a_sess.rejected_orders.iter().enumerate() {
+            let obs_id = format!(
+                "veto-{}-{}-{}-{rej_idx}",
+                a_sess.decision_session,
+                sanitize_veto_token(&rej.symbol),
+                sanitize_veto_token(&rej.code)
+            );
+            if !seen_veto_ids.insert(obs_id.clone()) {
+                continue;
+            }
+            let rej_sym = canonicalize_symbol(&rej.symbol);
+            let (exit_session, incumbent_net_bp) = if let Some((f_idx, entry_fill)) = b_sess
+                .fills
+                .iter()
+                .enumerate()
+                .find(|(fi, f)| {
+                    !used_incumbent_fills.contains(fi)
+                        && f.trigger == "next_session_open"
+                        && canonicalize_symbol(&f.symbol) == rej_sym
+                        && f.side == rej.side
+                }) {
+                used_incumbent_fills.insert(f_idx);
+                let dir = if entry_fill.side == "BUY" { 1.0 } else { -1.0 };
+                let opp_side = if entry_fill.side == "BUY" { "SELL" } else { "BUY" };
+                let mut exit_match = None;
+                for (offset, fut_sess) in before.sessions[idx..].iter().enumerate() {
+                    let fut_fill_date = NaiveDate::parse_from_str(&fut_sess.fill_session, "%Y-%m-%d")?;
+                    if !(fut_fill_date > dec_date && study_dates.contains(&fut_fill_date)) {
+                        continue;
+                    }
+                    let start_k = if offset == 0 { f_idx + 1 } else { 0 };
+                    if let Some(ex) = fut_sess.fills.get(start_k..).and_then(|sl| {
+                        sl.iter().find(|f| {
+                            canonicalize_symbol(&f.symbol) == rej_sym && f.side == opp_side
+                        })
+                    }) {
+                        exit_match = Some((fut_fill_date, ex));
+                        break;
+                    }
+                }
+                if let Some((exit_date, ex)) = exit_match {
+                    let exit_qty = entry_fill.quantity.min(ex.quantity);
+                    let entry_fric = if entry_fill.quantity > 0.0 {
+                        entry_fill.friction_1x_usd * (exit_qty / entry_fill.quantity)
+                    } else {
+                        0.0
+                    };
+                    let exit_fric = if ex.quantity > 0.0 {
+                        ex.friction_1x_usd * (exit_qty / ex.quantity)
+                    } else {
+                        0.0
+                    };
+                    let net_usd = dir * (ex.fill_price - entry_fill.fill_price) * exit_qty
+                        - entry_fric
+                        - exit_fric;
+                    (exit_date, net_usd_to_bp(net_usd, initial_nav)?)
+                } else {
+                    let mark = dataset
+                        .bar_on(&rej_sym, last_session)
+                        .map(|b| b.close)
+                        .unwrap_or(entry_fill.fill_price);
+                    let net_usd = dir * (mark - entry_fill.fill_price) * entry_fill.quantity
+                        - entry_fill.friction_1x_usd;
+                    (last_session, net_usd_to_bp(net_usd, initial_nav)?)
+                }
+            } else {
+                (fill_date, 0.0)
+            };
+            vetoes.push(json!({
+                "observation_id": obs_id,
+                "decision_session": dec_date.to_string(),
+                "exit_session": exit_session.to_string(),
+                "incumbent_net_bp": incumbent_net_bp,
+            }));
+        }
+    }
+
+    Ok((news, vetoes))
 }

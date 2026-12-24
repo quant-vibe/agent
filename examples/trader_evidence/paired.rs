@@ -209,5 +209,9 @@ mod tests {
         assert!(p < FAMILY_ALPHA / TESTS_PER_VARIANT);
         assert!(p > FAMILY_ALPHA / (2.0 * TESTS_PER_VARIANT));
         assert!((sign_tail(2000, 1001) - 0.4910804944).abs() < 1e-8);
+        assert_eq!(sign_tail(0, 0), 1.0);
+        assert_eq!(sign_tail(0, 1), 0.0);
+        assert_eq!(sign_tail(5, 6), 0.0);
+        assert_eq!(sign_tail(5, usize::MAX), 0.0);
     }
 }

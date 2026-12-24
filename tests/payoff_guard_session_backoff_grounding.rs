@@ -436,7 +436,7 @@ async fn spawn_loopback_broker_and_platform() -> (
                                         200,
                                         json!([{
                                             "id": "sl-csco-1",
-                                            "client_order_id": "exit_csco_sl",
+                                            "client_order_id": "exit_ag_csco_sl",
                                             "symbol": "CSCO",
                                             "asset_class": "us_equity",
                                             "side": "sell",
@@ -465,7 +465,7 @@ async fn spawn_loopback_broker_and_platform() -> (
                                     200,
                                     json!({
                                         "id": "sl-csco-1",
-                                        "client_order_id": "exit_csco_sl",
+                                        "client_order_id": "exit_ag_csco_sl",
                                         "symbol": "CSCO",
                                         "asset_class": "us_equity",
                                         "side": "sell",

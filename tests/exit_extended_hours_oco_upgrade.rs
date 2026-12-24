@@ -342,6 +342,27 @@ async fn reconcile_extended_hours_preserves_atomic_gtc_oco_across_after_pre_over
         {
             let mut g = st.lock().unwrap();
             seed_caps(&mut g);
+            g.push(
+                "GET",
+                "/v1/account",
+                200,
+                json!({
+                    "plugin_id": "alpaca_paper", "environment": "paper", "account_id": "pa-1",
+                    "status": "ACTIVE", "currency": "USD", "cash": "40000", "buying_power": "40000",
+                    "equity": "50000", "last_equity": "50000"
+                }),
+            );
+            g.push(
+                "GET",
+                "/v1/positions",
+                200,
+                json!({
+                    "positions": [
+                        { "symbol": "SPXU", "asset_class": "us_equity", "qty": "5", "avg_entry_price": "22.00", "current_price": "22.10" },
+                        { "symbol": "SQQQ", "asset_class": "us_equity", "qty": "2", "avg_entry_price": "17.50", "current_price": "17.60" }
+                    ]
+                }),
+            );
             g.push("GET", "/v1/orders", 200, json!({ "orders": [] }));
             g.push(
                 "POST",
@@ -727,7 +748,7 @@ async fn reconcile_generates_unique_client_order_id_across_repeated_rearms_after
     }));
     {
         let mut g = st.lock().unwrap();
-        seed_caps(&mut g);
+        seed_caps_and_account(&mut g, "SPXU", "5");
         g.push("GET", "/v1/orders", 200, json!({ "orders": [] }));
         g.push(
             "POST",

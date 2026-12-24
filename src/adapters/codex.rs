@@ -1,6 +1,6 @@
 use crate::adapters::{
     compact_desk_cards_for_cycle,
-    compact_ground_truth_for_prompt, compact_open_orders_for_prompt,
+    compact_ground_truth_for_cycle, compact_open_orders_for_prompt,
     daily_drawdown_prompt_banner, decision_output_contract_prompt,
     effective_buy_funds_prompt_banner, hydrated_options_prompt_banner,
     invested_capital_cap_prompt_banner, parse_adapter_decision_json,
@@ -9,7 +9,7 @@ use crate::adapters::{
     watched_symbols_with_strategy_pool_prompt_banner, AdapterDecision, AdapterError, CycleContext,
     DecisionAdapter, TrajectoryEvent, MAX_TRAJECTORY_EVENTS,
 };
-use crate::dlp::redact_secrets;
+use crate::dlp::{redact_secrets, scan_text, DlpScanMode};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -244,7 +244,7 @@ pub(crate) fn build_codex_prompt_with_tools(
     allow_tools: bool,
 ) -> Result<String, AdapterError> {
     let compact_cards = compact_desk_cards_for_cycle(ctx);
-    let compact_ground_truth = compact_ground_truth_for_prompt(&ctx.ground_truth);
+    let compact_ground_truth = compact_ground_truth_for_cycle(&ctx.ground_truth, &ctx.desk_cards);
     let compact_open_orders = compact_open_orders_for_prompt(&ctx.open_orders);
     let effective_buy_funds = ctx.effective_buy_funds_summary();
     let invested_cap = ctx.invested_cap_state();
@@ -343,7 +343,7 @@ pub(crate) fn build_codex_prompt_with_tools(
     } else {
         String::new()
     };
-    Ok(format!(
+    let prompt = format!(
         "You are running inside the local `quant-agent` zero-custody runtime.\n\
          Read-only research tools: `quant-agent mcp-serve` (MCP server `quantvibe`), remote `quantvibe_platform` MCP (when configured), installed read-only agent skills, and web search for independent verification.{tool_appendix}\n\
          Validate every cited metric within 1.0% of GroundTruthPacks for Dexter grounding and reply with ONLY the single strict JSON decision object.\n\
@@ -380,7 +380,15 @@ pub(crate) fn build_codex_prompt_with_tools(
         regime_block,
         decision_output_contract_prompt("codex_cli"),
         context_json
-    ))
+    );
+    let report = scan_text(&prompt, DlpScanMode::ConfigFile);
+    if !report.passed {
+        return Err(AdapterError::Configuration(format!(
+            "pre-flight DLP scan blocked Codex CLI prompt ({} secret violation(s))",
+            report.violations.len()
+        )));
+    }
+    Ok(prompt)
 }
 
 /// Build the canonical `codex exec` argv for `CodexCliAdapter` with `--ephemeral` and all
@@ -449,7 +457,14 @@ fn is_web_search_disabled_value(raw: &str) -> bool {
 #[cfg(unix)]
 fn set_mode_best_effort(path: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    if let Err(err) = fs::set_permissions(path, fs::Permissions::from_mode(mode)) {
+        tracing::warn!(
+            path = %path.display(),
+            mode = format_args!("{mode:#o}"),
+            error = %err,
+            "failed to set permissions on ephemeral Codex CLI path"
+        );
+    }
 }
 
 #[cfg(not(unix))]
@@ -758,8 +773,17 @@ impl DecisionAdapter for CodexCliAdapter {
 
         if !self.no_mcp {
             if let Some(desk) = crate::mandate::Mandate::from_slug(&ctx.template.slug) {
-                let setting = format!(r#"mcp_servers.quantvibe.env.QUANTVIBE_TEMPLATE_SLUG="{}""#, desk.canonical_slug());
+                let setting = format!(
+                    "mcp_servers.quantvibe.env.QUANTVIBE_TEMPLATE_SLUG=\"{}\"",
+                    desk.canonical_slug()
+                );
                 args.splice(1..1, ["-c".to_string(), setting]);
+            }
+            if !ctx.agent_id.trim().is_empty() {
+                if let Ok(encoded) = serde_json::to_string(ctx.agent_id.trim()) {
+                    let setting = format!("mcp_servers.quantvibe.env.QUANTVIBE_AGENT_ID={encoded}");
+                    args.splice(1..1, ["-c".to_string(), setting]);
+                }
             }
         }
         let extra_owned: Vec<String> = sanitized
@@ -786,49 +810,113 @@ impl DecisionAdapter for CodexCliAdapter {
             ))
         })?;
 
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(prompt.as_bytes()).await?;
-            stdin.shutdown().await?;
-        }
-
+        let stdin_pipe = child.stdin.take();
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
-        let wait_fut = async {
-            let (out_res, err_res) = tokio::join!(
-                async {
-                    match stdout_pipe {
-                        Some(p) => read_stream_bounded(p, MAX_CODEX_STDOUT_BYTES, false).await,
-                        None => Ok((Vec::new(), false)),
-                    }
-                },
-                async {
-                    match stderr_pipe {
-                        Some(p) => read_stream_bounded(p, MAX_CODEX_STDERR_BYTES, true).await,
-                        None => Ok((Vec::new(), false)),
+        let prompt_bytes = prompt.into_bytes();
+
+        let stdin_handle = tokio::spawn(async move {
+            if let Some(mut stdin) = stdin_pipe {
+                if let Err(err) = stdin.write_all(&prompt_bytes).await {
+                    if err.kind() != std::io::ErrorKind::BrokenPipe {
+                        return Err(err);
                     }
                 }
-            );
-            let (stdout_bytes, stdout_truncated) = out_res?;
-            let (stderr_bytes, _) = err_res?;
-            if stdout_truncated {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Ok::<_, std::io::Error>((None, stdout_bytes, stderr_bytes, true));
+                if let Err(err) = stdin.shutdown().await {
+                    if err.kind() != std::io::ErrorKind::BrokenPipe {
+                        return Err(err);
+                    }
+                }
             }
-            let status = child.wait().await?;
-            Ok((Some(status), stdout_bytes, stderr_bytes, false))
-        };
-        let (status_opt, stdout_bytes, stderr_bytes, stdout_truncated) =
-            match tokio::time::timeout(self.timeout, wait_fut).await {
-                Ok(res) => res?,
-                Err(_) => {
-                    return Err(AdapterError::Timeout(format!(
-                        "codex CLI `{}` exceeded {}s timeout",
-                        self.codex_bin,
-                        self.timeout.as_secs()
+            Ok::<(), std::io::Error>(())
+        });
+        let stderr_handle = tokio::spawn(async move {
+            match stderr_pipe {
+                Some(p) => read_stream_bounded(p, MAX_CODEX_STDERR_BYTES, true).await,
+                None => Ok((Vec::new(), false)),
+            }
+        });
+        let stdin_abort = stdin_handle.abort_handle();
+        let stderr_abort = stderr_handle.abort_handle();
+
+        let wait_fut = async {
+            let (stdout_bytes, stdout_truncated) = match stdout_pipe {
+                Some(p) => read_stream_bounded(p, MAX_CODEX_STDOUT_BYTES, false).await?,
+                None => (Vec::new(), false),
+            };
+            if stdout_truncated {
+                stdin_abort.abort();
+                stderr_abort.abort();
+                return Ok::<_, std::io::Error>((stdout_bytes, Vec::new(), true));
+            }
+            match stdin_handle.await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => return Err(err),
+                Err(err) if !err.is_cancelled() => {
+                    return Err(std::io::Error::other(format!(
+                        "codex stdin task panicked: {err}"
                     )));
                 }
+                Err(_) => {}
+            }
+            let (stderr_bytes, _) = match stderr_handle.await {
+                Ok(res) => res?,
+                Err(err) if !err.is_cancelled() => {
+                    return Err(std::io::Error::other(format!(
+                        "codex stderr task panicked: {err}"
+                    )));
+                }
+                Err(_) => (Vec::new(), false),
             };
+            Ok((stdout_bytes, stderr_bytes, false))
+        };
+
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        let io_outcome = tokio::time::timeout_at(deadline, wait_fut).await;
+        let (status_opt, stdout_bytes, stderr_bytes, stdout_truncated) = match io_outcome {
+            Ok(Ok((stdout_bytes, stderr_bytes, true))) => {
+                stdin_abort.abort();
+                stderr_abort.abort();
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                (None, stdout_bytes, stderr_bytes, true)
+            }
+            Ok(Ok((stdout_bytes, stderr_bytes, false))) => {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                match tokio::time::timeout(remaining, child.wait()).await {
+                    Ok(status_res) => (Some(status_res?), stdout_bytes, stderr_bytes, false),
+                    Err(_) => {
+                        stdin_abort.abort();
+                        stderr_abort.abort();
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        return Err(AdapterError::Timeout(format!(
+                            "codex CLI `{}` exceeded {}s timeout",
+                            self.codex_bin,
+                            self.timeout.as_secs()
+                        )));
+                    }
+                }
+            }
+            Ok(Err(err)) => {
+                stdin_abort.abort();
+                stderr_abort.abort();
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(err.into());
+            }
+            Err(_) => {
+                stdin_abort.abort();
+                stderr_abort.abort();
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(AdapterError::Timeout(format!(
+                    "codex CLI `{}` exceeded {}s timeout",
+                    self.codex_bin,
+                    self.timeout.as_secs()
+                )));
+            }
+        };
         drop(isolated_dir);
         if stdout_truncated {
             return Err(AdapterError::Parse(

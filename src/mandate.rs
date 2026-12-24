@@ -147,7 +147,22 @@ impl Mandate {
                 "value",
             ],
         };
+        let parent_has_veto_or_mos = ["vetoes", "verdict", "margin_of_safety_pct"]
+            .iter()
+            .any(|k| obj.get(*k).is_some_and(|v| !v.is_null()));
+        let parent_has_decision =
+            parent_has_veto_or_mos || obj.get("action").is_some_and(|v| !v.is_null());
+        let has_opposite_envelope = self
+            .opposite()
+            .iter()
+            .any(|k| obj.get(*k).is_some_and(Value::is_object));
         for key in keys {
+            if matches!(*key, "value" | "tactical")
+                && (parent_has_veto_or_mos
+                    || (parent_has_decision && (identified || !has_opposite_envelope)))
+            {
+                continue;
+            }
             if let Some(child) = obj.get(*key).filter(|v| v.is_object()) {
                 return self.project(child, symbol, true);
             }
@@ -158,12 +173,7 @@ impl Mandate {
             }
         }
         // Do not reuse a combined top-level verdict when only the other desk matched.
-        if !identified
-            || self
-                .opposite()
-                .iter()
-                .any(|k| obj.get(*k).is_some_and(Value::is_object))
-        {
+        if !identified || has_opposite_envelope {
             return None;
         }
         let mut card = raw.clone();
@@ -362,6 +372,12 @@ impl Mandate {
                     return Some(("TACTICAL_NET_PAYOFF", "Reward after a round-trip spread does not cover the configured risk multiple"));
                 }
             }
+            Self::LongTerm if order.side == OrderSide::Sell => {
+                return Some((
+                    "LONG_TERM_SHORT_DISALLOWED",
+                    "Long-term ownership mandate prohibits opening short positions",
+                ));
+            }
             Self::LongTerm if order.side == OrderSide::Buy => {
                 let root = crate::risk::symbol_underlying_root(&order.symbol);
                 let aliases = symbol_aliases(&root);
@@ -375,8 +391,10 @@ impl Mandate {
                     .map(|v| self.project(v, &root, true))
                     .unwrap_or(embedded)
                 else {
-                    // Unconnected research runs cannot certify a live entry. Do not let a
-                    // conflicting response degrade into an anonymous price-only card.
+                    // Intentional unconnected-research exception: offline/paper runs without any
+                    // desk card for the symbol cannot certify a live entry, so they pass only when
+                    // `!ctx.is_live` and no conflicting card was returned. If a card *was* present
+                    // (`raw.is_some()`) and failed projection, or if `ctx.is_live`, fail closed.
                     if raw.is_none() && !ctx.is_live {
                         return None;
                     }
@@ -391,9 +409,20 @@ impl Mandate {
                     .is_some_and(|v| !v.is_empty())
                     || ["verdict", "action"].iter().any(|key| {
                         card.get(key).and_then(Value::as_str).is_some_and(|s| {
+                            let norm = s.trim().to_ascii_uppercase().replace(['-', ' '], "_");
                             matches!(
-                                s.trim().to_ascii_uppercase().as_str(),
-                                "TOO_HARD" | "AVOID" | "REJECT" | "EXIT" | "SELL"
+                                norm.as_str(),
+                                "TOO_HARD"
+                                    | "AVOID"
+                                    | "REJECT"
+                                    | "EXIT"
+                                    | "SELL"
+                                    | "STRONG_SELL"
+                                    | "OVERVALUED"
+                                    | "TRIM"
+                                    | "REDUCE"
+                                    | "SHORT"
+                                    | "UNDERPERFORM"
                             )
                         })
                     })
@@ -403,6 +432,45 @@ impl Mandate {
                         "Resolve the value desk's adverse evidence before adding exposure",
                     ));
                 }
+                const MAX_CARD_AGE_DAYS: i64 = 120;
+                for ts_key in ["as_of_utc", "updated_at_utc"] {
+                    let ts_val = card
+                        .get(ts_key)
+                        .or_else(|| raw.and_then(|r| r.get(ts_key)))
+                        .filter(|v| !v.is_null());
+                    if let Some(val) = ts_val {
+                        let Some(raw_ts) = val.as_str().map(str::trim).filter(|s| !s.is_empty())
+                        else {
+                            return Some((
+                                "LONG_TERM_CARD_STALE",
+                                "Long-term desk card timestamp is invalid",
+                            ));
+                        };
+                        let parsed_ts = chrono::DateTime::parse_from_rfc3339(raw_ts)
+                            .ok()
+                            .map(|dt| dt.with_timezone(&chrono::Utc))
+                            .or_else(|| {
+                                chrono::NaiveDate::parse_from_str(raw_ts, "%Y-%m-%d")
+                                    .ok()
+                                    .and_then(|d| d.and_hms_opt(0, 0, 0))
+                                    .map(|ndt| ndt.and_utc())
+                            });
+                        let Some(ts_utc) = parsed_ts else {
+                            return Some((
+                                "LONG_TERM_CARD_STALE",
+                                "Long-term desk card timestamp is invalid",
+                            ));
+                        };
+                        if ctx.now_utc.signed_duration_since(ts_utc)
+                            > chrono::Duration::days(MAX_CARD_AGE_DAYS)
+                        {
+                            return Some((
+                                "LONG_TERM_CARD_STALE",
+                                "Long-term desk card is older than 120 days; refresh underwriting before adding exposure",
+                            ));
+                        }
+                    }
+                }
                 let mut has_margin = false;
                 for margin in [
                     card.get("margin_of_safety_pct"),
@@ -410,7 +478,6 @@ impl Mandate {
                 ]
                 .into_iter()
                 .flatten()
-                .filter(|m| !m.is_null())
                 {
                     has_margin = true;
                     if !margin.as_f64().is_some_and(|n| n.is_finite() && n > 0.0) {
@@ -428,17 +495,21 @@ impl Mandate {
                             .and_then(Value::as_str)
                             .is_some_and(|s| s.eq_ignore_ascii_case("etf"))
                     });
-                if ctx.is_live
-                    && !has_margin
-                    && !fund
-                    && card.get("verdict").and_then(Value::as_str) != Some("CORE")
-                {
+                // Normalize any `CORE` verdict (trimmed, case-insensitive), and do NOT bypass a
+                // missing `margin_of_safety_pct` for `CORE` or any other verdict unless the desk
+                // confirms the instrument is a fund/ETF. Enforced identically when a card is
+                // present in paper or live mode.
+                let _is_core_verdict = card
+                    .get("verdict")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("CORE"));
+                if !has_margin && !fund {
                     return Some((
                         "LONG_TERM_MARGIN_OF_SAFETY",
-                        "Live company entries require a positive margin of safety",
+                        "Long-term company entries require a positive margin of safety",
                     ));
                 }
-                if ctx.is_live && order.asset_type == AssetType::Option {
+                if order.asset_type == AssetType::Option {
                     // A near-term expiry cannot express the multi-quarter ownership mandate.
                     let today = ctx
                         .now_utc
@@ -452,7 +523,7 @@ impl Mandate {
                     if !matches!((expiry, earliest), (Some(d), Some(min)) if d >= min) {
                         return Some((
                             "LONG_TERM_EXPIRY",
-                            "Live long-term contracts must span at least two quarters",
+                            "Long-term option contracts must span at least two quarters",
                         ));
                     }
                 }
@@ -471,13 +542,258 @@ pub(crate) async fn fetch_card(
     match Mandate::from_slug(slug) {
         Some(Mandate::ShortTerm) => client.get_tactical_card(symbol).await,
         Some(Mandate::LongTerm) => client.get_desk_card(symbol).await,
-        None if slug.contains("tactical") => match client.get_tactical_card(symbol).await {
-            Err(QuantVibeClientError::HttpStatus { status: 404, .. }) => {
-                client.get_desk_card(symbol).await
-            }
-            result => result,
-        },
+        None if slug.to_ascii_lowercase().contains("tactical") => {
+            client.get_tactical_card(symbol).await
+        }
         None => client.get_desk_card(symbol).await,
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    use bytes::Bytes;
+    use http_body_util::Full;
+    use hyper::body::Incoming;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper::{Request, Response, StatusCode};
+    use hyper_util::rt::TokioIo;
+    use std::convert::Infallible;
+    use std::sync::{Arc, Mutex};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn fetch_card_matches_tactical_case_insensitively_without_404_fallback() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let paths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let paths_srv = Arc::clone(&paths);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let p = Arc::clone(&paths_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let p = Arc::clone(&p);
+                        async move {
+                            let path = req.uri().path().to_string();
+                            p.lock().unwrap().push(path.clone());
+                            let (code, body) = if path.contains("/tactical/cards/") {
+                                (StatusCode::NOT_FOUND, r#"{"error":"missing"}"#)
+                            } else {
+                                (StatusCode::OK, r#"{"model":"VOS-1","action":"BUY"}"#)
+                            };
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(code)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new().serve_connection(TokioIo::new(stream), svc).await;
+                });
+            }
+        });
+        let client = QuantVibeClient::new_with_policy(
+            format!("http://127.0.0.1:{}", addr.port()),
+            Some("qv_test_mandate_token".into()),
+            crate::config::UploadPolicy::LocalOnly,
+            &[],
+        )
+        .unwrap();
+        let err = fetch_card(&client, "Custom-TACTICAL-Momentum", "AAPL")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, QuantVibeClientError::HttpStatus { status: 404, .. }));
+        let seen = paths.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "must not fall back to value desk card on 404: {seen:?}");
+        assert!(seen[0].contains("/tactical/cards/"));
+        srv.abort();
+    }
+
+    #[test]
+    fn mandate_project_and_entry_veto_hardening() {
+        use crate::broker::LiveQuote;
+        use crate::risk::{
+            evaluate_for_mandate, AccountSnapshot, OrderType, PositionIntentKind, RiskPolicy,
+        };
+        use chrono::{TimeZone, Utc};
+        use serde_json::json;
+        use std::collections::BTreeMap;
+
+        let fd = |s: &str| FixedDecimal::from_str_exact(s).unwrap();
+
+        // project() does not descend into generic `value` when parent has veto/verdict/action/mos.
+        let card_with_value_child = json!({
+            "model": "VOS-1",
+            "verdict": "AVOID",
+            "vetoes": ["accounting"],
+            "value": {"verdict": "BUY", "margin_of_safety_pct": 50.0}
+        });
+        let proj = Mandate::LongTerm
+            .project(&card_with_value_child, "AAPL", true)
+            .unwrap();
+        assert_eq!(proj["verdict"], "AVOID");
+        assert_eq!(proj["vetoes"], json!(["accounting"]));
+
+        let now = Utc.with_ymd_and_hms(2026, 7, 1, 15, 0, 0).unwrap();
+        let policy = RiskPolicy {
+            allow_short: true,
+            allow_options: true,
+            require_bracket_on_entry: false,
+            ..Default::default()
+        };
+        let snap = AccountSnapshot {
+            equity_nav: fd("100000"),
+            cash: fd("100000"),
+            buying_power: fd("100000"),
+            non_marginable_buying_power: Some(fd("100000")),
+            last_equity: fd("100000"),
+            account_status: "ACTIVE".into(),
+            as_of_utc: now.to_rfc3339(),
+            ..Default::default()
+        };
+        let spots = BTreeMap::from([("AAPL".into(), fd("100"))]);
+        let quotes = BTreeMap::from([(
+            "AAPL".into(),
+            LiveQuote {
+                symbol: "AAPL".into(),
+                bid_price: Some(fd("99.95")),
+                ask_price: Some(fd("100.05")),
+                last_price: Some(fd("100")),
+                timestamp_utc: Some(now.to_rfc3339()),
+            },
+        )]);
+        let buy = OrderIntent {
+            client_order_id: "cid-buy".into(),
+            symbol: "AAPL".into(),
+            asset_type: AssetType::Equity,
+            side: OrderSide::Buy,
+            order_type: OrderType::Limit,
+            quantity: fd("1"),
+            limit_price: Some(fd("100")),
+            stop_price: None,
+            option_type: None,
+            strike: None,
+            expiration: None,
+            position_intent: None,
+            extended_hours: false,
+            time_in_force: Some("day".into()),
+            order_class: None,
+            take_profit_price: None,
+            stop_loss_price: None,
+            stop_loss_limit_price: None,
+            invalidation_reason: None,
+            reduce_only: false,
+            rationale: "mandate audit test".into(),
+        };
+        let mut short = buy.clone();
+        short.client_order_id = "cid-short".into();
+        short.side = OrderSide::Sell;
+        short.position_intent = Some(PositionIntentKind::SellToOpen);
+
+        // LongTerm rejects opening Sell (short).
+        let ctx_plain = RiskEvalContext {
+            now_utc: now,
+            live_quotes: &quotes,
+            require_live_option_quotes: false,
+            ..Default::default()
+        };
+        let r_short = evaluate_for_mandate(
+            &policy,
+            &snap,
+            &spots,
+            vec![short],
+            &ctx_plain,
+            Some(Mandate::LongTerm),
+        );
+        assert_eq!(r_short.rejected[0].code, "LONG_TERM_SHORT_DISALLOWED");
+
+        // Expanded adverse verdicts.
+        for verdict in [
+            "STRONG_SELL",
+            "OVERVALUED",
+            "TRIM",
+            "REDUCE",
+            "SHORT",
+            "UNDERPERFORM",
+        ] {
+            let cards = BTreeMap::from([(
+                "AAPL".into(),
+                json!({"model": "VOS-1", "verdict": verdict, "margin_of_safety_pct": 25.0}),
+            )]);
+            let ctx = RiskEvalContext {
+                now_utc: now,
+                live_quotes: &quotes,
+                desk_cards: Some(&cards),
+                ..Default::default()
+            };
+            let r = evaluate_for_mandate(
+                &policy,
+                &snap,
+                &spots,
+                vec![buy.clone()],
+                &ctx,
+                Some(Mandate::LongTerm),
+            );
+            assert_eq!(r.rejected[0].code, "LONG_TERM_DESK_VETO", "verdict {verdict}");
+        }
+
+        // Stale card (> 120 days) rejected.
+        let stale_cards = BTreeMap::from([(
+            "AAPL".into(),
+            json!({"model": "VOS-1", "verdict": "BUY", "margin_of_safety_pct": 20.0, "as_of_utc": "2026-01-01T00:00:00Z"}),
+        )]);
+        let ctx_stale = RiskEvalContext {
+            now_utc: now,
+            live_quotes: &quotes,
+            desk_cards: Some(&stale_cards),
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_for_mandate(
+                &policy,
+                &snap,
+                &spots,
+                vec![buy.clone()],
+                &ctx_stale,
+                Some(Mandate::LongTerm)
+            )
+            .rejected[0]
+                .code,
+            "LONG_TERM_CARD_STALE"
+        );
+
+        // "core" / "CORE" does NOT bypass missing margin_of_safety_pct (even in paper mode).
+        let core_cards = BTreeMap::from([(
+            "AAPL".into(),
+            json!({"model": "VOS-1", "verdict": " core ", "as_of_utc": now.to_rfc3339()}),
+        )]);
+        let ctx_core = RiskEvalContext {
+            now_utc: now,
+            live_quotes: &quotes,
+            desk_cards: Some(&core_cards),
+            is_live: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_for_mandate(
+                &policy,
+                &snap,
+                &spots,
+                vec![buy],
+                &ctx_core,
+                Some(Mandate::LongTerm)
+            )
+            .rejected[0]
+                .code,
+            "LONG_TERM_MARGIN_OF_SAFETY"
+        );
     }
 }
 

@@ -7,6 +7,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 /// Maximum accepted JSON-RPC line length on MCP stdio (1 MiB).
 pub const MAX_MCP_LINE_BYTES: usize = 1024 * 1024;
 const MAX_MCP_QUOTE_SYMBOLS: usize = 100;
+const MAX_MCP_CATEGORIES: usize = 50;
 
 pub const READ_ONLY_MCP_TOOLS: &[&str] = &[
     "quantvibe_get_quotes",
@@ -218,6 +219,41 @@ fn require_non_empty_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, (i64
     Ok(trimmed)
 }
 
+fn resolve_scoped_agent_id<'a>(
+    requested: Option<&'a str>,
+    client: &'a QuantVibeClient,
+    desk: Option<Mandate>,
+) -> Result<Option<&'a str>, (i64, String)> {
+    if let Some(req) = requested {
+        if req.chars().any(char::is_control) {
+            return Err((
+                -32602,
+                "agent_id must not contain control chars".to_string(),
+            ));
+        }
+    }
+    let req_trimmed = requested.map(str::trim).filter(|s| !s.is_empty());
+    if desk.is_some() {
+        let Some(own) = client.agent_id() else {
+            return Err((
+                -32601,
+                "scoped MCP server missing pinned agent_id".to_string(),
+            ));
+        };
+        if let Some(req) = req_trimmed {
+            if req != own {
+                return Err((
+                    -32601,
+                    "agent_id must match the configured trader agent_id".to_string(),
+                ));
+            }
+        }
+        Ok(Some(own))
+    } else {
+        Ok(req_trimmed)
+    }
+}
+
 /// Handles a single JSON-RPC 2.0 MCP request against a strictly read-only `QuantVibeClient`.
 /// Returns `None` for notifications (requests with no `id` or `notifications/*`).
 pub async fn handle_jsonrpc_request(req: Value, client: &QuantVibeClient) -> Option<Value> {
@@ -371,19 +407,47 @@ async fn dispatch_readonly_tool(
             }
         }
         "quantvibe_discover_opportunities" => {
-            let strategy = desk.map(Mandate::discovery).or_else(|| args.get("strategy").and_then(Value::as_str));
-            let categories: Vec<String> = args
+            let raw_strategy = args.get("strategy").and_then(Value::as_str);
+            if raw_strategy.is_some_and(|s| s.chars().any(char::is_control)) {
+                return Err((-32602, "strategy must not contain control chars".to_string()));
+            }
+            let strategy = desk.map(Mandate::discovery).or(raw_strategy);
+            if args
                 .get("categories")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(|s| s.trim().to_ascii_lowercase())
-                        .filter(|s| !s.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default();
-            let agent_id = args.get("agent_id").and_then(Value::as_str);
+                .is_some_and(|v| !v.is_array() && !v.is_null())
+            {
+                return Err((-32602, "categories must be an array".to_string()));
+            }
+            let categories: Vec<String> = if let Some(arr) =
+                args.get("categories").and_then(Value::as_array)
+            {
+                if arr.len() > MAX_MCP_CATEGORIES {
+                    return Err((
+                        -32602,
+                        format!("categories array exceeds limit of {MAX_MCP_CATEGORIES}"),
+                    ));
+                }
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    if let Some(raw) = item.as_str() {
+                        if raw.chars().any(char::is_control) {
+                            return Err((
+                                -32602,
+                                "category must not contain control chars".to_string(),
+                            ));
+                        }
+                        let norm = raw.trim().to_ascii_lowercase();
+                        if !norm.is_empty() {
+                            out.push(norm);
+                        }
+                    }
+                }
+                out
+            } else {
+                Vec::new()
+            };
+            let requested_agent_id = args.get("agent_id").and_then(Value::as_str);
+            let agent_id = resolve_scoped_agent_id(requested_agent_id, client, desk)?;
             let limit = args
                 .get("limit")
                 .and_then(Value::as_u64)
@@ -435,7 +499,9 @@ async fn dispatch_readonly_tool(
             }
         }
         "quantvibe_get_agent_watchlist" => {
-            let agent_id = require_non_empty_arg(args, "agent_id")?;
+            let requested = require_non_empty_arg(args, "agent_id")?;
+            let agent_id = resolve_scoped_agent_id(Some(requested), client, desk)?
+                .ok_or_else(|| (-32602, "agent_id is required".to_string()))?;
             match client.get_agent_watchlist_and_focus(agent_id).await {
                 Ok(wl) => Ok(scoped(json!({
                     "agent_id": agent_id,
@@ -452,7 +518,9 @@ async fn dispatch_readonly_tool(
             }
         }
         "quantvibe_get_agent_focus" => {
-            let agent_id = require_non_empty_arg(args, "agent_id")?;
+            let requested = require_non_empty_arg(args, "agent_id")?;
+            let agent_id = resolve_scoped_agent_id(Some(requested), client, desk)?
+                .ok_or_else(|| (-32602, "agent_id is required".to_string()))?;
             match client.get_agent_focus(agent_id).await {
                 Ok(val) => Ok(scoped(val)),
                 Err(e) => Ok(tool_err(format!("quantvibe_get_agent_focus error: {e}"))),
@@ -461,16 +529,20 @@ async fn dispatch_readonly_tool(
         "quantvibe_get_template" => {
             let slug = require_non_empty_arg(args, "slug")?;
             match client.get_template(slug).await {
-                Ok(tpl) => Ok(tool_ok(serde_json::to_value(tpl).unwrap_or_else(|_| json!({})))),
-                Err(_) => {
+                Ok(tpl) => Ok(scoped(serde_json::to_value(tpl).unwrap_or_else(|_| json!({})))),
+                Err(crate::quantvibe_client::QuantVibeClientError::HttpStatus {
+                    status: 404,
+                    ..
+                }) => {
                     if let Some(bundled) = get_bundled_template(slug) {
-                        Ok(tool_ok(
+                        Ok(scoped(
                             serde_json::to_value(bundled).unwrap_or_else(|_| json!({})),
                         ))
                     } else {
                         Ok(tool_err(format!("template `{slug}` not found")))
                     }
                 }
+                Err(e) => Ok(tool_err(format!("quantvibe_get_template error: {e}"))),
             }
         }
         unknown => Err((
@@ -669,5 +741,118 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(bad["error"]["code"], -32601);
+    }
+
+    #[tokio::test]
+    async fn scoped_mcp_pins_agent_id_bounds_categories_and_only_falls_back_on_404() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tpl_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tpl_hits_c = std::sync::Arc::clone(&tpl_hits);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = std::sync::Arc::clone(&tpl_hits_c);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let (status, body) = if first.contains("/templates/system-value-core-quant") {
+                        if hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                            ("500 Internal Server Error", r#"{"error":"boom"}"#.to_string())
+                        } else {
+                            ("404 Not Found", r#"{"error":"missing"}"#.to_string())
+                        }
+                    } else {
+                        ("200 OK", format!(r#"{{"seen":{first:?},"items":[]}}"#))
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = QuantVibeClient::new_with_policy(
+            format!("http://{addr}"),
+            None,
+            crate::config::UploadPolicy::LocalOnly,
+            &[],
+        )
+        .unwrap()
+        .with_retry_config(0, 0)
+        .with_agent_id("ag_own");
+
+        // Mismatched agent_id rejected when desk-scoped on watchlist, focus, and discover.
+        for (tool, args) in [
+            ("quantvibe_get_agent_watchlist", json!({"agent_id": "ag_other"})),
+            ("quantvibe_get_agent_focus", json!({"agent_id": "ag_other"})),
+            ("quantvibe_discover_opportunities", json!({"agent_id": "ag_other"})),
+        ] {
+            let resp = handle_scoped_request(
+                json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}}),
+                &client,
+                Some(Mandate::LongTerm),
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp["error"]["code"], -32601, "tool={tool} resp={resp}");
+        }
+
+        // Omitted agent_id on scoped discover pins to `ag_own`.
+        let disc = handle_scoped_request(
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "quantvibe_discover_opportunities", "arguments": {}}}),
+            &client,
+            Some(Mandate::LongTerm),
+        )
+        .await
+        .unwrap();
+        assert_eq!(disc["result"]["isError"], false, "disc={disc}");
+        assert!(disc["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("agent_id=ag_own"));
+
+        // > MAX_MCP_CATEGORIES and control chars rejected with -32602.
+        let too_many: Vec<Value> = (0..51).map(|i| json!(format!("cat_{i}"))).collect();
+        for args in [
+            json!({"categories": too_many}),
+            json!({"categories": ["tech\n"]}),
+            json!({"strategy": "value\r\n"}),
+            json!({"agent_id": "ag_own\0"}),
+        ] {
+            let resp = handle_jsonrpc_request(
+                json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "quantvibe_discover_opportunities", "arguments": args}}),
+                &client,
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp["error"]["code"], -32602, "resp={resp}");
+        }
+
+        // Template fallback happens on 404, NOT on 500 (even for a bundled slug).
+        let err_500 = handle_jsonrpc_request(
+            json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "quantvibe_get_template", "arguments": {"slug": "system-value-core-quant"}}}),
+            &client,
+        )
+        .await
+        .unwrap();
+        assert_eq!(err_500["result"]["isError"], true);
+
+        let ok_404 = handle_jsonrpc_request(
+            json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "quantvibe_get_template", "arguments": {"slug": "system-value-core-quant"}}}),
+            &client,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_404["result"]["isError"], false);
     }
 }

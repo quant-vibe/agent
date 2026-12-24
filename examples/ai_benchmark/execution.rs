@@ -294,7 +294,12 @@ pub(crate) fn evaluate_and_execute_session(
                     snap.as_of_utc.clone(),
                 );
                 let empty_opts = BTreeMap::new();
-                let empty_inv = BTreeMap::new();
+                let inv_flags = crate::portfolio::build_instrument_inverse_flags(
+                    dataset,
+                    snap,
+                    &gt_packs,
+                    &desk_cards,
+                );
                 let eval_ctx = RiskEvalContext {
                     now_utc: eval_now_utc,
                     open_orders: &[],
@@ -318,7 +323,7 @@ pub(crate) fn evaluate_and_execute_session(
                     quotes: None,
                     ground_truth: Some(&gt_packs),
                     desk_cards: Some(&desk_cards),
-                    instrument_inverse_flags: &empty_inv,
+                    instrument_inverse_flags: &inv_flags,
                     ground_truth_unavailable: false,
                 };
 
@@ -494,6 +499,30 @@ fn evaluate_stage_a_with_mandate_rollback(
                     true
                 }
             });
+            if !removed {
+                // Fail closed instead of looping forever or returning the vetoed order as approved
+                // if Stage A ever rewrote `client_order_id`.
+                let mut all_rejections = mandate_rejections;
+                for r in stage_a.rejected {
+                    all_rejections.push(OrderRejectionRecord {
+                        symbol: r.order.symbol,
+                        side: r.order.side.as_wire_str().to_owned(),
+                        code: r.code,
+                        reason: r.reason,
+                    });
+                }
+                for o in stage_a.approved {
+                    if o.client_order_id != vetoed_id {
+                        all_rejections.push(reject_rec(
+                            o.symbol,
+                            o.side,
+                            "MANDATE_ROLLBACK_ID_MISMATCH",
+                            "Order withheld because mandate rollback could not remove the vetoed client_order_id",
+                        ));
+                    }
+                }
+                return (Vec::new(), all_rejections);
+            }
             if candidate_batch.is_empty() {
                 return (Vec::new(), mandate_rejections);
             }

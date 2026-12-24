@@ -412,7 +412,12 @@ pub async fn fetch_system_macro_report(
         return Ok(None);
     }
     let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
+    let body = crate::quantvibe_client::read_response_text_bounded(
+        resp,
+        crate::quantvibe_client::MAX_HTTP_RESPONSE_BYTES,
+    )
+    .await
+    .map_err(|e| anyhow!("macro report body read failed: {e}"))?;
     if !status.is_success() {
         bail!(
             "macro report endpoint returned HTTP {}: {}",
@@ -480,11 +485,21 @@ pub async fn run_personalized_portfolio_layer1(
     };
 
     let p = &input.portfolio;
-    let invested_usd: f64 = p.holdings.iter().map(|h| h.market_value_usd.abs()).sum();
+    let invested_usd: f64 = p
+        .holdings
+        .iter()
+        .map(|h| h.market_value_usd.abs())
+        .filter(|v| v.is_finite())
+        .sum();
+    let cash_non_neg = if p.cash_usd.is_finite() {
+        p.cash_usd.max(0.0)
+    } else {
+        0.0
+    };
     let nav = if p.equity_nav_usd.is_finite() && p.equity_nav_usd > 0.0 {
         p.equity_nav_usd
     } else {
-        (invested_usd + p.cash_usd.max(0.0)).max(0.0)
+        (invested_usd + cash_non_neg).max(0.0)
     };
     let invested_pct = pct_of(invested_usd, nav);
     let cash_pct = pct_of(p.cash_usd, nav);
@@ -497,7 +512,10 @@ pub async fn run_personalized_portfolio_layer1(
         let sym = canonicalize_symbol(&h.symbol);
         held_symbols.insert(sym.clone());
         let weight_pct = pct_of(h.market_value_usd.abs(), nav);
-        let cost_basis = h.avg_cost_usd.abs() * h.quantity.abs();
+        let is_option = h.asset_type.trim().eq_ignore_ascii_case("option")
+            || crate::broker::alpaca::parse_occ_option_symbol_full(&sym).is_some();
+        let multiplier = if is_option { 100.0 } else { 1.0 };
+        let cost_basis = h.avg_cost_usd.abs() * h.quantity.abs() * multiplier;
         let unrealized_pnl_pct = pct_of(h.unrealized_pnl_usd, cost_basis);
         let l2 = input.ticker_reports.get(&sym);
         let stance = l2.map(|r| r.stance.to_ascii_lowercase());

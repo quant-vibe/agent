@@ -11,7 +11,7 @@ use crate::risk::{
     PositionIntentKind, RiskPolicy,
 };
 use crate::secrets::{SecretKeyName, SecretStore};
-use crate::state::{PendingExitPlan, PendingExitPlanStatus, RuntimeStateStore};
+use crate::state::{AgentRuntimeState, PendingExitPlan, PendingExitPlanStatus, RuntimeStateStore};
 use crate::symbols::{canonicalize_symbol, symbols_equal};
 use bytes::Bytes;
 use chrono::Utc;
@@ -31,7 +31,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
-use tokio::sync::{watch, Mutex as TokioMutex, Notify};
+use tokio::sync::{watch, Mutex as TokioMutex, Notify, Semaphore};
 use tokio::task::JoinHandle;
 
 /// Sums active open exit order `remaining_quantity` for `(symbol, side)`, deduplicating sibling
@@ -77,6 +77,32 @@ pub(crate) fn covered_exit_qty_deduped(
 /// Process-wide async serialization lock preventing concurrent fill callbacks (`ws-*`) and the
 /// 60s background fill monitor (`monitor-*`) from racing duplicate exit orders for the same entry.
 static EXIT_FILL_MUTEX: OnceLock<TokioMutex<()>> = OnceLock::new();
+
+/// Returns the process-wide async mutex serializing exit placement and reconciliation.
+pub(crate) fn exit_fill_mutex() -> &'static tokio::sync::Mutex<()> {
+    EXIT_FILL_MUTEX.get_or_init(|| TokioMutex::new(()))
+}
+
+/// Returns `true` when `client_order_id` uses a gateway-owned exit leg prefix (`exit_tp_`/`exit_sl_`).
+pub(crate) fn is_gateway_owned_exit_cid(cid: &str) -> bool {
+    let trimmed = cid.trim();
+    trimmed.starts_with("exit_tp_") || trimmed.starts_with("exit_sl_")
+}
+
+fn load_state_logging_quarantine(
+    state_store: &RuntimeStateStore,
+    context: &str,
+) -> AgentRuntimeState {
+    let (state, quarantined) = state_store.load_or_quarantine();
+    if let Some(q_path) = quarantined {
+        tracing::error!(
+            context = %context,
+            quarantined_path = %q_path.display(),
+            "corrupted runtime state file was quarantined; continuing with clean re-hydration from broker truth"
+        );
+    }
+    state
+}
 
 /// Rate-limit immediate priority AI wakeups (at most once per 60s) when an unprotected filled
 /// holding is discovered without a stored AI exit plan.
@@ -239,7 +265,7 @@ pub fn verify_gateway_callback_signature(
     let ts: i64 = raw_ts
         .parse()
         .map_err(|_| "invalid X-Gateway-Timestamp header")?;
-    if (now_unix_secs - ts).abs() > MAX_CALLBACK_TIMESTAMP_SKEW_SECS {
+    if now_unix_secs.abs_diff(ts) > (MAX_CALLBACK_TIMESTAMP_SKEW_SECS as u64) {
         return Err("X-Gateway-Timestamp outside 300s replay window");
     }
     let provided = signature_header
@@ -255,8 +281,9 @@ pub fn verify_gateway_callback_signature(
     Ok(())
 }
 
-/// Deterministic, idempotent exit `client_order_id` (`exit_<entry_order_id>_<fill_id>`), safely
-/// bounded to `max_len` (default 64, Alpaca 48) with a collision-resistant SHA-256 tail when truncated.
+/// Deterministic, idempotent exit `client_order_id` (`exit_ag_<entry_order_id>_<fill_id>`),
+/// safely bounded to `max_len` (default 64, Alpaca 48) with a collision-resistant SHA-256 tail
+/// when truncated. Uses `exit_ag_` so it never collides with gateway-owned `exit_tp_`/`exit_sl_`.
 pub fn deterministic_exit_client_order_id(
     entry_order_id: &str,
     fill_id: &str,
@@ -277,7 +304,7 @@ pub fn deterministic_exit_client_order_id(
     };
     let e = clean_seg(entry_order_id);
     let f = clean_seg(fill_id);
-    let candidate = format!("exit_{e}_{f}");
+    let candidate = format!("exit_ag_{e}_{f}");
     if candidate.len() <= cap {
         return candidate;
     }
@@ -354,8 +381,12 @@ fn default_stop_limit_below(
     let raw = stop_price.checked_mul(buf_mult).unwrap_or(stop_price);
     let tick = required_price_tick(asset_type, symbol, raw);
     let q = quantize_to_tick(raw, tick, false);
-    if q > stop_price {
+    if q >= stop_price {
+        let sl_tick = required_price_tick(asset_type, symbol, stop_price);
         stop_price
+            .checked_sub(sl_tick)
+            .unwrap_or(FixedDecimal::ZERO)
+            .max(sl_tick.min(stop_price))
     } else {
         q
     }
@@ -370,10 +401,43 @@ fn default_stop_limit_above(
     let raw = stop_price.checked_mul(buf_mult).unwrap_or(stop_price);
     let tick = required_price_tick(asset_type, symbol, raw);
     let q = quantize_to_tick(raw, tick, true);
-    if q < stop_price {
-        stop_price
+    if q <= stop_price {
+        let sl_tick = required_price_tick(asset_type, symbol, stop_price);
+        stop_price.checked_add(sl_tick).unwrap_or(stop_price)
     } else {
         q
+    }
+}
+
+fn quantize_strict_stop_limit(
+    asset_type: AssetType,
+    symbol: &str,
+    lim: FixedDecimal,
+    q_sl: FixedDecimal,
+    sl_tick: FixedDecimal,
+    is_short: bool,
+) -> Result<FixedDecimal, String> {
+    let t = required_price_tick(asset_type, symbol, lim);
+    if is_short {
+        let mut q = quantize_to_tick(lim, t, true);
+        if q <= q_sl {
+            q = q_sl.checked_add(sl_tick).map_err(|_| {
+                format!("stop_loss_limit_price overflow above {q_sl} for {symbol}")
+            })?;
+        }
+        Ok(q)
+    } else {
+        let mut q = quantize_to_tick(lim, t, false);
+        if q >= q_sl {
+            let stepped = q_sl.checked_sub(sl_tick).unwrap_or(FixedDecimal::ZERO);
+            if !stepped.is_positive() {
+                return Err(format!(
+                    "stop_loss_price {q_sl} is too small to place stop_loss_limit_price strictly below by tick {sl_tick} for {symbol}"
+                ));
+            }
+            q = stepped;
+        }
+        Ok(q)
     }
 }
 
@@ -491,14 +555,16 @@ pub fn build_exit_order_intent_for_side(
             let sl_tick = required_price_tick(asset_type, symbol, sl);
             let q_tp = quantize_to_tick(tp, tp_tick, !is_short);
             let q_sl = quantize_to_tick(sl, sl_tick, is_short);
-            let q_sl_lim = stop_loss_limit_price.map(|lim| {
-                let t = required_price_tick(asset_type, symbol, lim);
-                if is_short {
-                    quantize_to_tick(lim, t, true).max(q_sl)
-                } else {
-                    quantize_to_tick(lim, t, false).min(q_sl)
-                }
-            });
+            if (!is_short && q_tp <= q_sl) || (is_short && q_tp >= q_sl) {
+                return Err(format!(
+                    "invalid quantized OCO exit geometry for {symbol} ({entry_side:?}): take_profit={q_tp}, stop_loss={q_sl}"
+                ));
+            }
+            let q_sl_lim = stop_loss_limit_price
+                .map(|lim| {
+                    quantize_strict_stop_limit(asset_type, symbol, lim, q_sl, sl_tick, is_short)
+                })
+                .transpose()?;
             return Ok(OrderIntent {
                 client_order_id,
                 symbol: symbol.to_string(),
@@ -565,22 +631,24 @@ pub fn build_exit_order_intent_for_side(
     if let Some(sl) = stop_loss_price {
         let sl_tick = required_price_tick(asset_type, symbol, sl);
         let q_sl = quantize_to_tick(sl, sl_tick, is_short);
-        let q_sl_lim = stop_loss_limit_price
-            .map(|lim| {
-                let t = required_price_tick(asset_type, symbol, lim);
-                if is_short {
-                    quantize_to_tick(lim, t, true).max(q_sl)
-                } else {
-                    quantize_to_tick(lim, t, false).min(q_sl)
-                }
-            })
-            .unwrap_or_else(|| {
-                if is_short {
+        let q_sl_lim = match stop_loss_limit_price {
+            Some(lim) => {
+                quantize_strict_stop_limit(asset_type, symbol, lim, q_sl, sl_tick, is_short)?
+            }
+            None => {
+                let def = if is_short {
                     default_stop_limit_above(asset_type, symbol, q_sl)
                 } else {
                     default_stop_limit_below(asset_type, symbol, q_sl)
+                };
+                if (!is_short && def >= q_sl) || (is_short && def <= q_sl) {
+                    return Err(format!(
+                        "stop_loss_price {q_sl} cannot derive strictly offset stop_loss_limit_price for {symbol}"
+                    ));
                 }
-            });
+                def
+            }
+        };
         return Ok(OrderIntent {
             client_order_id,
             symbol: symbol.to_string(),
@@ -624,10 +692,20 @@ impl ExitOrderManager {
         policy: &RiskPolicy,
         event: &OrderFillCallbackEvent,
     ) -> Result<ExitFillOutcome, String> {
-        let _guard = EXIT_FILL_MUTEX
-            .get_or_init(|| TokioMutex::new(()))
-            .lock()
-            .await;
+        Self::on_entry_fill_internal(broker, state_store, policy, event)
+            .await
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// Internal variant returning `(outcome, session_deferred)` so callers avoid repeatedly waking
+    /// the AI priority-review notifier every 60s while an exit waits for RTH open.
+    async fn on_entry_fill_internal(
+        broker: &dyn Broker,
+        state_store: &RuntimeStateStore,
+        policy: &RiskPolicy,
+        event: &OrderFillCallbackEvent,
+    ) -> Result<(ExitFillOutcome, bool), String> {
+        let _guard = exit_fill_mutex().lock().await;
 
         let fill_id = event.fill_id.trim();
         if fill_id.is_empty() {
@@ -644,9 +722,9 @@ impl ExitOrderManager {
             .eq_ignore_ascii_case("partially_filled");
 
         // 1. Check idempotency ledger & existing PendingExitPlan under corrupt-safe load.
-        let (initial_state, _quarantined) = state_store.load_or_quarantine();
+        let initial_state = load_state_logging_quarantine(state_store, "on_entry_fill");
         if initial_state.is_callback_fill_processed(fill_id) {
-            return Ok(ExitFillOutcome::DuplicateFillIgnored);
+            return Ok((ExitFillOutcome::DuplicateFillIgnored, false));
         }
 
         let plan_key = initial_state.find_exit_plan_key(&event.order_id, &event.client_order_id);
@@ -655,17 +733,54 @@ impl ExitOrderManager {
             .and_then(|k| initial_state.pending_exit_plans.get(k))
             .cloned();
 
-        let is_short_entry = matches!(side_lower.as_str(), "sell_to_open" | "sell_short")
-            || (side_lower == "sell"
-                && existing_plan
-                    .as_ref()
-                    .is_some_and(|p| p.side == OrderSide::Sell));
+        let event_order_id = event.order_id.trim();
+        let mut is_short_entry = matches!(
+            side_lower.as_str(),
+            "sell_to_open" | "sell_short" | "sell_short_exempt"
+        ) || (side_lower == "sell"
+            && existing_plan
+                .as_ref()
+                .is_some_and(|p| p.side == OrderSide::Sell));
+        let matches_long_exit_plan = side_lower == "sell"
+            && initial_state.pending_exit_plans.values().any(|p| {
+                p.side == OrderSide::Buy
+                    && !p.status.is_terminal()
+                    && symbols_equal(&p.symbol, &symbol)
+                    && ((!event_order_id.is_empty()
+                        && p.exit_order_ids
+                            .iter()
+                            .any(|id| id.trim() == event_order_id))
+                        || event.parent_order_id.as_deref().is_some_and(|pid| {
+                            let clean_pid = pid.trim();
+                            !clean_pid.is_empty() && clean_pid == p.entry_order_id.trim()
+                        }))
+            });
+        let mut prefetched_snap: Option<AccountSnapshot> = None;
+        if side_lower == "sell"
+            && !is_short_entry
+            && existing_plan.is_none()
+            && !matches_long_exit_plan
+        {
+            if let Ok(snap) = broker.get_account_snapshot().await {
+                let has_short = snap
+                    .positions
+                    .iter()
+                    .any(|p| symbols_equal(&p.symbol, &symbol) && p.quantity.is_negative());
+                let has_long = snap
+                    .positions
+                    .iter()
+                    .any(|p| symbols_equal(&p.symbol, &symbol) && p.quantity.is_positive());
+                if has_short && !has_long {
+                    is_short_entry = true;
+                }
+                prefetched_snap = Some(snap);
+            }
+        }
         let entry_side = if is_short_entry {
             OrderSide::Sell
         } else {
             OrderSide::Buy
         };
-        let event_order_id = event.order_id.trim();
         let matches_short_exit_plan = side_lower == "buy"
             && initial_state.pending_exit_plans.values().any(|p| {
                 p.side == OrderSide::Sell
@@ -697,7 +812,7 @@ impl ExitOrderManager {
             let parent_id = event.parent_order_id.clone();
             let sym_clone = symbol.clone();
             let fid = fill_id.to_string();
-            let _ = state_store.update(|st| {
+            if let Err(err) = state_store.update(|st| {
                 st.mark_callback_fill_processed(&fid);
                 let now = Utc::now().to_rfc3339();
                 for plan in st.pending_exit_plans.values_mut() {
@@ -726,8 +841,10 @@ impl ExitOrderManager {
                         plan.updated_at_utc = now.clone();
                     }
                 }
-            });
-            return Ok(ExitFillOutcome::ClosingFillRecorded);
+            }) {
+                tracing::error!(fill_id = %fill_id, error = %err, "failed persisting closing fill state");
+            }
+            return Ok((ExitFillOutcome::ClosingFillRecorded, false));
         }
 
         // 2b. Primary gateway-owned exit arming check: if `quantvibe-trade-gateway` ALREADY armed
@@ -793,25 +910,32 @@ impl ExitOrderManager {
                     updated_at_utc: now,
                 },
             };
-            let _ = state_store.update(|st| {
+            if let Err(err) = state_store.update(|st| {
                 st.mark_callback_fill_processed(&fid);
                 st.record_pending_exit_plan(plan_to_save.clone());
-            });
+            }) {
+                tracing::error!(fill_id = %fill_id, error = %err, "failed persisting gateway-armed exit plan");
+            }
             tracing::info!(
                 symbol = %symbol,
                 entry_order_id = %event.order_id,
                 armed_exit_order_ids = ?armed_ids,
                 "gateway already armed resting exit order(s) on fill; recorded locally with zero duplicates"
             );
-            return Ok(ExitFillOutcome::AlreadyProtected {
-                exit_order_ids: armed_ids,
-            });
+            return Ok((
+                ExitFillOutcome::AlreadyProtected {
+                    exit_order_ids: armed_ids,
+                },
+                false,
+            ));
         }
 
         if !policy.auto_place_exit_orders {
             let fid = fill_id.to_string();
-            let _ = state_store.update(|st| st.mark_callback_fill_processed(&fid));
-            return Ok(ExitFillOutcome::AutoExitDisabled);
+            if let Err(err) = state_store.update(|st| st.mark_callback_fill_processed(&fid)) {
+                tracing::error!(fill_id = %fill_id, error = %err, "failed marking fill processed (auto-exit disabled)");
+            }
+            return Ok((ExitFillOutcome::AutoExitDisabled, false));
         }
 
         let filled_qty_raw = FixedDecimal::from_str_rounded(event.filled_qty.trim())
@@ -831,18 +955,26 @@ impl ExitOrderManager {
             {
                 let ids = plan.exit_order_ids.clone();
                 let fid = fill_id.to_string();
-                let _ = state_store.update(|st| st.mark_callback_fill_processed(&fid));
-                return Ok(ExitFillOutcome::AlreadyProtected {
-                    exit_order_ids: ids,
-                });
+                if let Err(err) = state_store.update(|st| st.mark_callback_fill_processed(&fid)) {
+                    tracing::error!(fill_id = %fill_id, error = %err, "failed marking already-protected fill processed");
+                }
+                return Ok((
+                    ExitFillOutcome::AlreadyProtected {
+                        exit_order_ids: ids,
+                    },
+                    false,
+                ));
             }
         }
 
         // Clamp against live broker position quantity so partial/raced exits can NEVER oversell!
         // Fail closed (return Err for retry without marking fill_id processed) on snapshot outages.
-        let snap = broker.get_account_snapshot().await.map_err(|err| {
-            format!("failed to verify live broker position for {symbol} before placing exit order: {err}")
-        })?;
+        let snap = match prefetched_snap {
+            Some(s) => s,
+            None => broker.get_account_snapshot().await.map_err(|err| {
+                format!("failed to verify live broker position for {symbol} before placing exit order: {err}")
+            })?,
+        };
         let live = snap
             .positions
             .into_iter()
@@ -858,8 +990,10 @@ impl ExitOrderManager {
             .unwrap_or(FixedDecimal::ZERO);
         if !live.is_positive() {
             let fid = fill_id.to_string();
-            let _ = state_store.update(|st| st.mark_callback_fill_processed(&fid));
-            return Ok(ExitFillOutcome::ClosingFillRecorded);
+            if let Err(err) = state_store.update(|st| st.mark_callback_fill_processed(&fid)) {
+                tracing::error!(fill_id = %fill_id, error = %err, "failed marking closed-position fill processed");
+            }
+            return Ok((ExitFillOutcome::ClosingFillRecorded, false));
         }
         let filled_qty = filled_qty_raw.min(live);
         let filled_avg_price = FixedDecimal::from_str_rounded(event.filled_avg_price.trim())
@@ -878,7 +1012,7 @@ impl ExitOrderManager {
             .unwrap_or_else(|| parse_event_asset_type(&event.asset_type, &symbol));
 
         // 3. Query live broker open orders to detect native broker bracket child legs or existing
-        //    closing SELL orders covering this filled position (ZERO duplicate sell orders!).
+        //    closing orders covering this filled position (ZERO duplicate sell orders!).
         let open_orders = broker
             .list_open_orders()
             .await
@@ -896,25 +1030,82 @@ impl ExitOrderManager {
                     && o.remaining_quantity.is_positive()
             })
             .collect();
-        let linked_child_ids: Vec<String> = matching_closing_sells
+        let clean_event_oid = event.order_id.trim();
+        let expected_ag_prefix = if clean_event_oid.is_empty() {
+            None
+        } else {
+            let clean_seg: String = clean_event_oid
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            Some(format!("exit_ag_{clean_seg}_"))
+        };
+        let expected_legacy_prefix = expected_ag_prefix
+            .as_deref()
+            .map(|p| format!("exit_{}", p.trim_start_matches("exit_ag_")));
+        let native_child_ids: Vec<String> = matching_closing_sells
             .iter()
             .filter(|o| {
-                o.parent_order_id.as_deref() == Some(event.order_id.as_str())
-                    || o.order_class.as_deref().is_some_and(|c| {
-                        c.eq_ignore_ascii_case("bracket") || c.eq_ignore_ascii_case("oco")
-                    })
+                !clean_event_oid.is_empty()
+                    && o.parent_order_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        == Some(clean_event_oid)
+            })
+            .map(|o| o.broker_order_ref.clone())
+            .collect();
+        let plan_owned_exit_ids: Vec<String> = matching_closing_sells
+            .iter()
+            .filter(|o| {
+                if clean_event_oid.is_empty() {
+                    return false;
+                }
+                if existing_plan.as_ref().is_some_and(|p| {
+                    p.exit_order_ids
+                        .iter()
+                        .any(|id| id.trim() == o.broker_order_ref.trim())
+                }) {
+                    return true;
+                }
+                let cid = o.client_order_id.trim();
+                expected_ag_prefix
+                    .as_deref()
+                    .is_some_and(|pref| cid.starts_with(pref))
+                    || expected_legacy_prefix
+                        .as_deref()
+                        .is_some_and(|pref| cid.starts_with(pref))
             })
             .map(|o| o.broker_order_ref.clone())
             .collect();
         let covered_sell_qty = covered_exit_qty_deduped(&open_orders, &symbol, expected_exit_side);
+        let has_matching_or_unparented_close = matching_closing_sells.iter().any(|o| {
+            o.parent_order_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none_or(|pid| pid == clean_event_oid)
+        });
+        let linked_covers_fill = (!native_child_ids.is_empty() || !plan_owned_exit_ids.is_empty())
+            && covered_sell_qty >= filled_qty;
 
-        if !linked_child_ids.is_empty()
-            || (event.has_active_child_legs && !matching_closing_sells.is_empty())
-            || covered_sell_qty >= filled_qty
+        if linked_covers_fill
+            || (event.has_active_child_legs
+                && (!native_child_ids.is_empty()
+                    || (has_matching_or_unparented_close && covered_sell_qty >= filled_qty)))
+            || covered_sell_qty >= live
         {
-            let is_native_bracket = !linked_child_ids.is_empty() || event.has_active_child_legs;
-            let recorded_ids: Vec<String> = if !linked_child_ids.is_empty() {
-                linked_child_ids
+            let is_native_bracket = !native_child_ids.is_empty() || event.has_active_child_legs;
+            let recorded_ids: Vec<String> = if !native_child_ids.is_empty() {
+                native_child_ids
+            } else if !plan_owned_exit_ids.is_empty() {
+                plan_owned_exit_ids
             } else {
                 matching_closing_sells
                     .iter()
@@ -964,92 +1155,122 @@ impl ExitOrderManager {
                     updated_at_utc: now,
                 },
             };
-            let _ = state_store.update(|st| {
+            if let Err(err) = state_store.update(|st| {
                 st.mark_callback_fill_processed(&fid);
                 st.record_pending_exit_plan(plan_to_save.clone());
-            });
+            }) {
+                tracing::error!(fill_id = %fill_id, error = %err, "failed persisting already-protected exit plan");
+            }
             tracing::info!(
                 symbol = %symbol,
                 entry_order_id = %event.order_id,
                 exit_order_ids = ?recorded_ids,
                 "filled entry already protected by active closing exit leg(s); skipping duplicate sell"
             );
-            return Ok(ExitFillOutcome::AlreadyProtected {
-                exit_order_ids: recorded_ids,
-            });
+            return Ok((
+                ExitFillOutcome::AlreadyProtected {
+                    exit_order_ids: recorded_ids,
+                },
+                false,
+            ));
         }
 
         // Partial-fill upsize: if a single agent-managed resting exit order is already open for
         // fewer shares/contracts than `filled_qty`, upsize it in place via `replace_order`!
-        let mut order_qty_to_place = filled_qty;
+        let uncovered_live = live
+            .checked_sub(covered_sell_qty)
+            .unwrap_or(FixedDecimal::ZERO);
+        let mut order_qty_to_place = filled_qty.min(uncovered_live);
         if matching_closing_sells.len() == 1
             && covered_sell_qty.is_positive()
             && covered_sell_qty < filled_qty
         {
             let existing_exit = matching_closing_sells[0];
-            let replace_req = crate::cycle_guards::build_replace_order_request(
-                existing_exit,
-                Some(filled_qty),
-                None,
-                None,
-                None,
-            );
-            if replace_req.quantity.is_some() {
-                if let Ok(replaced) = broker
-                    .replace_order(&existing_exit.broker_order_ref, &replace_req)
-                    .await
-                {
-                    let fid = fill_id.to_string();
-                    let new_id = replaced.broker_order_ref.clone();
-                    let next_status = if is_partial_entry {
-                        PendingExitPlanStatus::PartiallyProtected
-                    } else {
-                        PendingExitPlanStatus::ExitOrderPlaced
-                    };
-                    let _ = state_store.update(|st| {
-                        st.mark_callback_fill_processed(&fid);
-                        if let Some(ref k) = plan_key {
-                            if let Some(p) = st.pending_exit_plans.get_mut(k) {
-                                p.qty = filled_qty;
-                                p.exit_order_ids = vec![new_id.clone()];
-                                p.status = next_status;
-                                p.updated_at_utc = Utc::now().to_rfc3339();
+            let existing_cid = existing_exit.client_order_id.trim();
+            let is_agent_owned_exit = !is_gateway_owned_exit_cid(existing_cid)
+                && (existing_cid.starts_with("exit_")
+                    || existing_plan.as_ref().is_some_and(|p| {
+                        p.exit_order_ids
+                            .iter()
+                            .any(|id| id.trim() == existing_exit.broker_order_ref.trim())
+                    }))
+                && existing_exit
+                    .parent_order_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none_or(|pid| pid == clean_event_oid);
+            if is_agent_owned_exit {
+                let target_remaining = filled_qty.min(live);
+                let target_total_qty = target_remaining
+                    .checked_add(existing_exit.filled_quantity)
+                    .unwrap_or(target_remaining);
+                let replace_req = crate::cycle_guards::build_replace_order_request(
+                    existing_exit,
+                    Some(target_total_qty),
+                    None,
+                    None,
+                    None,
+                );
+                if replace_req.quantity.is_some() {
+                    if let Ok(replaced) = broker
+                        .replace_order(&existing_exit.broker_order_ref, &replace_req)
+                        .await
+                    {
+                        let fid = fill_id.to_string();
+                        let new_id = replaced.broker_order_ref.clone();
+                        let next_status = if is_partial_entry {
+                            PendingExitPlanStatus::PartiallyProtected
+                        } else {
+                            PendingExitPlanStatus::ExitOrderPlaced
+                        };
+                        if let Err(err) = state_store.update(|st| {
+                            st.mark_callback_fill_processed(&fid);
+                            if let Some(ref k) = plan_key {
+                                if let Some(p) = st.pending_exit_plans.get_mut(k) {
+                                    p.qty = filled_qty;
+                                    p.exit_order_ids = vec![new_id.clone()];
+                                    p.status = next_status;
+                                    p.updated_at_utc = Utc::now().to_rfc3339();
+                                }
                             }
+                        }) {
+                            tracing::error!(fill_id = %fill_id, error = %err, "failed persisting upsized exit plan");
                         }
-                    });
-                    return Ok(ExitFillOutcome::ExitOrderPlaced {
-                        exit_order_id: replaced.broker_order_ref,
-                        client_order_id: existing_exit.client_order_id.clone(),
-                        order_class: existing_exit
-                            .order_class
-                            .clone()
-                            .unwrap_or_else(|| "simple".to_string()),
-                        order_type: existing_exit.order_type.as_wire_str().to_string(),
-                        take_profit_price: existing_exit.limit_price.map(|d| d.to_string()),
-                        stop_loss_price: existing_exit.stop_price.map(|d| d.to_string()),
-                    });
+                        return Ok((
+                            ExitFillOutcome::ExitOrderPlaced {
+                                exit_order_id: replaced.broker_order_ref,
+                                client_order_id: existing_exit.client_order_id.clone(),
+                                order_class: existing_exit
+                                    .order_class
+                                    .clone()
+                                    .unwrap_or_else(|| "simple".to_string()),
+                                order_type: existing_exit.order_type.as_wire_str().to_string(),
+                                take_profit_price: existing_exit.limit_price.map(|d| d.to_string()),
+                                stop_loss_price: existing_exit.stop_price.map(|d| d.to_string()),
+                            },
+                            false,
+                        ));
+                    }
                 }
+                // Replace unsupported/failed on this entry's exit -> only cover uncovered delta
+                // without double-counting shares already covered by this entry's resting exit.
+                order_qty_to_place = filled_qty
+                    .checked_sub(covered_sell_qty)
+                    .unwrap_or(FixedDecimal::ZERO)
+                    .min(uncovered_live);
             }
-            // Replace unsupported/failed -> NEVER oversell by submitting full `filled_qty` on top
-            // of `covered_sell_qty`; only cover the uncovered delta!
-            order_qty_to_place = filled_qty
-                .checked_sub(covered_sell_qty)
-                .unwrap_or(FixedDecimal::ZERO);
-            if !order_qty_to_place.is_positive() {
-                let ids: Vec<String> = matching_closing_sells
-                    .iter()
-                    .map(|o| o.broker_order_ref.clone())
-                    .collect();
-                let fid = fill_id.to_string();
-                let _ = state_store.update(|st| st.mark_callback_fill_processed(&fid));
-                return Ok(ExitFillOutcome::AlreadyProtected {
-                    exit_order_ids: ids,
-                });
+        }
+        if !order_qty_to_place.is_positive() {
+            let ids: Vec<String> = matching_closing_sells
+                .iter()
+                .map(|o| o.broker_order_ref.clone())
+                .collect();
+            let fid = fill_id.to_string();
+            if let Err(err) = state_store.update(|st| st.mark_callback_fill_processed(&fid)) {
+                tracing::error!(fill_id = %fill_id, error = %err, "failed marking zero-delta fill processed");
             }
-        } else if covered_sell_qty.is_positive() && covered_sell_qty < filled_qty {
-            order_qty_to_place = filled_qty
-                .checked_sub(covered_sell_qty)
-                .unwrap_or(FixedDecimal::ZERO);
+            return Ok((ExitFillOutcome::AlreadyProtected { exit_order_ids: ids }, false));
         }
 
         // 4. Resolve target & stop prices strictly from the AI's stored `PendingExitPlan`.
@@ -1063,24 +1284,52 @@ impl ExitOrderManager {
             ),
             _ => {
                 let fid = fill_id.to_string();
-                let _ = state_store.update(|st| st.mark_callback_fill_processed(&fid));
+                if let Err(err) = state_store.update(|st| st.mark_callback_fill_processed(&fid)) {
+                    tracing::error!(fill_id = %fill_id, error = %err, "failed marking unplanned fill processed");
+                }
                 tracing::info!(
                     symbol = %symbol,
                     entry_order_id = %event.order_id,
                     "filled entry has no stored AI target exit plan; deferring to AI trader review (unprotected_holdings)"
                 );
-                return Ok(ExitFillOutcome::AwaitingAiTargetDecision);
+                return Ok((ExitFillOutcome::AwaitingAiTargetDecision, false));
             }
         };
 
         let caps = broker.fetch_active_capabilities().await;
-        let clock_opt = broker.get_market_clock().await.ok();
-        let is_extended_hours = clock_opt.as_ref().is_some_and(|c| c.is_extended_hours);
-        let market_closed = clock_opt
-            .as_ref()
-            .is_some_and(|c| !c.is_open && !c.is_extended_hours);
+        let (session_opt, market_closed, is_extended_hours) = match broker.get_market_clock().await
+        {
+            Ok(clock) => {
+                let mode = crate::permission::resolve_effective_schedule_mode(
+                    crate::permission::ScheduleMode::Hours23_5,
+                    Some(&clock),
+                );
+                let clock_dt = chrono::DateTime::parse_from_rfc3339(clock.timestamp_utc.trim())
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now());
+                let session = crate::permission::infer_us_market_session_with_mode(
+                    clock_dt,
+                    Some(&clock),
+                    mode,
+                );
+                let closed = matches!(
+                    session,
+                    MarketSession::Closed | MarketSession::MaintenanceBreak
+                );
+                (Some(session), closed, session.is_extended_hours())
+            }
+            Err(err) => {
+                tracing::warn!(
+                    symbol = %symbol,
+                    entry_order_id = %event.order_id,
+                    error = %err,
+                    "get_market_clock failed during post-fill exit; failing closed as closed session"
+                );
+                (None, true, false)
+            }
+        };
         let cid_tag = if covered_sell_qty.is_positive() {
-            format!("delta-{filled_qty}")
+            format!("delta-{order_qty_to_place}-{filled_qty}")
         } else {
             "auto".to_string()
         };
@@ -1107,9 +1356,7 @@ impl ExitOrderManager {
             rationale,
         )?;
 
-        let overnight_blocked = clock_opt
-            .as_ref()
-            .is_some_and(|c| c.session_phase.trim().eq_ignore_ascii_case("overnight"))
+        let overnight_blocked = session_opt == Some(MarketSession::Overnight)
             && broker
                 .get_asset_spec(&symbol)
                 .await
@@ -1131,8 +1378,15 @@ impl ExitOrderManager {
                 overnight_blocked,
                 "deferring post-fill automatic exit until RTH: exit order is not eligible during current session"
             );
-            return Ok(ExitFillOutcome::AwaitingAiTargetDecision);
+            return Ok((ExitFillOutcome::AwaitingAiTargetDecision, true));
         }
+
+        crate::cedar_guard::authorize_protective_exit(
+            broker.is_live(),
+            broker.is_live(),
+            &exit_intent,
+            Some(filled_avg_price),
+        )?;
 
         let submission = broker
             .submit_order(&exit_intent, Some(filled_avg_price))
@@ -1182,7 +1436,7 @@ impl ExitOrderManager {
                 client_order_id: event.client_order_id.clone(),
                 symbol: symbol.clone(),
                 asset_type,
-                side: OrderSide::Buy,
+                side: entry_side,
                 qty: filled_qty,
                 entry_price: Some(filled_avg_price),
                 take_profit_price: exit_intent.take_profit_price,
@@ -1199,10 +1453,12 @@ impl ExitOrderManager {
                 updated_at_utc: now,
             },
         };
-        let _ = state_store.update(|st| {
+        if let Err(err) = state_store.update(|st| {
             st.mark_callback_fill_processed(&fid);
             st.record_pending_exit_plan(updated_plan.clone());
-        });
+        }) {
+            tracing::error!(fill_id = %fill_id, error = %err, "failed persisting placed exit plan");
+        }
 
         let order_class_str = exit_intent
             .order_class
@@ -1222,14 +1478,17 @@ impl ExitOrderManager {
             "placed automatic resting exit order immediately upon entry fill"
         );
 
-        Ok(ExitFillOutcome::ExitOrderPlaced {
-            exit_order_id,
-            client_order_id: exit_coid,
-            order_class: order_class_str,
-            order_type: order_type_str,
-            take_profit_price: exit_intent.take_profit_price.map(|d| d.to_string()),
-            stop_loss_price: exit_intent.stop_loss_price.map(|d| d.to_string()),
-        })
+        Ok((
+            ExitFillOutcome::ExitOrderPlaced {
+                exit_order_id,
+                client_order_id: exit_coid,
+                order_class: order_class_str,
+                order_type: order_type_str,
+                take_profit_price: exit_intent.take_profit_price.map(|d| d.to_string()),
+                stop_loss_price: exit_intent.stop_loss_price.map(|d| d.to_string()),
+            },
+            false,
+        ))
     }
 
     /// Independent high-frequency post-order fill monitor pass (runs every 60s by default,
@@ -1241,10 +1500,20 @@ impl ExitOrderManager {
         state_store: &RuntimeStateStore,
         policy: &RiskPolicy,
     ) -> Result<Vec<(String, ExitFillOutcome)>, String> {
+        Self::poll_pending_exit_plans_internal(broker, state_store, policy)
+            .await
+            .map(|items| items.into_iter().map(|(id, o, _)| (id, o)).collect())
+    }
+
+    async fn poll_pending_exit_plans_internal(
+        broker: &dyn Broker,
+        state_store: &RuntimeStateStore,
+        policy: &RiskPolicy,
+    ) -> Result<Vec<(String, ExitFillOutcome, bool)>, String> {
         if !policy.auto_place_exit_orders {
             return Ok(Vec::new());
         }
-        let (state, _quarantined) = state_store.load_or_quarantine();
+        let state = load_state_logging_quarantine(state_store, "poll_pending_exit_plans");
         let awaiting: Vec<PendingExitPlan> = state
             .pending_exit_plans
             .values()
@@ -1323,8 +1592,10 @@ impl ExitOrderManager {
                         .filled_at_utc
                         .unwrap_or_else(|| Utc::now().to_rfc3339()),
                 };
-                match Self::on_entry_fill(broker, state_store, policy, &ev).await {
-                    Ok(outcome) => outcomes.push((plan.entry_order_id.clone(), outcome)),
+                match Self::on_entry_fill_internal(broker, state_store, policy, &ev).await {
+                    Ok((outcome, deferred)) => {
+                        outcomes.push((plan.entry_order_id.clone(), outcome, deferred));
+                    }
                     Err(err) => {
                         tracing::warn!(
                             entry_order_id = %plan.entry_order_id,
@@ -1336,12 +1607,14 @@ impl ExitOrderManager {
                 }
             } else if snap.is_terminal() && snap.filled_quantity.is_zero() {
                 let oid = plan.entry_order_id.clone();
-                let _ = state_store.update(|st| {
+                if let Err(err) = state_store.update(|st| {
                     if let Some(p) = st.pending_exit_plans.get_mut(&oid) {
                         p.status = PendingExitPlanStatus::Canceled;
                         p.updated_at_utc = Utc::now().to_rfc3339();
                     }
-                });
+                }) {
+                    tracing::error!(entry_order_id = %oid, error = %err, "failed persisting canceled entry exit plan");
+                }
             }
         }
         Ok(outcomes)
@@ -1366,8 +1639,34 @@ impl ExitOrderManager {
         market_session: Option<&MarketSessionContext>,
         dry_run: bool,
     ) -> ReconcileExitsOutcome {
+        Self::reconcile_unprotected_positions_scoped(
+            broker,
+            state_store,
+            policy,
+            snapshot,
+            open_orders,
+            market_session,
+            dry_run,
+            None,
+        )
+        .await
+    }
+
+    /// Scoped variant of [`reconcile_unprotected_positions`] that skips holdings outside
+    /// `managed_symbols` when `Some(...)` (an empty set skips all holdings fail-closed).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn reconcile_unprotected_positions_scoped(
+        broker: &dyn Broker,
+        state_store: &RuntimeStateStore,
+        policy: &RiskPolicy,
+        snapshot: &AccountSnapshot,
+        open_orders: &[OpenOrder],
+        market_session: Option<&MarketSessionContext>,
+        dry_run: bool,
+        managed_symbols: Option<&std::collections::HashSet<String>>,
+    ) -> ReconcileExitsOutcome {
         let mut outcome = ReconcileExitsOutcome::default();
-        let (state, _quarantined) = state_store.load_or_quarantine();
+        let state = load_state_logging_quarantine(state_store, "reconcile_unprotected_positions");
         let market_closed = market_session.is_some_and(|ms| {
             matches!(
                 ms.session,
@@ -1389,6 +1688,16 @@ impl ExitOrderManager {
             if sym.is_empty() {
                 continue;
             }
+            if let Some(managed) = managed_symbols {
+                let in_scope = managed.iter().any(|m| symbols_equal(m, &sym))
+                    || (pos.asset_type == AssetType::Option
+                        && crate::broker::alpaca::parse_occ_option_symbol_full(&sym).is_some_and(
+                            |(root, _, _, _)| managed.iter().any(|m| symbols_equal(m, &root)),
+                        ));
+                if !in_scope {
+                    continue;
+                }
+            }
             let is_short = pos.quantity.is_negative();
             let abs_qty = pos.quantity.abs().unwrap_or(FixedDecimal::ZERO);
             if !abs_qty.is_positive() {
@@ -1405,11 +1714,11 @@ impl ExitOrderManager {
                 OrderSide::Buy
             };
 
-            let _guard = EXIT_FILL_MUTEX
-                .get_or_init(|| TokioMutex::new(()))
-                .lock()
-                .await;
-            let (fresh_state, _quarantined) = state_store.load_or_quarantine();
+            let _guard = exit_fill_mutex().lock().await;
+            let fresh_state = load_state_logging_quarantine(
+                state_store,
+                "reconcile_unprotected_positions_locked",
+            );
 
             let covered_exit_qty = covered_exit_qty_deduped(open_orders, &sym, close_side);
             if crate::exit_oco_upgrade::try_upgrade_tp_only_exit_to_oco(
@@ -1454,7 +1763,7 @@ impl ExitOrderManager {
                         && !p.status.is_terminal()
                         && (p.take_profit_price.is_some() || p.stop_loss_price.is_some())
                 })
-                .max_by(|a, b| a.updated_at_utc.cmp(&b.updated_at_utc))
+                .max_by(|a, b| crate::state::cmp_rfc3339_opt(&a.updated_at_utc, &b.updated_at_utc))
                 .cloned();
 
             let pnl_pct = if pos.avg_cost.is_positive() && pos.mark_price.is_positive() {
@@ -1521,11 +1830,8 @@ impl ExitOrderManager {
             let Some(ref caps_ref) = caps else {
                 continue;
             };
-            let latest_uncovered_qty = match broker.list_open_orders().await {
-                Ok(latest_open) => {
-                    let live_cov = covered_exit_qty_deduped(&latest_open, &sym, close_side);
-                    abs_qty.checked_sub(live_cov).unwrap_or(FixedDecimal::ZERO)
-                }
+            let live_cov = match broker.list_open_orders().await {
+                Ok(latest_open) => covered_exit_qty_deduped(&latest_open, &sym, close_side),
                 Err(err) => {
                     tracing::warn!(
                         symbol = %sym,
@@ -1547,6 +1853,40 @@ impl ExitOrderManager {
                     continue;
                 }
             };
+            let live_snap = match broker.get_account_snapshot().await {
+                Ok(s) => s,
+                Err(err) => {
+                    tracing::warn!(
+                        symbol = %sym,
+                        error = %err,
+                        "reconcile_unprotected_positions failed re-checking account snapshot under fill lock; deferring fail-closed"
+                    );
+                    outcome.unprotected_holdings.push(UnprotectedHolding {
+                        symbol: sym,
+                        asset_type: pos.asset_type,
+                        quantity: pos.quantity,
+                        uncovered_quantity: uncovered_qty,
+                        avg_cost: pos.avg_cost,
+                        mark_price: pos.mark_price,
+                        unrealized_pnl_pct: pnl_pct,
+                        reason: format!(
+                            "Failed re-verifying live position under fill lock ({err}); deferred safely without overselling."
+                        ),
+                    });
+                    continue;
+                }
+            };
+            let Some(live_pos) = live_snap.positions.iter().find(|p| {
+                symbols_equal(&p.symbol, &sym)
+                    && !p.quantity.is_zero()
+                    && p.quantity.is_negative() == is_short
+            }) else {
+                continue;
+            };
+            let live_abs_qty = live_pos.quantity.abs().unwrap_or(FixedDecimal::ZERO);
+            let latest_uncovered_qty = live_abs_qty
+                .checked_sub(live_cov)
+                .unwrap_or(FixedDecimal::ZERO);
             if !latest_uncovered_qty.is_positive() {
                 continue;
             }
@@ -1562,10 +1902,10 @@ impl ExitOrderManager {
             {
                 continue;
             }
-            let entry_basis = if pos.avg_cost.is_positive() {
-                pos.avg_cost
-            } else if pos.mark_price.is_positive() {
-                pos.mark_price
+            let entry_basis = if live_pos.avg_cost.is_positive() {
+                live_pos.avg_cost
+            } else if live_pos.mark_price.is_positive() {
+                live_pos.mark_price
             } else {
                 continue;
             };
@@ -1582,7 +1922,7 @@ impl ExitOrderManager {
             );
             let Ok(exit_intent) = build_exit_order_intent_for_side(
                 &sym,
-                pos.asset_type,
+                live_pos.asset_type,
                 entry_side,
                 latest_uncovered_qty,
                 plan.take_profit_price,
@@ -1601,13 +1941,38 @@ impl ExitOrderManager {
             {
                 outcome.unprotected_holdings.push(UnprotectedHolding {
                     symbol: sym,
-                    asset_type: pos.asset_type,
-                    quantity: pos.quantity,
+                    asset_type: live_pos.asset_type,
+                    quantity: live_pos.quantity,
                     uncovered_quantity: latest_uncovered_qty,
-                    avg_cost: pos.avg_cost,
-                    mark_price: pos.mark_price,
+                    avg_cost: live_pos.avg_cost,
+                    mark_price: live_pos.mark_price,
                     unrealized_pnl_pct: pnl_pct,
                     reason: "Recovered AI exit plan deferred (extended-hours order ineligible — GTC bracket/stop resumes at RTH open). HOLD intact position rather than panic-closing in thin extended hours.".to_string(),
+                });
+                continue;
+            }
+            if let Err(err) = crate::cedar_guard::authorize_protective_exit(
+                broker.is_live(),
+                broker.is_live(),
+                &exit_intent,
+                Some(entry_basis),
+            ) {
+                tracing::warn!(
+                    symbol = %sym,
+                    error = %err,
+                    "cycle failsafe exit denied by omni-policy; surfacing to AI"
+                );
+                outcome.unprotected_holdings.push(UnprotectedHolding {
+                    symbol: sym,
+                    asset_type: live_pos.asset_type,
+                    quantity: live_pos.quantity,
+                    uncovered_quantity: latest_uncovered_qty,
+                    avg_cost: live_pos.avg_cost,
+                    mark_price: live_pos.mark_price,
+                    unrealized_pnl_pct: pnl_pct,
+                    reason: format!(
+                        "Auto-re-arming recovered exit plan denied by policy ({err}); AI trader MUST review and attach target/stop or close."
+                    ),
                 });
                 continue;
             }
@@ -1622,17 +1987,22 @@ impl ExitOrderManager {
                         "cycle failsafe re-armed missing resting exit from recovered AI plan"
                     );
                     let now = Utc::now().to_rfc3339();
-                    let plan_key = plan.entry_order_id.clone();
+                    let plan_oid = plan.entry_order_id.clone();
+                    let plan_cid = plan.client_order_id.clone();
                     let exit_id = broker_order_ref.clone();
-                    let _ = state_store.update(|st| {
-                        if let Some(p) = st.pending_exit_plans.get_mut(&plan_key) {
+                    if let Err(err) = state_store.update(|st| {
+                        let key = st.find_exit_plan_key(&plan_oid, &plan_cid);
+                        if let Some(p) = key.as_deref().and_then(|k| st.pending_exit_plans.get_mut(k))
+                        {
                             if !exit_id.is_empty() && !p.exit_order_ids.contains(&exit_id) {
                                 p.exit_order_ids.push(exit_id);
                             }
                             p.status = PendingExitPlanStatus::ExitOrderPlaced;
                             p.updated_at_utc = now;
                         }
-                    });
+                    }) {
+                        tracing::error!(symbol = %sym, error = %err, "failed persisting re-armed exit plan");
+                    }
                     outcome.auto_armed_refs.push(broker_order_ref);
                 }
                 Ok(OrderSubmission::Filled(fill)) => {
@@ -1646,11 +2016,11 @@ impl ExitOrderManager {
                     );
                     outcome.unprotected_holdings.push(UnprotectedHolding {
                         symbol: sym,
-                        asset_type: pos.asset_type,
-                        quantity: pos.quantity,
+                        asset_type: live_pos.asset_type,
+                        quantity: live_pos.quantity,
                         uncovered_quantity: latest_uncovered_qty,
-                        avg_cost: pos.avg_cost,
-                        mark_price: pos.mark_price,
+                        avg_cost: live_pos.avg_cost,
+                        mark_price: live_pos.mark_price,
                         unrealized_pnl_pct: pnl_pct,
                         reason: format!(
                             "Failed auto-re-arming recovered exit plan ({err}); AI trader MUST review and attach target/stop or close."
@@ -1663,7 +2033,9 @@ impl ExitOrderManager {
     }
 }
 
-const MAX_CALLBACK_BODY_BYTES: usize = 64 * 1024;
+pub const MAX_CALLBACK_BODY_BYTES: usize = 64 * 1024;
+const MAX_CALLBACK_CONCURRENT_CONNS: usize = 64;
+const CALLBACK_CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Shared dependencies for handling authenticated `POST /v1/callbacks/order-filled` requests
 /// in both the embedded Web UI server (`src/ui/mod.rs`) and standalone `--no-ui --callback-bind`.
@@ -1685,6 +2057,51 @@ fn json_http_response(status: StatusCode, body: Value) -> Response<Full<Bytes>> 
         .header("x-content-type-options", "nosniff")
         .body(Full::new(Bytes::from(payload)))
         .expect("static HTTP response")
+}
+
+/// Processes an already-HMAC-verified `OrderFillCallbackEvent` JSON payload (used by the embedded
+/// Web UI handler after authenticating the callback before touching broker/config construction).
+pub(crate) async fn handle_verified_order_filled_bytes(
+    body_bytes: &[u8],
+    ctx: Arc<FillCallbackHandlerContext>,
+) -> Response<Full<Bytes>> {
+    let event: OrderFillCallbackEvent = match serde_json::from_slice(body_bytes) {
+        Ok(ev) => ev,
+        Err(err) => {
+            return json_http_response(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": format!("invalid OrderFillCallbackEvent JSON: {err}") }),
+            );
+        }
+    };
+
+    match ExitOrderManager::on_entry_fill_internal(
+        ctx.broker.as_ref(),
+        &ctx.state_store,
+        &ctx.policy,
+        &event,
+    )
+    .await
+    {
+        Ok((outcome, session_deferred)) => {
+            if !session_deferred {
+                notify_priority_review_if_unprotected(
+                    ctx.priority_review_notify.as_ref(),
+                    &outcome,
+                );
+            }
+            json_http_response(StatusCode::OK, json!({ "ok": true, "outcome": outcome }))
+        }
+        Err(err) => {
+            let stored = ctx.secret_store.stored_values_for_redaction();
+            let refs: Vec<&str> = stored.iter().map(String::as_str).collect();
+            let safe = crate::dlp::redact_secrets(&err, &refs);
+            json_http_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "ok": false, "error": safe }),
+            )
+        }
+    }
 }
 
 /// Strictly authenticated HTTP handler for `POST /v1/callbacks/order-filled` (shared between
@@ -1739,33 +2156,7 @@ pub async fn handle_order_filled_http_request(
         return json_http_response(StatusCode::UNAUTHORIZED, json!({ "error": reason }));
     }
 
-    let event: OrderFillCallbackEvent = match serde_json::from_slice(&body_bytes) {
-        Ok(ev) => ev,
-        Err(err) => {
-            return json_http_response(
-                StatusCode::BAD_REQUEST,
-                json!({ "error": format!("invalid OrderFillCallbackEvent JSON: {err}") }),
-            );
-        }
-    };
-
-    match ExitOrderManager::on_entry_fill(
-        ctx.broker.as_ref(),
-        &ctx.state_store,
-        &ctx.policy,
-        &event,
-    )
-    .await
-    {
-        Ok(outcome) => {
-            notify_priority_review_if_unprotected(ctx.priority_review_notify.as_ref(), &outcome);
-            json_http_response(StatusCode::OK, json!({ "ok": true, "outcome": outcome }))
-        }
-        Err(err) => json_http_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            json!({ "ok": false, "error": err }),
-        ),
-    }
+    handle_verified_order_filled_bytes(&body_bytes, ctx).await
 }
 
 /// Spawn a lightweight standalone HTTP listener for headless `--no-ui --callback-bind` daemons,
@@ -1783,20 +2174,35 @@ pub async fn spawn_callback_listener(
         .map_err(|e| format!("failed inspecting callback listener addr: {e}"))?;
 
     let handle = tokio::spawn(async move {
+        let conn_sem = Arc::new(Semaphore::new(MAX_CALLBACK_CONCURRENT_CONNS));
         loop {
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
                 }
                 accept_res = listener.accept() => {
-                    let Ok((stream, _)) = accept_res else {
+                    let stream = match accept_res {
+                        Ok((stream, _)) => stream,
+                        Err(err) => {
+                            tracing::warn!(error = %err, "callback listener accept error");
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            continue;
+                        }
+                    };
+                    let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                        tracing::warn!(
+                            limit = MAX_CALLBACK_CONCURRENT_CONNS,
+                            "callback listener concurrent connection limit reached; dropping connection"
+                        );
+                        drop(stream);
                         continue;
                     };
                     let io = TokioIo::new(stream);
                     let handler_ctx = Arc::clone(&ctx);
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let svc = service_fn(move |req: Request<Incoming>| {
                             let c = Arc::clone(&handler_ctx);
                             async move {
@@ -1815,7 +2221,11 @@ pub async fn spawn_callback_listener(
                                 Ok::<_, std::convert::Infallible>(resp)
                             }
                         });
-                        let _ = http1::Builder::new().serve_connection(io, svc).await;
+                        let _ = tokio::time::timeout(
+                            CALLBACK_CONNECTION_TIMEOUT,
+                            http1::Builder::new().serve_connection(io, svc),
+                        )
+                        .await;
                     });
                 }
             }
@@ -1843,23 +2253,25 @@ pub fn spawn_exit_monitor_task(
         ticker.tick().await;
         loop {
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
                 }
                 _ = ticker.tick() => {
-                    match ExitOrderManager::poll_pending_exit_plans(
+                    match ExitOrderManager::poll_pending_exit_plans_internal(
                         broker.as_ref(),
                         &state_store,
                         &policy,
                     ).await {
                         Ok(outcomes) => {
-                            for (_, outcome) in &outcomes {
-                                notify_priority_review_if_unprotected(
-                                    priority_review_notify.as_ref(),
-                                    outcome,
-                                );
+                            for (_, outcome, session_deferred) in &outcomes {
+                                if !session_deferred {
+                                    notify_priority_review_if_unprotected(
+                                        priority_review_notify.as_ref(),
+                                        outcome,
+                                    );
+                                }
                             }
                         }
                         Err(err) => {
@@ -1950,7 +2362,7 @@ mod tests {
     #[test]
     fn deterministic_exit_client_order_id_respects_max_len_and_stays_idempotent() {
         let short = deterministic_exit_client_order_id("ord-1", "fill-2", 64);
-        assert_eq!(short, "exit_ord-1_fill-2");
+        assert_eq!(short, "exit_ag_ord-1_fill-2");
 
         let long_a = deterministic_exit_client_order_id(
             "very-long-broker-entry-order-id-1234567890abcdef",
@@ -1964,7 +2376,7 @@ mod tests {
         );
         assert_eq!(long_a, long_b);
         assert!(long_a.len() <= 48);
-        assert!(long_a.starts_with("exit_"));
+        assert!(long_a.starts_with("exit_ag_"));
     }
 
     #[tokio::test]

@@ -316,7 +316,8 @@ fn route_qv(
                 "symbol": sym,
                 "model": "VOS-1",
                 "action": "BUY",
-                "target_weight_pct": 0.08,
+                "target_weight_pct": 8.0,
+                "margin_of_safety_pct": 25.0,
                 "limit_price": 125.0,
                 "sector": sector,
                 "industry": industry,
@@ -607,6 +608,8 @@ fn base_config(qv_url: String, state_dir: &std::path::Path, agent_id: &str, env:
         broker: Some(BrokerKind::Alpaca),
         approval_queue_path: Some(state_dir.join("approvals.json").to_string_lossy().to_string()),
         velocity_ledger_path: Some(state_dir.join("velocity.json").to_string_lossy().to_string()),
+        kill_switch_file: Some(state_dir.join("kill_switch").to_string_lossy().to_string()),
+        turbo_revoke_file: Some(state_dir.join("turbo_revoked").to_string_lossy().to_string()),
         ..AgentConfig::default()
     }
 }
@@ -1139,6 +1142,7 @@ async fn p1_3_stage_b_batch_pro_forma_sell_smurfing_blocks_second_short() {
     let mut cfg = base_config(qv.base_url(), &dir, "ag-smurf-sell", ExecutionEnv::Live);
     // Allow protective exits + allow Stage A shorting, but Stage B DENYs SHORT orders!
     cfg.risk_overrides.allow_short = Some(true);
+    cfg.risk_overrides.require_bracket_on_entry = Some(false);
     cfg.permission_policy = Some(PermissionPolicyConfig {
         risk_reducing_policy: RiskReducingPolicy {
             auto_allow_protective_exits: true,
@@ -1903,12 +1907,28 @@ async fn p2_retry_unseen_symbol_null_spot_and_persistent_streak_auto_demote() {
         on_decide: None,
     };
     // Two separate closing sells below avg_entry_price ($450 -> $400) persist consecutive_losses=2
-    let _ = run_once_cycle(&cfg_streak, &client, &loss_broker, &sell_loss, live_opts)
+    let s_loss_1 = run_once_cycle(&cfg_streak, &client, &loss_broker, &sell_loss, live_opts)
         .await
         .unwrap();
-    let _ = run_once_cycle(&cfg_streak, &client, &loss_broker, &sell_loss, live_opts)
+    assert_eq!(
+        s_loss_1.fills_executed.len(),
+        1,
+        "loss cycle 1 must fill: rej={:?} pending={:?} verdicts={:?}",
+        s_loss_1.orders_rejected,
+        s_loss_1.orders_pending_approval,
+        s_loss_1.permission_verdicts
+    );
+    let s_loss_2 = run_once_cycle(&cfg_streak, &client, &loss_broker, &sell_loss, live_opts)
         .await
         .unwrap();
+    assert_eq!(
+        s_loss_2.fills_executed.len(),
+        1,
+        "loss cycle 2 must fill: rej={:?} pending={:?} verdicts={:?}",
+        s_loss_2.orders_rejected,
+        s_loss_2.orders_pending_approval,
+        s_loss_2.permission_verdicts
+    );
     let st_after = RuntimeStateStore::from_config(&cfg_streak).load().unwrap();
     assert_eq!(st_after.consecutive_losses, 2);
     // Cycle 3: risk-increasing BUY MUST be auto-demoted by persisted streak -> HUMAN_REVIEW!

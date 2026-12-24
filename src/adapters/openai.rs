@@ -2,7 +2,7 @@ use crate::adapters::openai_sdk::{
     execute_chat_completion_via_sdk, validate_api_key_header, validate_sdk_base_url, SdkCallError,
 };
 use crate::adapters::{
-    compact_desk_cards_for_cycle, compact_ground_truth_for_prompt, compact_open_orders_for_prompt,
+    compact_desk_cards_for_cycle, compact_ground_truth_for_cycle, compact_open_orders_for_prompt,
     daily_drawdown_prompt_banner, decision_output_contract_prompt,
     effective_buy_funds_prompt_banner, hydrated_options_prompt_banner,
     invested_capital_cap_prompt_banner, parse_adapter_decision_json,
@@ -67,6 +67,11 @@ impl OpenAiCompatibleAdapter {
             api_key: key,
             timeout,
         })
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout.max(Duration::from_millis(50));
+        self
     }
 }
 
@@ -226,7 +231,8 @@ impl DecisionAdapter for OpenAiCompatibleAdapter {
         let system_prompt = build_openai_system_prompt(ctx);
 
         let compact_cards = compact_desk_cards_for_cycle(ctx);
-        let compact_ground_truth = compact_ground_truth_for_prompt(&ctx.ground_truth);
+        let compact_ground_truth =
+            compact_ground_truth_for_cycle(&ctx.ground_truth, &ctx.desk_cards);
         let compact_open_orders = compact_open_orders_for_prompt(&ctx.open_orders);
         let effective_buy_funds = ctx.effective_buy_funds_summary();
         let invested_cap = ctx.invested_cap_state();
@@ -268,6 +274,16 @@ impl DecisionAdapter for OpenAiCompatibleAdapter {
         let user_payload = serde_json::to_string(&ordered_payload)
             .map_err(|e| AdapterError::Parse(e.to_string()))?;
 
+        for (label, text) in [("system prompt", &system_prompt), ("user payload", &user_payload)] {
+            let report = crate::dlp::scan_text(text, crate::dlp::DlpScanMode::ConfigFile);
+            if !report.passed {
+                return Err(AdapterError::Configuration(format!(
+                    "pre-flight DLP scan blocked OpenAI-compatible {label} ({} secret violation(s))",
+                    report.violations.len()
+                )));
+            }
+        }
+
         let mut req_body = ChatCompletionRequest {
             model: self.model.clone(),
             temperature: if is_reasoning_model(&self.model) {
@@ -288,6 +304,7 @@ impl DecisionAdapter for OpenAiCompatibleAdapter {
             ],
         };
 
+        let deadline = tokio::time::Instant::now() + self.timeout;
         let req_val =
             serde_json::to_value(&req_body).map_err(|e| AdapterError::Parse(e.to_string()))?;
         let resp_val = match execute_chat_completion_via_sdk(
@@ -307,6 +324,11 @@ impl DecisionAdapter for OpenAiCompatibleAdapter {
                             || text_lower.contains("json_object")))
                         || (req_body.temperature.is_some() && text_lower.contains("temperature")))
                 {
+                    let remaining =
+                        deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        return Err(map_sdk_call_error(SdkCallError::Timeout, self.timeout));
+                    }
                     // Preserve compatibility with gateways that reject `response_format` or `temperature`.
                     if text_lower.contains("response_format") || text_lower.contains("json_object")
                     {
@@ -320,7 +342,7 @@ impl DecisionAdapter for OpenAiCompatibleAdapter {
                     execute_chat_completion_via_sdk(
                         &self.base_url,
                         &self.api_key,
-                        self.timeout,
+                        remaining,
                         &retry_val,
                     )
                     .await

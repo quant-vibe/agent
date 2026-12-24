@@ -2290,6 +2290,8 @@ async fn live_approval_queue_resolves_live_policy_and_enforces_inverse_etf_only(
         ..Default::default()
     };
     cfg.execution_env = ExecutionEnv::Live;
+    cfg.alpaca_paper = false;
+    cfg.confirm_live_trading = true;
 
     // 1. Synced config snapshot in ExecutionEnv::Live MUST reflect live `0.25` & `InverseEtfOnly`.
     let synced = build_synced_config_snapshot(&cfg, false, false, false, None);

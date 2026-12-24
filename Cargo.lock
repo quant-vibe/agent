@@ -81,7 +81,7 @@ dependencies = [
 [[package]]
 name = "alpaca-markets"
 version = "0.2.0"
-source = "git+https://github.com/quant-vibe/alpaca.git?tag=v0.2.0#b11294a18adfcca7e907a58d3c2bce97184314cf"
+source = "git+https://github.com/quant-vibe/alpaca.git?rev=b3b916b7c5b475c4c5bf45185fbeed34d9397b96#b3b916b7c5b475c4c5bf45185fbeed34d9397b96"
 dependencies = [
  "chrono",
  "percent-encoding",
@@ -90,6 +90,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -2937,7 +2938,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

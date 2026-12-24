@@ -1,6 +1,6 @@
 use crate::broker::{
     AssetSpec, Broker, BrokerError, BrokerFill, DailyOrderStats, LiveQuote, MarketClock, OpenOrder,
-    OrderStatusSnapshot, OrderSubmission,
+    OrderStatusSnapshot, OrderSubmission, ReplaceOrderRequest,
 };
 use crate::config::ExecutionEnv;
 use crate::decimal::FixedDecimal;
@@ -16,8 +16,8 @@ use alpaca_markets::{
     AlpacaClientConfig, AlpacaCredentials, AlpacaEnvironment, AlpacaError, Asset, AssetClass,
     CreateOrderRequest, ListFillActivitiesParams, ListOrdersParams, Order,
     OrderClass as WireOrderClass, OrderSide as WireOrderSide, OrderType as WireOrderType,
-    PositionIntent as WirePositionIntent, QueryOrderStatus, StopLossSpec, TakeProfitSpec,
-    TimeInForce,
+    PositionIntent as WirePositionIntent, QueryOrderStatus,
+    ReplaceOrderRequest as WireReplaceOrderRequest, StopLossSpec, TakeProfitSpec, TimeInForce,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -424,11 +424,18 @@ impl AlpacaBroker {
         after: Option<&str>,
         nested: bool,
     ) -> Result<Vec<Order>, BrokerError> {
-        let after_dt: Option<DateTime<Utc>> = after
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|dt| dt.with_timezone(&Utc));
+        let after_dt: Option<DateTime<Utc>> = match after.map(str::trim).filter(|s| !s.is_empty()) {
+            None => None,
+            Some(s) => Some(
+                DateTime::parse_from_rfc3339(s)
+                    .map_err(|e| {
+                        BrokerError::OrderRejected(format!(
+                            "invalid RFC 3339 `after` timestamp `{s}`: {e}"
+                        ))
+                    })?
+                    .with_timezone(&Utc),
+            ),
+        };
 
         let mut all = Vec::new();
         let mut seen_ids: HashSet<String> = HashSet::new();
@@ -606,6 +613,9 @@ pub fn is_agent_owned_client_order_id(client_order_id: &str, agent_prefix: &str)
         return false;
     }
     if cid.starts_with(agent_prefix) {
+        return true;
+    }
+    if cid.starts_with("exit_") && !crate::exit_manager::is_gateway_owned_exit_cid(cid) {
         return true;
     }
     if let Some(after_qv) = cid.strip_prefix("qv-") {
@@ -799,7 +809,7 @@ pub(crate) fn asset_type_from_class(asset_class: Option<&AssetClass>) -> AssetTy
 pub(crate) fn parse_alpaca_side(side: &str) -> Option<OrderSide> {
     match side.trim().to_ascii_lowercase().as_str() {
         "buy" => Some(OrderSide::Buy),
-        "sell" => Some(OrderSide::Sell),
+        "sell" | "sell_short" | "sell_short_exempt" => Some(OrderSide::Sell),
         _ => None,
     }
 }
@@ -809,7 +819,7 @@ pub(crate) fn parse_alpaca_order_type(order_type: &str) -> OrderType {
         "limit" => OrderType::Limit,
         "stop_limit" => OrderType::StopLimit,
         "market" => OrderType::Market,
-        "stop" => OrderType::Stop,
+        "stop" | "trailing_stop" => OrderType::Stop,
         _ => OrderType::Limit,
     }
 }
@@ -830,6 +840,27 @@ fn parse_wire_time_in_force(raw: &str) -> Result<TimeInForce, BrokerError> {
 
 pub(crate) fn format_opt_dt(dt: Option<DateTime<Utc>>) -> Option<String> {
     dt.map(|t| t.to_rfc3339())
+}
+
+fn alpaca_order_to_status_snapshot(o: Order) -> Result<OrderStatusSnapshot, BrokerError> {
+    let quantity = parse_optional_positive_decimal("order.qty", o.qty.as_deref())?
+        .unwrap_or(FixedDecimal::ZERO);
+    let filled_quantity =
+        parse_alpaca_decimal("order.filled_qty", o.filled_qty.as_deref().unwrap_or(""))?;
+    let filled_avg_price = parse_optional_positive_decimal(
+        "order.filled_avg_price",
+        o.filled_avg_price.as_deref(),
+    )?;
+    Ok(OrderStatusSnapshot {
+        broker_order_ref: o.id,
+        client_order_id: o.client_order_id,
+        symbol: canonicalize_symbol(&o.symbol),
+        status: o.status,
+        quantity,
+        filled_quantity,
+        filled_avg_price,
+        filled_at_utc: format_opt_dt(o.filled_at),
+    })
 }
 
 fn resolve_option_metadata(
@@ -1090,29 +1121,70 @@ impl Broker for AlpacaBroker {
             .map_err(map_alpaca_error)
     }
 
+    async fn replace_order(
+        &self,
+        broker_order_ref: &str,
+        req: &ReplaceOrderRequest,
+    ) -> Result<OrderStatusSnapshot, BrokerError> {
+        let clean = broker_order_ref.trim();
+        if clean.is_empty() {
+            return Err(BrokerError::OrderRejected(
+                "Alpaca replace_order requires a non-empty broker_order_ref".into(),
+            ));
+        }
+        if let (Some(lim), Some(sl_lim)) = (req.limit_price, req.stop_limit_price) {
+            if lim != sl_lim {
+                return Err(BrokerError::OrderRejected(
+                    "Alpaca replace_order cannot specify both limit_price and a distinct stop_limit_price".into(),
+                ));
+            }
+        }
+        let time_in_force = match req
+            .time_in_force
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None => None,
+            Some(raw) => Some(parse_wire_time_in_force(raw)?),
+        };
+        let client_order_id = req
+            .client_order_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(ref cid) = client_order_id {
+            if cid.len() > 48 {
+                return Err(BrokerError::OrderRejected(format!(
+                    "Alpaca replace_order client_order_id length {} exceeds 48-character wire limit",
+                    cid.len()
+                )));
+            }
+        }
+        let effective_limit = req.limit_price.or(req.stop_limit_price);
+        let wire_req = WireReplaceOrderRequest {
+            qty: req.quantity.map(|d| d.to_string()),
+            time_in_force,
+            limit_price: effective_limit.map(|d| d.to_string()),
+            stop_price: req.stop_price.map(|d| d.to_string()),
+            trail: req.trail.map(|d| d.to_string()),
+            client_order_id,
+        };
+        let replaced = self
+            .client
+            .replace_order(clean, &wire_req)
+            .await
+            .map_err(map_alpaca_error)?;
+        alpaca_order_to_status_snapshot(replaced)
+    }
+
     async fn get_order_status(
         &self,
         broker_order_ref: &str,
     ) -> Result<OrderStatusSnapshot, BrokerError> {
         let o = self.get_order(broker_order_ref).await?;
-        let quantity = parse_optional_positive_decimal("order.qty", o.qty.as_deref())?
-            .unwrap_or(FixedDecimal::ZERO);
-        let filled_quantity =
-            parse_alpaca_decimal("order.filled_qty", o.filled_qty.as_deref().unwrap_or(""))?;
-        let filled_avg_price = parse_optional_positive_decimal(
-            "order.filled_avg_price",
-            o.filled_avg_price.as_deref(),
-        )?;
-        Ok(OrderStatusSnapshot {
-            broker_order_ref: o.id,
-            client_order_id: o.client_order_id,
-            symbol: canonicalize_symbol(&o.symbol),
-            status: o.status,
-            quantity,
-            filled_quantity,
-            filled_avg_price,
-            filled_at_utc: format_opt_dt(o.filled_at),
-        })
+        alpaca_order_to_status_snapshot(o)
     }
 
     async fn get_market_clock(&self) -> Result<MarketClock, BrokerError> {

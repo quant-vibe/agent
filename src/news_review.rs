@@ -157,12 +157,28 @@ pub(crate) struct Scope {
 mod relationships;
 
 impl Scope {
+    #[cfg(test)]
     pub(crate) fn new(
         cfg: &AgentConfig,
         watched: &[String],
         account: &AccountSnapshot,
         mode: ScheduleMode,
         extended: bool,
+    ) -> Option<Self> {
+        let require_bracket = cfg
+            .risk_overrides
+            .require_bracket_on_entry
+            .unwrap_or_else(|| crate::risk::RiskPolicy::default().require_bracket_on_entry);
+        Self::new_with_bracket(cfg, watched, account, mode, extended, require_bracket)
+    }
+
+    pub(crate) fn new_with_bracket(
+        cfg: &AgentConfig,
+        watched: &[String],
+        account: &AccountSnapshot,
+        mode: ScheduleMode,
+        extended: bool,
+        require_bracket_on_entry: bool,
     ) -> Option<Self> {
         if cfg.news_review_poll_seconds == 0
             || matches!(
@@ -208,7 +224,7 @@ impl Scope {
             material_only: cfg.news_review_material_only,
             direct_min_score,
             cooldown,
-            require_bracket_on_entry: cfg.risk_overrides.require_bracket_on_entry.unwrap_or(false),
+            require_bracket_on_entry,
             terms: cfg
                 .news_review_terms
                 .iter()
@@ -267,8 +283,8 @@ impl Scope {
         let direct_score_hit = if strict_gating && direct && !direct_single_stock {
             // Routine commentary tagging broad ETFs (SPY/QQQ/SOXL/etc.) must clear a higher
             // disturbance bar unless it carries an explicit issuer or macro event.
-            item.disturbance_score
-                .is_some_and(|s| s >= BROAD_ETF_DIRECT_MIN_SCORE)
+            let threshold = self.direct_min_score.max(BROAD_ETF_DIRECT_MIN_SCORE);
+            item.disturbance_score.is_some_and(|s| s >= threshold)
         } else {
             direct
                 && item
@@ -392,7 +408,8 @@ fn macro_event(title: &str) -> bool {
 #[derive(Default)]
 pub(crate) struct Watcher {
     health: crate::review_log::Health,
-    seen: HashMap<String, DateTime<Utc>>,
+    seen: HashMap<String, (DateTime<Utc>, u64)>,
+    seen_seq: u64,
     last_trigger: Option<DateTime<Utc>>,
 }
 
@@ -401,6 +418,26 @@ impl Watcher {
         store
             .load()
             .is_ok_and(|current| !current.paused && current.updated_at_utc == revision)
+    }
+
+    fn insert_seen(&mut self, key: String, now: DateTime<Utc>) {
+        if !self.seen.contains_key(&key) {
+            while self.seen.len() >= MAX_SEEN {
+                let Some(oldest) = self
+                    .seen
+                    .iter()
+                    .min_by(|(ka, (ta, sa)), (kb, (tb, sb))| {
+                        ta.cmp(tb).then_with(|| sa.cmp(sb)).then_with(|| ka.cmp(kb))
+                    })
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                self.seen.remove(&oldest);
+            }
+        }
+        self.seen_seq = self.seen_seq.wrapping_add(1);
+        self.seen.insert(key, (now, self.seen_seq));
     }
 
     fn select(
@@ -418,7 +455,7 @@ impl Watcher {
         if !scope.active(now) || self.last_trigger.is_some_and(|t| now - t < scope.cooldown) {
             return Some(vec![]);
         }
-        self.seen.retain(|_, ts| now - *ts <= FRESHNESS);
+        self.seen.retain(|_, (ts, _)| now - *ts <= FRESHNESS);
         let mut choices: Vec<_> = items
             .iter()
             .take(FEED_LIMIT)
@@ -444,17 +481,16 @@ impl Watcher {
                     names.dedup();
                     (!names.is_empty()).then(|| format!("event/{category}/{}", names.join(",")))
                 });
-            if self.seen.len() >= MAX_SEEN
-                || self.seen.contains_key(&key)
+            if self.seen.contains_key(&key)
                 || topic.as_ref().is_some_and(|k| self.seen.contains_key(k))
                 || !scope.relevant_at(&item, &key, now)
             {
                 continue;
             }
             if let Some(topic) = topic {
-                self.seen.insert(topic, now);
+                self.insert_seen(topic, now);
             }
-            self.seen.insert(key, now);
+            self.insert_seen(key, now);
             batch.push(item);
             if batch.len() >= MAX_BATCH {
                 break;
@@ -495,7 +531,7 @@ impl Watcher {
                 self.health.record("news", "outside_session", 0);
                 continue;
             }
-            if self.last_trigger.is_some_and(|t| now - t < COOLDOWN) {
+            if self.last_trigger.is_some_and(|t| now - t < scope.cooldown) {
                 self.health.record("news", "cooldown", 0);
                 continue;
             }
@@ -1005,5 +1041,52 @@ mod tests {
             "must maintain 100% recall on all material catalysts (got {imp_catalyst_hits}/{})",
             catalysts.len()
         );
+    }
+
+    #[test]
+    fn scope_defaults_bracket_true_broad_etf_never_lowers_and_seen_evicts_oldest() {
+        let mut cfg = AgentConfig {
+            adapter: AdapterKind::AgentAcp,
+            news_review_poll_seconds: 30,
+            news_review_material_only: true,
+            news_review_min_score: Some(0.85),
+            ..AgentConfig::default()
+        };
+        cfg.risk_overrides.require_bracket_on_entry = None;
+        let s = Scope::new(&cfg, &["SPY".into()], &AccountSnapshot::default(), ScheduleMode::Legacy16h, true).unwrap();
+        assert!(s.require_bracket_on_entry, "omitted require_bracket_on_entry must default to RiskPolicy::default().require_bracket_on_entry (true)");
+
+        // Extended hours non-catalyst on unwatched/non-held SPY suppressed because bracket is true
+        let ah = time("2026-12-21T21:30:00Z");
+        let mut h_spy = story("SPY reports earnings update", "SPY");
+        h_spy["published_at_utc"] = json!((ah - chrono::Duration::minutes(1)).to_rfc3339());
+        h_spy["disturbance_score"] = json!(0.90);
+        let mut w = Watcher::default();
+        assert!(w.select(&s, &feed(vec![h_spy]), ah).unwrap().is_empty());
+
+        // RTH broad ETF score 0.80 is below direct_min_score 0.85 (must not be lowered to 0.75)
+        let rth = time("2026-12-21T15:00:00Z");
+        let mut h_80 = story("SPY midday commentary", "SPY");
+        h_80["published_at_utc"] = json!((rth - chrono::Duration::minutes(1)).to_rfc3339());
+        h_80["disturbance_score"] = json!(0.80);
+        assert!(w.select(&s, &feed(vec![h_80]), rth).unwrap().is_empty());
+        let mut h_86 = story("SPY sharp afternoon rally", "SPY");
+        h_86["published_at_utc"] = json!((rth - chrono::Duration::minutes(1)).to_rfc3339());
+        h_86["disturbance_score"] = json!(0.86);
+        assert_eq!(w.select(&s, &feed(vec![h_86]), rth).unwrap().len(), 1);
+
+        // Filling seen to MAX_SEEN evicts oldest entry instead of dropping new breaking catalysts
+        let mut w_full = Watcher::default();
+        for i in 0..MAX_SEEN {
+            w_full.insert_seen(format!("old-{i}"), rth - chrono::Duration::seconds((MAX_SEEN - i) as i64));
+        }
+        assert_eq!(w_full.seen.len(), MAX_SEEN);
+        let mut h_new = story("Emergency rate cut announced as VIX surges", "OTHER");
+        h_new["published_at_utc"] = json!((rth - chrono::Duration::seconds(5)).to_rfc3339());
+        h_new["disturbance_score"] = json!(0.92);
+        let picked = w_full.select(&s, &feed(vec![h_new]), rth).unwrap();
+        assert_eq!(picked.len(), 1);
+        assert!(w_full.seen.len() <= MAX_SEEN);
+        assert!(!w_full.seen.contains_key("old-0"));
     }
 }

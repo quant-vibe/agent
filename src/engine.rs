@@ -37,7 +37,7 @@ use crate::cycle_guards::{
 use crate::permission::{
     build_order_permission_input, build_permission_prompt_summary, build_sector_by_symbol,
     clamp_retry_conviction, compute_sliding_window_totals, evaluate_permission,
-    extract_market_regime_and_vix, extract_symbol_sector_industry,
+    extract_symbol_sector_industry,
     infer_us_market_session_with_mode, ledger_required_for_effect,
     resolve_effective_schedule_mode, velocity_ledger_enforced, MarketSession,
     PermissionFeedback, PermissionInputContext, PermissionOutcome, PermissionRiskEffect,
@@ -454,9 +454,14 @@ fn collect_telemetry_extra_secrets() -> Vec<String> {
         "APCA_API_KEY_ID",
         "APCA_API_SECRET_KEY",
         "OPENAI_API_KEY",
+        "AGENT_AI_API_KEY",
         "AGENT_SWARM_TOKEN",
+        "QUANTVIBE_API_KEY",
+        "TRADE_GATEWAY_TOKEN",
+        "QUANTVIBE_TRADE_GATEWAY_TOKEN",
         "TRADE_GATEWAY_AUTH_TOKEN",
         "QUANT_GATEWAY_AUTH_TOKEN",
+        "AGENT_ROOM_API_KEY",
     ] {
         if let Ok(val) = std::env::var(env_key) {
             let trimmed = val.trim();
@@ -670,29 +675,45 @@ pub fn clamp_remote_risk_profile_with_env(
     TemplateRiskProfile {
         allow_options: remote.allow_options && baseline.allow_options,
         allow_short: remote.allow_short && baseline.allow_short,
-        max_single_position_pct: remote
-            .max_single_position_pct
-            .min(baseline.max_single_position_pct),
-        max_options_allocation_pct: remote
-            .max_options_allocation_pct
-            .min(baseline.max_options_allocation_pct),
-        max_single_option_position_pct: match (
-            remote.max_single_option_position_pct,
-            baseline.max_single_option_position_pct,
-        ) {
-            (Some(r), Some(b)) => Some(r.min(b)),
-            (Some(r), None) => Some(r),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
+        max_single_position_pct: if remote.max_single_position_pct.is_finite()
+            && (0.0..=1.0).contains(&remote.max_single_position_pct)
+        {
+            remote
+                .max_single_position_pct
+                .min(baseline.max_single_position_pct)
+        } else {
+            baseline.max_single_position_pct
         },
-        max_daily_drawdown_pct: match (
-            remote.max_daily_drawdown_pct,
-            baseline.max_daily_drawdown_pct,
-        ) {
-            (Some(r), Some(b)) => Some(r.min(b)),
-            (Some(r), None) => Some(r),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
+        max_options_allocation_pct: if remote.max_options_allocation_pct.is_finite()
+            && (0.0..=1.0).contains(&remote.max_options_allocation_pct)
+        {
+            remote
+                .max_options_allocation_pct
+                .min(baseline.max_options_allocation_pct)
+        } else {
+            baseline.max_options_allocation_pct
+        },
+        max_single_option_position_pct: {
+            let valid_r = remote
+                .max_single_option_position_pct
+                .filter(|v| v.is_finite() && (0.0..=1.0).contains(v));
+            match (valid_r, baseline.max_single_option_position_pct) {
+                (Some(r), Some(b)) => Some(r.min(b)),
+                (Some(r), None) => Some(r),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            }
+        },
+        max_daily_drawdown_pct: {
+            let valid_r = remote
+                .max_daily_drawdown_pct
+                .filter(|v| v.is_finite() && (0.001..=1.0).contains(v));
+            match (valid_r, baseline.max_daily_drawdown_pct) {
+                (Some(r), Some(b)) => Some(r.min(b)),
+                (Some(r), None) => Some(r),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            }
         },
         same_session_reentry_cooldown_mins: match (
             remote.same_session_reentry_cooldown_mins,
@@ -1156,45 +1177,38 @@ pub async fn resolve_template(
                             violations = dlp_check.violations.len(),
                             "remote template failed local DLP/prompt-injection scan; rejecting remote template"
                         );
-                    } else if let Ok(mut parsed) = parse_template_markdown(&prompt_md) {
-                        if !remote_version.is_empty() {
-                            parsed.version = remote_version;
-                        }
-                        parsed.content_sha256 = computed_sha;
-                        parsed.risk_profile = clamp_remote_risk_profile_with_env(
-                            &parsed.risk_profile,
-                            &baseline_risk,
-                            config.execution_env == ExecutionEnv::Live,
-                        );
-                        return Ok(compose_effective_template(parsed, config));
                     } else {
-                        return Ok(compose_effective_template(
-                            ParsedTemplate {
-                                slug: if remote.slug.is_empty() {
-                                    normalized_slug
+                        match parse_template_markdown(&prompt_md) {
+                            Ok(mut parsed) => {
+                                let parsed_slug =
+                                    AgentConfig::normalize_template_slug(&parsed.slug);
+                                if parsed_slug != normalized_slug {
+                                    tracing::warn!(
+                                        expected_slug = %normalized_slug,
+                                        parsed_slug = %parsed_slug,
+                                        "remote template frontmatter slug mismatch; rejecting remote template"
+                                    );
                                 } else {
-                                    remote.slug
-                                },
-                                name: remote.name,
-                                summary: remote.summary,
-                                category: remote.category,
-                                version: if remote_version.is_empty() {
-                                    "1.0.0".to_string()
-                                } else {
-                                    remote_version
-                                },
-                                recommended_adapter: AdapterKind::parse(&remote.recommended_adapter)
-                                    .unwrap_or(config.adapter),
-                                risk_profile: baseline_risk,
-                                required_mcp_tools: bundled
-                                    .map(|b| b.required_mcp_tools)
-                                    .unwrap_or_default(),
-                                body_markdown: prompt_md.clone(),
-                                raw_markdown: prompt_md,
-                                content_sha256: computed_sha,
-                            },
-                            config,
-                        ));
+                                    if !remote_version.is_empty() {
+                                        parsed.version = remote_version;
+                                    }
+                                    parsed.content_sha256 = computed_sha;
+                                    parsed.risk_profile = clamp_remote_risk_profile_with_env(
+                                        &parsed.risk_profile,
+                                        &baseline_risk,
+                                        config.execution_env == ExecutionEnv::Live,
+                                    );
+                                    return Ok(compose_effective_template(parsed, config));
+                                }
+                            }
+                            Err(parse_err) => {
+                                tracing::warn!(
+                                    slug = %normalized_slug,
+                                    error = %parse_err,
+                                    "remote template markdown failed frontmatter validation; rejecting remote template"
+                                );
+                            }
+                        }
                     }
                 }
             } else {
@@ -1344,6 +1358,11 @@ pub(crate) fn is_platform_unreachable(err: &QuantVibeClientError) -> bool {
     )
 }
 
+fn clamp_quote_age_secs(secs: u64) -> i64 {
+    let max_chrono = chrono::TimeDelta::MAX.num_seconds();
+    i64::try_from(secs).unwrap_or(i64::MAX).min(max_chrono)
+}
+
 pub(crate) fn quote_needs_broker_refresh(
     q: &Value,
     now_utc: chrono::DateTime<Utc>,
@@ -1362,6 +1381,7 @@ pub(crate) fn quote_needs_broker_refresh(
         .get("as_of_utc")
         .or_else(|| q.get("timestamp_utc"))
         .or_else(|| q.get("event_timestamp_utc"))
+        .or_else(|| q.get("quote_timestamp_utc"))
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
@@ -1379,9 +1399,13 @@ fn quote_time_is_fresh(raw: &str, now: DateTime<Utc>, max_age_secs: i64) -> bool
 }
 
 fn quote_missing_two_sided_book(q: &Value) -> bool {
-    let has_bid = quote_decimal_field(q, &["bid", "bid_price"]).is_some_and(|p| p.is_positive());
-    let has_ask = quote_decimal_field(q, &["ask", "ask_price"]).is_some_and(|p| p.is_positive());
-    !(has_bid && has_ask)
+    match (
+        quote_decimal_field(q, &["bid", "bid_price"]).filter(|p| p.is_positive()),
+        quote_decimal_field(q, &["ask", "ask_price"]).filter(|p| p.is_positive()),
+    ) {
+        (Some(bid), Some(ask)) => ask < bid,
+        _ => true,
+    }
 }
 
 fn broker_quote_is_two_sided(lq: &LiveQuote) -> bool {
@@ -1587,6 +1611,16 @@ async fn hydrate_from_broker_quotes(
         return;
     }
     let Ok(broker_quotes) = broker.get_latest_quotes(&needs_refresh).await else {
+        if sync_existing_gt_spot {
+            sync_ground_truth_spots_from_quotes(
+                quotes,
+                ground_truth,
+                &hydrated_occ_syms,
+                now_utc,
+                max_quote_age_secs,
+                None,
+            );
+        }
         return;
     };
     // A quote produced during the request is valid at receipt.
@@ -1644,10 +1678,13 @@ fn apply_broker_quotes(
             timestamp_utc: existing
                 .get("as_of_utc")
                 .or_else(|| existing.get("timestamp_utc"))
+                .or_else(|| existing.get("event_timestamp_utc"))
+                .or_else(|| existing.get("quote_timestamp_utc"))
                 .and_then(Value::as_str)
                 .map(ToString::to_string),
         };
         let mut backfill_book_only = false;
+        let mut backfill_ts: Option<String> = None;
         let replace_quote = match quotes.get(&sym) {
             None => true,
             Some(existing) if quote_needs_broker_refresh(existing, now_utc, max_quote_age_secs) => {
@@ -1661,17 +1698,32 @@ fn apply_broker_quotes(
                     true
                 } else {
                     let ex_lq = existing_live_quote(existing);
-                    should_prefer_broker_quote(Some(&ex_lq), &lq)
+                    should_prefer_broker_quote_at(Some(&ex_lq), &lq, Some(now_utc))
                 }
             }
             Some(existing)
                 if quote_missing_two_sided_book(existing) && broker_quote_is_two_sided(&lq) =>
             {
                 let ex_lq = existing_live_quote(existing);
-                if should_prefer_broker_quote(Some(&ex_lq), &lq) {
+                if should_prefer_broker_quote_at(Some(&ex_lq), &lq, Some(now_utc)) {
                     true
                 } else {
-                    backfill_book_only = true;
+                    let ex_dt = ex_lq
+                        .timestamp_utc
+                        .as_deref()
+                        .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
+                        .map(|d| d.with_timezone(&Utc));
+                    let cand_dt = DateTime::parse_from_rfc3339(&as_of)
+                        .ok()
+                        .map(|d| d.with_timezone(&Utc));
+                    if let (Some(et), Some(ct)) = (ex_dt, cand_dt) {
+                        if (et - ct).num_seconds().abs() <= 60 {
+                            backfill_book_only = true;
+                            if ct < et {
+                                backfill_ts = Some(as_of.clone());
+                            }
+                        }
+                    }
                     false
                 }
             }
@@ -1700,6 +1752,18 @@ fn apply_broker_quotes(
                 obj.insert("bid_price".into(), serde_json::json!(b));
                 obj.insert("ask".into(), serde_json::json!(a));
                 obj.insert("ask_price".into(), serde_json::json!(a));
+                if let Some(older_ts) = backfill_ts {
+                    obj.insert("as_of_utc".into(), Value::String(older_ts.clone()));
+                    if obj.contains_key("timestamp_utc") {
+                        obj.insert("timestamp_utc".into(), Value::String(older_ts.clone()));
+                    }
+                    if obj.contains_key("event_timestamp_utc") {
+                        obj.insert("event_timestamp_utc".into(), Value::String(older_ts.clone()));
+                    }
+                    if obj.contains_key("quote_timestamp_utc") {
+                        obj.insert("quote_timestamp_utc".into(), Value::String(older_ts));
+                    }
+                }
             }
         }
         if !hydrated_occ_syms.contains(&sym) {
@@ -1826,7 +1890,16 @@ pub(crate) async fn run_cycle_with_events(
         broker.is_live(),
     );
     let state_store = RuntimeStateStore::from_config(config);
-    let (mut runtime_state, quarantined_state_path) = state_store.load_or_quarantine();
+    let (mut runtime_state, quarantined_state_path) = state_store
+        .load_or_quarantine_strict()
+        .map_err(|err| {
+            tracing::error!(
+                path = %state_store.path().display(),
+                error = %err,
+                "transient/permission I/O error loading runtime state; aborting cycle to avoid overwriting persisted state with defaults"
+            );
+            EngineError::Io(err)
+        })?;
     let state_corrupt = quarantined_state_path.is_some() && velocity_enforced;
     if let Some(ref qpath) = quarantined_state_path {
         tracing::error!(
@@ -1876,14 +1949,27 @@ pub(crate) async fn run_cycle_with_events(
             symbols.push(canon);
         }
     }
-    // P1-8: When `manage_only_configured_symbols` is enabled and symbols are configured,
-    // do NOT auto-import user's manual holdings / foreign open orders into the agent's universe.
-    let restrict_universe = config.manage_only_configured_symbols && !symbols.is_empty();
+    // P1-8: When `manage_only_configured_symbols` is enabled, fail closed even if `symbols` is
+    // empty — do NOT auto-import user's manual holdings / foreign open orders or benchmark into the
+    // agent's universe.
+    let restrict_universe = config.manage_only_configured_symbols;
     let managed_set: Option<BTreeSet<String>> = if restrict_universe {
         Some(symbols.iter().cloned().collect())
     } else {
         None
     };
+
+    let effective_now_override = resolve_cycle_now_override(opts);
+    let pre_now_utc = effective_now_override.unwrap_or_else(Utc::now);
+    let schedule_mode = config.effective_schedule_mode();
+    let effective_clock_mode = resolve_effective_schedule_mode(schedule_mode, Some(&market_clock));
+    let active_session =
+        infer_us_market_session_with_mode(pre_now_utc, Some(&market_clock), effective_clock_mode);
+    let skip_non_tradeable_llm = should_skip_non_tradeable_session_llm(
+        active_session,
+        risk_policy.allow_extended_hours,
+        risk_policy.allow_off_hours_paper_orders,
+    );
 
     if !restrict_universe {
         for pos in &pre_snapshot.positions {
@@ -1918,13 +2004,15 @@ pub(crate) async fn run_cycle_with_events(
                     Utc::now().to_rfc3339(),
                 );
                 runtime_state.cached_watchlist_pool = Some(cached.clone());
-                if let Err(cache_err) = state_store.update(|st| {
-                    st.cached_watchlist_pool = Some(cached);
-                }) {
-                    tracing::debug!(
-                        error = %cache_err,
-                        "failed to persist cached watchlist & strategy pool to runtime state"
-                    );
+                if state_writable {
+                    if let Err(cache_err) = state_store.update(|st| {
+                        st.cached_watchlist_pool = Some(cached);
+                    }) {
+                        tracing::debug!(
+                            error = %cache_err,
+                            "failed to persist cached watchlist & strategy pool to runtime state"
+                        );
+                    }
                 }
 
                 focus_categories = wl_focus.focus_categories;
@@ -2027,7 +2115,7 @@ pub(crate) async fn run_cycle_with_events(
         }
     }
 
-    if config.symbols.is_empty() && !restrict_universe {
+    if config.symbols.is_empty() && !restrict_universe && !skip_non_tradeable_llm {
         let discovery_cap = (symbols.len() + 20).clamp(25, 35);
         let mut discovered_count = 0usize;
         if platform_enabled && !platform_unreachable {
@@ -2114,13 +2202,17 @@ pub(crate) async fn run_cycle_with_events(
             }
         }
     }
-    if template.slug.contains("value") && config.symbols.is_empty() && !restrict_universe {
+    if template.slug.contains("value")
+        && config.symbols.is_empty()
+        && !restrict_universe
+        && !skip_non_tradeable_llm
+    {
         let bench = canonicalize_symbol(&config.benchmark_symbol);
         if !bench.is_empty() && !symbols.contains(&bench) {
             symbols.push(bench);
         }
     }
-    if symbols.is_empty() {
+    if symbols.is_empty() && !restrict_universe && !skip_non_tradeable_llm {
         let bench = canonicalize_symbol(&config.benchmark_symbol);
         if !bench.is_empty() {
             symbols.push(bench);
@@ -2128,7 +2220,11 @@ pub(crate) async fn run_cycle_with_events(
     }
 
     let mut quotes_sub_blocked = false;
-    let mut quotes = if platform_enabled && !platform_unreachable {
+    let mut quotes = if !skip_non_tradeable_llm
+        && !symbols.is_empty()
+        && platform_enabled
+        && !platform_unreachable
+    {
         match fetch_quotes_chunked(client, &symbols).await {
             Ok(q) => q,
             Err(err) => {
@@ -2159,7 +2255,7 @@ pub(crate) async fn run_cycle_with_events(
     let mut gt_last_402_pack: Option<String> = None;
     let mut dc_402_streak: usize = 0;
     let mut dc_last_402_pack: Option<String> = None;
-    if platform_enabled && !platform_unreachable {
+    if !skip_non_tradeable_llm && platform_enabled && !platform_unreachable {
         for sym in &symbols {
             if platform_unreachable {
                 break;
@@ -2253,7 +2349,13 @@ pub(crate) async fn run_cycle_with_events(
         }
     }
     // Benchmark fallback if no ground-truth pack loaded from candidate symbols
-    if platform_enabled && !platform_unreachable && ground_truth.is_empty() && !ground_truth_sub_blocked {
+    if !skip_non_tradeable_llm
+        && !restrict_universe
+        && platform_enabled
+        && !platform_unreachable
+        && ground_truth.is_empty()
+        && !ground_truth_sub_blocked
+    {
         let bench = canonicalize_symbol(&config.benchmark_symbol);
         if !bench.is_empty() && !symbols.contains(&bench) {
             match client.get_ground_truth(&bench).await {
@@ -2269,7 +2371,7 @@ pub(crate) async fn run_cycle_with_events(
         }
     }
     let market_cycle: Option<crate::regime_policy::MarketCycleSnapshot> =
-        if platform_enabled && !platform_unreachable {
+        if !skip_non_tradeable_llm && platform_enabled && !platform_unreachable {
             match client.get_market_cycle().await {
                 Ok(val) => match crate::regime_policy::MarketCycleSnapshot::from_json(&val) {
                     Ok(snap) => Some(snap),
@@ -2304,27 +2406,31 @@ pub(crate) async fn run_cycle_with_events(
     // platform quotes directly from live broker quotes (quantvibe-trade-gateway / Alpaca)
     // BEFORE prompting the AI adapter so Stage A collars and freshness checks align with live tape.
     // Preserve the unmodified platform prices read by the between-cycle poller.
-    let review_quotes = (config.price_review_poll_seconds > 0)
+    let clamped_max_quote_age_secs = clamp_quote_age_secs(risk_policy.max_quote_age_seconds);
+    let review_quotes = (!skip_non_tradeable_llm && config.price_review_poll_seconds > 0)
         .then(|| crate::price_review::market_samples(&quotes, Utc::now(), risk_policy.max_quote_age_seconds));
-    let pre_position_marks = position_marks_map(&pre_snapshot);
-    hydrate_from_broker_quotes(
-        broker,
-        &symbols,
-        &mut quotes,
-        &mut ground_truth,
-        &pre_position_marks,
-        None,
-        risk_policy.max_quote_age_seconds as i64,
-        true,
-    )
-    .await;
+    if !skip_non_tradeable_llm {
+        let pre_position_marks = position_marks_map(&pre_snapshot);
+        hydrate_from_broker_quotes(
+            broker,
+            &symbols,
+            &mut quotes,
+            &mut ground_truth,
+            &pre_position_marks,
+            None,
+            clamped_max_quote_age_secs,
+            true,
+        )
+        .await;
+    }
 
     // 3a. Pre-hydrate compact liquid >= 1 DTE option chains for top 3-5 candidate symbols when
     //     options are permitted (bounded attempts; graceful 404/402/empty skip; wired into both
     //     CycleContext.option_chains and GroundTruthPackProto.hydrated_options for Dexter grounding).
     let max_option_contract_notional =
         max_affordable_option_contract_notional(&pre_snapshot, &risk_policy);
-    let option_chains = if risk_policy.allow_options
+    let option_chains = if !skip_non_tradeable_llm
+        && risk_policy.allow_options
         && crate::mandate::Mandate::from_slug(&template.slug) != Some(crate::mandate::Mandate::LongTerm)
         && platform_enabled
         && !platform_unreachable
@@ -2337,9 +2443,11 @@ pub(crate) async fn run_cycle_with_events(
             &discovery_meta,
             &quotes,
             &mut ground_truth,
+            &pre_snapshot.positions,
             &mut subscription_warnings,
             &mut platform_unreachable,
             max_option_contract_notional,
+            clamped_max_quote_age_secs,
             Utc::now(),
         )
         .await
@@ -2350,33 +2458,33 @@ pub(crate) async fn run_cycle_with_events(
     let approval_queue = ApprovalQueue::from_config(config);
     let velocity_ledger = VelocityLedger::from_config(config);
     let turbo_revoked = is_turbo_revoked(config) || state_corrupt;
-    let effective_now_override = resolve_cycle_now_override(opts);
-    let pre_now_utc = effective_now_override.unwrap_or_else(Utc::now);
-    let schedule_mode = config.effective_schedule_mode();
-    let effective_clock_mode = resolve_effective_schedule_mode(schedule_mode, Some(&market_clock));
-    let active_session =
-        infer_us_market_session_with_mode(pre_now_utc, Some(&market_clock), effective_clock_mode);
 
     // 3b. Stale unfilled opening entry limit cleanup: cancel passive agent-owned opening BUY /
     //     SELL_SHORT limits that remained 100% unfilled for >= max(interval_seconds * 2, 1200)s
     //     during active market session so resting entries never starve buying power.
     //     NEVER touches protective exit/stop/TP/bracket legs, closing orders, or foreign orders.
-    let stale_entries_cancelled = cleanup_stale_opening_entry_orders(
-        broker,
-        &risk_policy,
-        &mut pre_snapshot,
-        &mut open_orders,
-        &mut runtime_state,
-        &agent_prefix,
-        managed_set.as_ref(),
-        active_session,
-        config.interval_seconds,
-        pre_now_utc,
-        opts.dry_run,
-    )
-    .await;
-    if stale_entries_cancelled > 0 && state_writable {
-        persist_runtime_state(&state_store, &runtime_state, &BTreeSet::new(), state_writable);
+    let (stale_entries_cancelled, confirmed_stale_canceled_ids) =
+        cleanup_stale_opening_entry_orders(
+            broker,
+            &risk_policy,
+            &mut pre_snapshot,
+            &mut open_orders,
+            &mut runtime_state,
+            &agent_prefix,
+            managed_set.as_ref(),
+            active_session,
+            config.interval_seconds,
+            pre_now_utc,
+            opts.dry_run,
+        )
+        .await;
+    if (stale_entries_cancelled > 0 || !confirmed_stale_canceled_ids.is_empty()) && state_writable {
+        persist_runtime_state(
+            &state_store,
+            &runtime_state,
+            &confirmed_stale_canceled_ids,
+            state_writable,
+        );
     }
 
     // Prompt-only preview of rolling usage; the enforcing Stage B pipeline fails closed on faults.
@@ -2413,39 +2521,41 @@ pub(crate) async fn run_cycle_with_events(
     // Update simulator mark prices if quotes / ground truth arrived
     let mut prefetched_asset_specs: BTreeMap<String, AssetSpec> = BTreeMap::new();
     let mut overnight_tradable_by_symbol: BTreeMap<String, bool> = BTreeMap::new();
-    let prefetch_syms: Vec<&str> = symbols.iter().take(25).map(String::as_str).collect();
-    for chunk in prefetch_syms.chunks(4) {
-        let f0 = async {
-            match chunk.first() {
-                Some(&s) => Some((s, broker.get_asset_spec(s).await)),
-                None => None,
-            }
-        };
-        let f1 = async {
-            match chunk.get(1) {
-                Some(&s) => Some((s, broker.get_asset_spec(s).await)),
-                None => None,
-            }
-        };
-        let f2 = async {
-            match chunk.get(2) {
-                Some(&s) => Some((s, broker.get_asset_spec(s).await)),
-                None => None,
-            }
-        };
-        let f3 = async {
-            match chunk.get(3) {
-                Some(&s) => Some((s, broker.get_asset_spec(s).await)),
-                None => None,
-            }
-        };
-        let (r0, r1, r2, r3) = tokio::join!(f0, f1, f2, f3);
-        for item in [r0, r1, r2, r3].into_iter().flatten() {
-            let (sym, res) = item;
-            if let Ok(spec) = res {
-                let canon = canonicalize_symbol(sym);
-                overnight_tradable_by_symbol.insert(canon.clone(), spec.overnight_tradable);
-                prefetched_asset_specs.insert(canon, spec);
+    if !skip_non_tradeable_llm {
+        let prefetch_syms: Vec<&str> = symbols.iter().take(25).map(String::as_str).collect();
+        for chunk in prefetch_syms.chunks(4) {
+            let f0 = async {
+                match chunk.first() {
+                    Some(&s) => Some((s, broker.get_asset_spec(s).await)),
+                    None => None,
+                }
+            };
+            let f1 = async {
+                match chunk.get(1) {
+                    Some(&s) => Some((s, broker.get_asset_spec(s).await)),
+                    None => None,
+                }
+            };
+            let f2 = async {
+                match chunk.get(2) {
+                    Some(&s) => Some((s, broker.get_asset_spec(s).await)),
+                    None => None,
+                }
+            };
+            let f3 = async {
+                match chunk.get(3) {
+                    Some(&s) => Some((s, broker.get_asset_spec(s).await)),
+                    None => None,
+                }
+            };
+            let (r0, r1, r2, r3) = tokio::join!(f0, f1, f2, f3);
+            for item in [r0, r1, r2, r3].into_iter().flatten() {
+                let (sym, res) = item;
+                if let Ok(spec) = res {
+                    let canon = canonicalize_symbol(sym);
+                    overnight_tradable_by_symbol.insert(canon.clone(), spec.overnight_tradable);
+                    prefetched_asset_specs.insert(canon, spec);
+                }
             }
         }
     }
@@ -2463,7 +2573,10 @@ pub(crate) async fn run_cycle_with_events(
     //     - Auto-re-arms ONLY holdings with a recovered explicit AI PendingExitPlan.
     //     - Surfaces any holding lacking both a resting exit AND a recovered plan in
     //       `CycleContext::unprotected_holdings` so the AI trader decides how to manage it!
-    let reconcile_exits = ExitOrderManager::reconcile_unprotected_positions(
+    let managed_hash_set: Option<HashSet<String>> = managed_set
+        .as_ref()
+        .map(|s| s.iter().cloned().collect());
+    let reconcile_exits = ExitOrderManager::reconcile_unprotected_positions_scoped(
         broker,
         &state_store,
         &risk_policy,
@@ -2471,9 +2584,12 @@ pub(crate) async fn run_cycle_with_events(
         &open_orders,
         Some(&market_session_ctx),
         opts.dry_run,
+        managed_hash_set.as_ref(),
     )
     .await;
-    if !reconcile_exits.auto_armed_refs.is_empty() {
+    if !reconcile_exits.auto_armed_refs.is_empty()
+        || (!opts.dry_run && !reconcile_exits.unprotected_holdings.is_empty() && !open_orders.is_empty())
+    {
         if let Ok(refreshed_open) = broker.list_open_orders().await {
             open_orders = refreshed_open;
         }
@@ -2481,7 +2597,18 @@ pub(crate) async fn run_cycle_with_events(
             runtime_state.merge_external_pending_orders(&disk_st, &BTreeSet::new());
         }
     }
-    let unprotected_holdings = reconcile_exits.unprotected_holdings;
+    let unprotected_holdings: Vec<UnprotectedHolding> = match managed_set.as_ref() {
+        Some(allowed) => reconcile_exits
+            .unprotected_holdings
+            .into_iter()
+            .filter(|h| {
+                let sym = canonicalize_symbol(&h.symbol);
+                let root = crate::risk::symbol_underlying_root(&sym);
+                allowed.contains(&sym) || allowed.contains(&root)
+            })
+            .collect(),
+        None => reconcile_exits.unprotected_holdings,
+    };
 
     // 3d. Reconstruct IRS 30-day wash-sale cooldown windows directly from broker fill history +
     //     local realized-loss ledger (+ gateway `/v1/wash-sales` when running through trade-gateway)
@@ -2574,11 +2701,7 @@ pub(crate) async fn run_cycle_with_events(
     //    orders are disabled, while completing telemetry & fill sync cleanly.
     let price_baseline = review_quotes.and_then(|samples|
         crate::price_review::Baseline::capture(config, &temp_ctx, Utc::now(), samples));
-    let mut decision = if should_skip_non_tradeable_session_llm(
-        active_session,
-        risk_policy.allow_extended_hours,
-        risk_policy.allow_off_hours_paper_orders,
-    ) {
+    let mut decision = if skip_non_tradeable_llm {
         tracing::info!(
             run_id = %run_id,
             session = %active_session,
@@ -2595,19 +2718,19 @@ pub(crate) async fn run_cycle_with_events(
     let mut trajectory = decision.trajectory.clone();
     let mut orders_proposed = decision.orders.len();
     let orig_orders_snapshot = decision.orders.clone();
-    // Snapshot original conviction per symbol for the `#333` anti-conviction-gaming clamp.
+    // Snapshot original conviction per symbol for the `#333` anti-conviction-gaming clamp (keep first).
     let mut orig_convictions: BTreeMap<String, i32> = BTreeMap::new();
     for inv in &decision.run_analysis.reviewed_investments {
         let s = canonicalize_symbol(&inv.symbol);
         if !s.is_empty() {
-            orig_convictions.insert(s, inv.conviction);
+            orig_convictions.entry(s).or_insert(inv.conviction);
         }
     }
 
     let kill_switch_active = is_kill_switch_active(config);
     let live_4lock_confirmed = opts.allow_live
         && (config.confirm_live_trading || env_is_truthy("QUANTVIBE_CONFIRM_LIVE_TRADING"));
-    let pipeline_rt = PipelineRuntime {
+    let mut pipeline_rt = PipelineRuntime {
         kill_switch_active,
         turbo_revoked,
         live_4lock_confirmed,
@@ -2649,6 +2772,14 @@ pub(crate) async fn run_cycle_with_events(
         None,
     )
     .await?;
+
+    if !opts.dry_run
+        && !pipeline_rt.turbo_revoked
+        && eval.permission_verdicts.iter().any(|v| v.turbo_demoted)
+    {
+        persist_turbo_demotion_sentinel(config, eval.now_utc);
+        pipeline_rt.turbo_revoked = true;
+    }
 
     // 7b. Bounded 1-Retry Permission Adaptation (`#333`):
     //     ONLY if policy enables adaptation (`max_permission_adapt_retries >= 1`) AND at least one
@@ -2707,7 +2838,7 @@ pub(crate) async fn run_cycle_with_events(
             client,
             broker,
             &risk_policy,
-            &market_clock,
+            &eval.market_clock,
             &approval_queue,
             &velocity_ledger,
             &agent_prefix,
@@ -2726,6 +2857,13 @@ pub(crate) async fn run_cycle_with_events(
 
         decision = retry_decision;
         eval = retry_eval;
+        if !opts.dry_run
+            && !pipeline_rt.turbo_revoked
+            && eval.permission_verdicts.iter().any(|v| v.turbo_demoted)
+        {
+            persist_turbo_demotion_sentinel(config, eval.now_utc);
+            pipeline_rt.turbo_revoked = true;
+        }
     }
 
     if eval.dexter_gated {
@@ -2733,6 +2871,7 @@ pub(crate) async fn run_cycle_with_events(
     }
 
     let now_utc = eval.now_utc;
+    let market_clock = eval.market_clock;
     let open_orders = eval.open_orders;
     let mut pre_snapshot = eval.pre_snapshot;
     let spot_prices = eval.spot_prices;
@@ -2876,7 +3015,7 @@ pub(crate) async fn run_cycle_with_events(
     }
 
     // Collect tracked exit & entry order IDs from PendingExitPlans so agent-managed exits
-    // (gateway `exit_*` orders and tracked bracket/OCO child legs) participate cleanly in
+    // (agent `exit_ag_*` orders and tracked bracket/OCO child legs) participate cleanly in
     // cancel-before-close without being misclassified as foreign manual orders.
     let (tracked_exit_order_ids, tracked_entry_order_ids) = order_context::tracked(&runtime_state);
 
@@ -2898,19 +3037,27 @@ pub(crate) async fn run_cycle_with_events(
         &risk_ctx,
         crate::mandate::Mandate::from_slug(&temp_ctx.template.slug),
         opts.dry_run,
+        effective_now_override,
     )
     .await?;
     let approved_orders = reconciliation.orders_to_submit;
     let orders_cancelled = stale_entries_cancelled + reconciliation.orders_cancelled;
     let orders_skipped_duplicate = reconciliation.orders_skipped_duplicate;
+    let open_orders = reconciliation.refreshed_open_orders.unwrap_or(open_orders);
 
     // 9b. Execute deterministic AI resting-exit `order_adjustments` (modify target/stop via
     //     `replace_order` with verified cancel+replace fallback, OR attach resting exit to an
     //     `UNPROTECTED_HOLDING` when `order_id == None`). Skip symbols that already have a
-    //     closing `SELL` approved in `approved_orders` so adjustments never fight an early close.
+    //     closing order (SELL, or BUY covering a short position) approved in `approved_orders`.
     let closing_symbols_in_batch: BTreeSet<String> = approved_orders
         .iter()
-        .filter(|o| o.side == OrderSide::Sell)
+        .filter(|o| match o.side {
+            OrderSide::Sell => true,
+            OrderSide::Buy => pre_snapshot
+                .positions
+                .iter()
+                .any(|p| symbols_equal(&p.symbol, &o.symbol) && p.quantity.is_negative()),
+        })
         .map(|o| canonicalize_symbol(&o.symbol))
         .filter(|s| !s.is_empty())
         .collect();
@@ -2947,6 +3094,7 @@ pub(crate) async fn run_cycle_with_events(
     let mut submit_attempts: usize = 0;
 
     let mut completed_pending_refs: BTreeSet<String> = BTreeSet::new();
+    let mut removed_exit_plan_keys: BTreeSet<String> = BTreeSet::new();
     if !opts.dry_run {
         for (idx, order) in approved_orders.iter().enumerate() {
             let risk_effect = risk_effect_by_coid
@@ -3132,9 +3280,67 @@ pub(crate) async fn run_cycle_with_events(
             }
 
             let effective_rationale = resolve_order_rationale(order, &decision.run_analysis);
+            let is_opening_entry = risk_effect != PermissionRiskEffect::RiskReducing;
+            let has_explicit_exit_plan =
+                order.take_profit_price.is_some() || order.stop_loss_price.is_some();
+            let wa_coid = order.client_order_id.trim().to_string();
+            let wrote_ahead_order = state_writable && !wa_coid.is_empty();
+            let wrote_ahead_plan = wrote_ahead_order && is_opening_entry && has_explicit_exit_plan;
+            if wrote_ahead_order {
+                let (wa_commit_id, wa_nonce) = order_commit_pair.clone().unwrap_or_default();
+                let wa_now = Utc::now().to_rfc3339();
+                runtime_state.record_pending_order(
+                    &wa_coid,
+                    PendingOrderRecord {
+                        client_order_id: order.client_order_id.clone(),
+                        symbol: order.symbol.clone(),
+                        side: order.side,
+                        intent_commit_id: wa_commit_id,
+                        intent_reveal_nonce: wa_nonce,
+                        close_avg_cost,
+                        created_at_utc: wa_now.clone(),
+                        streak_applied: false,
+                        rationale: effective_rationale.clone(),
+                        run_id: run_id.clone(),
+                        completed: false,
+                    },
+                );
+                if wrote_ahead_plan {
+                    let bracket_native = order.order_class == Some(OrderClass::Bracket);
+                    runtime_state.record_pending_exit_plan(PendingExitPlan {
+                        entry_order_id: String::new(),
+                        client_order_id: order.client_order_id.clone(),
+                        symbol: canonicalize_symbol(&order.symbol),
+                        asset_type: order.asset_type,
+                        side: order.side,
+                        qty: order.quantity,
+                        entry_price: order.limit_price.or(spot),
+                        take_profit_price: order.take_profit_price,
+                        stop_loss_price: order.stop_loss_price,
+                        stop_loss_limit_price: order.stop_loss_limit_price,
+                        bracket_attached_natively: bracket_native,
+                        exit_order_ids: Vec::new(),
+                        status: PendingExitPlanStatus::AwaitingEntryFill,
+                        created_at_utc: wa_now.clone(),
+                        updated_at_utc: wa_now,
+                    });
+                }
+                persist_runtime_state_with_removals(
+                    &state_store,
+                    &runtime_state,
+                    &completed_pending_refs,
+                    &removed_exit_plan_keys,
+                    state_writable,
+                );
+            }
+
             submit_attempts += 1;
             match broker.submit_order(order, spot).await {
                 Ok(OrderSubmission::Filled(mut fill)) => {
+                    if wrote_ahead_order {
+                        runtime_state.pending_orders.remove(&wa_coid);
+                        completed_pending_refs.insert(wa_coid.clone());
+                    }
                     if is_generic_or_empty_fill_rationale(&fill.rationale)
                         && !effective_rationale.is_empty()
                     {
@@ -3148,8 +3354,13 @@ pub(crate) async fn run_cycle_with_events(
                     if let Some(pair) = order_commit_pair {
                         fill_commit_map.insert(fill.client_fill_id.clone(), pair);
                     }
-                    runtime_state.add_realized_pnl(fill.realized_pnl);
-                    runtime_state.apply_fill_outcome(classify_fill_outcome(&fill, close_avg_cost));
+                    if !runtime_state.is_fill_locally_recorded(&fill.client_fill_id) {
+                        runtime_state.add_realized_pnl(fill.realized_pnl);
+                        runtime_state
+                            .apply_fill_outcome(classify_fill_outcome(&fill, close_avg_cost));
+                        runtime_state
+                            .mark_locally_recorded(std::slice::from_ref(&fill.client_fill_id));
+                    }
                     if fill.side == OrderSide::Sell && fill.realized_pnl.is_negative() {
                         let loss_recs = crate::wash_sale::extract_realized_loss_records_from_fills(
                             std::slice::from_ref(fill.as_ref()),
@@ -3159,13 +3370,24 @@ pub(crate) async fn run_cycle_with_events(
 
                     // Persist PendingExitPlan for opening entries (long BUY & short SELL) & trigger
                     // idempotent exit arming on instant fill (no-op if broker bracket already armed it!).
-                    let is_opening_entry = risk_effect != PermissionRiskEffect::RiskReducing;
-                    let has_explicit_exit_plan =
-                        order.take_profit_price.is_some() || order.stop_loss_price.is_some();
                     if is_opening_entry && has_explicit_exit_plan {
+                        if wrote_ahead_plan {
+                            if let Ok(disk_st) = state_store.load() {
+                                runtime_state.merge_external_pending_orders(
+                                    &disk_st,
+                                    &completed_pending_refs,
+                                );
+                            }
+                        }
+                        let existing_wa = if wrote_ahead_plan && fill.broker_order_ref.trim() != wa_coid {
+                            removed_exit_plan_keys.insert(wa_coid.clone());
+                            runtime_state.pending_exit_plans.remove(&wa_coid)
+                        } else {
+                            None
+                        };
                         let now_iso = Utc::now().to_rfc3339();
                         let bracket_native = order.order_class == Some(OrderClass::Bracket);
-                        let plan = PendingExitPlan {
+                        let mut plan = PendingExitPlan {
                             entry_order_id: fill.broker_order_ref.clone(),
                             client_order_id: order.client_order_id.clone(),
                             symbol: canonicalize_symbol(&order.symbol),
@@ -3186,12 +3408,23 @@ pub(crate) async fn run_cycle_with_events(
                             created_at_utc: now_iso.clone(),
                             updated_at_utc: now_iso,
                         };
+                        if let Some(prev) = existing_wa {
+                            for eid in prev.exit_order_ids {
+                                if !eid.trim().is_empty() && !plan.exit_order_ids.contains(&eid) {
+                                    plan.exit_order_ids.push(eid);
+                                }
+                            }
+                            if prev.status != PendingExitPlanStatus::AwaitingEntryFill {
+                                plan.status = prev.status;
+                            }
+                        }
                         runtime_state.record_pending_exit_plan(plan);
                         if !bracket_native && risk_policy.auto_place_exit_orders {
-                            persist_runtime_state(
+                            persist_runtime_state_with_removals(
                                 &state_store,
                                 &runtime_state,
                                 &completed_pending_refs,
+                                &removed_exit_plan_keys,
                                 state_writable,
                             );
                             let instant_ev = OrderFillCallbackEvent {
@@ -3243,6 +3476,13 @@ pub(crate) async fn run_cycle_with_events(
                             }
                         }
                     }
+                    persist_runtime_state_with_removals(
+                        &state_store,
+                        &runtime_state,
+                        &completed_pending_refs,
+                        &removed_exit_plan_keys,
+                        state_writable,
+                    );
 
                     fills_executed.push(*fill);
                 }
@@ -3255,6 +3495,10 @@ pub(crate) async fn run_cycle_with_events(
                     // P1-10: persist the commit/reveal pair + AI rationale so a delayed fill on a
                     // later cycle reveals the exact intent commit, preserves the AI reasoning, and
                     // updates the loss streak once.
+                    if wrote_ahead_order && broker_order_ref.trim() != wa_coid {
+                        runtime_state.pending_orders.remove(&wa_coid);
+                        completed_pending_refs.insert(wa_coid.clone());
+                    }
                     let (commit_id, nonce) = order_commit_pair.unwrap_or_default();
                     let now_iso = Utc::now().to_rfc3339();
                     runtime_state.record_pending_order(
@@ -3273,12 +3517,23 @@ pub(crate) async fn run_cycle_with_events(
                             completed: false,
                         },
                     );
-                    let is_opening_entry = risk_effect != PermissionRiskEffect::RiskReducing;
-                    let has_explicit_exit_plan =
-                        order.take_profit_price.is_some() || order.stop_loss_price.is_some();
                     if is_opening_entry && has_explicit_exit_plan {
+                        if wrote_ahead_plan {
+                            if let Ok(disk_st) = state_store.load() {
+                                runtime_state.merge_external_pending_orders(
+                                    &disk_st,
+                                    &completed_pending_refs,
+                                );
+                            }
+                        }
+                        let existing_wa = if wrote_ahead_plan && broker_order_ref.trim() != wa_coid {
+                            removed_exit_plan_keys.insert(wa_coid.clone());
+                            runtime_state.pending_exit_plans.remove(&wa_coid)
+                        } else {
+                            None
+                        };
                         let bracket_native = order.order_class == Some(OrderClass::Bracket);
-                        runtime_state.record_pending_exit_plan(PendingExitPlan {
+                        let mut plan = PendingExitPlan {
                             entry_order_id: broker_order_ref.clone(),
                             client_order_id: order.client_order_id.clone(),
                             symbol: canonicalize_symbol(&order.symbol),
@@ -3294,8 +3549,26 @@ pub(crate) async fn run_cycle_with_events(
                             status: PendingExitPlanStatus::AwaitingEntryFill,
                             created_at_utc: now_iso.clone(),
                             updated_at_utc: now_iso,
-                        });
+                        };
+                        if let Some(prev) = existing_wa {
+                            for eid in prev.exit_order_ids {
+                                if !eid.trim().is_empty() && !plan.exit_order_ids.contains(&eid) {
+                                    plan.exit_order_ids.push(eid);
+                                }
+                            }
+                            if prev.status != PendingExitPlanStatus::AwaitingEntryFill {
+                                plan.status = prev.status;
+                            }
+                        }
+                        runtime_state.record_pending_exit_plan(plan);
                     }
+                    persist_runtime_state_with_removals(
+                        &state_store,
+                        &runtime_state,
+                        &completed_pending_refs,
+                        &removed_exit_plan_keys,
+                        state_writable,
+                    );
                     tracing::info!(
                         symbol = %order.symbol,
                         broker_order_ref = %broker_order_ref,
@@ -3310,12 +3583,31 @@ pub(crate) async fn run_cycle_with_events(
                         error = %err,
                         "broker rejected or failed order; recording rejection and preserving telemetry for any completed fills"
                     );
-                    if ledger_persisted && is_definitive_broker_rejection(&err) {
-                        if let Err(rm_err) = velocity_ledger.remove_entry(&order.client_order_id) {
-                            tracing::warn!(
-                                error = %rm_err,
-                                "failed to remove rejected order from velocity ledger (conservative over-count)"
+                    if is_definitive_broker_rejection(&err) {
+                        if wrote_ahead_order {
+                            runtime_state.pending_orders.remove(&wa_coid);
+                            completed_pending_refs.insert(wa_coid.clone());
+                        }
+                        if wrote_ahead_plan {
+                            runtime_state.pending_exit_plans.remove(&wa_coid);
+                            removed_exit_plan_keys.insert(wa_coid.clone());
+                        }
+                        if wrote_ahead_order {
+                            persist_runtime_state_with_removals(
+                                &state_store,
+                                &runtime_state,
+                                &completed_pending_refs,
+                                &removed_exit_plan_keys,
+                                state_writable,
                             );
+                        }
+                        if ledger_persisted {
+                            if let Err(rm_err) = velocity_ledger.remove_entry(&order.client_order_id) {
+                                tracing::warn!(
+                                    error = %rm_err,
+                                    "failed to remove rejected order from velocity ledger (conservative over-count)"
+                                );
+                            }
                         }
                     }
                     rejected_orders.push(RejectedOrder {
@@ -3326,10 +3618,11 @@ pub(crate) async fn run_cycle_with_events(
                 }
             }
         }
-        persist_runtime_state(
+        persist_runtime_state_with_removals(
             &state_store,
             &runtime_state,
             &completed_pending_refs,
+            &removed_exit_plan_keys,
             state_writable,
         );
     }
@@ -3339,7 +3632,16 @@ pub(crate) async fn run_cycle_with_events(
     // 11. Refresh post-trade local broker snapshot & push one-way telemetry. Post-execution
     //     telemetry is strictly best-effort: failures are logged (redacted) and never abort the
     //     cycle after orders were submitted.
-    let mut post_trade_snapshot = broker.get_account_snapshot().await?;
+    let mut post_trade_snapshot = match broker.get_account_snapshot().await {
+        Ok(snap) => snap,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "post-trade get_account_snapshot failed; falling back to pre-trade snapshot to finish telemetry/history/delayed sync"
+            );
+            pre_snapshot.clone()
+        }
+    };
     let completed_at_utc = Utc::now().to_rfc3339();
     let mut fill_ids_this_cycle: BTreeSet<String> = BTreeSet::new();
 
@@ -3406,6 +3708,8 @@ pub(crate) async fn run_cycle_with_events(
                     if !runtime_state.is_fill_locally_recorded(&f.client_fill_id) {
                         runtime_state.apply_delayed_fill_streak(&f);
                         runtime_state.add_realized_pnl(f.realized_pnl);
+                        runtime_state
+                            .mark_locally_recorded(std::slice::from_ref(&f.client_fill_id));
                     }
                     fresh_delayed_fills.push(f);
                 }
@@ -3739,10 +4043,11 @@ pub(crate) async fn run_cycle_with_events(
         }
     }
 
-    persist_runtime_state(
+    persist_runtime_state_with_removals(
         &state_store,
         &runtime_state,
         &completed_pending_refs,
+        &removed_exit_plan_keys,
         state_writable,
     );
 
@@ -3759,12 +4064,13 @@ pub(crate) async fn run_cycle_with_events(
 
     let summary = CycleSummary {
         price_scope,
-        news_scope: crate::news_review::Scope::new(
+        news_scope: crate::news_review::Scope::new_with_bracket(
             config,
             &watched_symbols,
             &post_trade_snapshot,
             effective_clock_mode,
             risk_policy.allow_extended_hours,
+            risk_policy.require_bracket_on_entry,
         ),
         run_id,
         agent_id: config.agent_id.clone(),
@@ -3774,7 +4080,7 @@ pub(crate) async fn run_cycle_with_events(
         adapter: adapter.name().to_string(),
         broker: broker.name().to_string(),
         dry_run: opts.dry_run,
-        telemetry_pushed: telemetry_enabled,
+        telemetry_pushed: telemetry_enabled && telemetry_errors.is_empty(),
         intent_commit_id,
         intent_commit_ids,
         orders_proposed,
@@ -3879,16 +4185,65 @@ fn resolve_order_rationale(
     String::new()
 }
 
+fn persist_turbo_demotion_sentinel(config: &AgentConfig, now_utc: DateTime<Utc>) {
+    let path = crate::state::resolve_sentinel_path(
+        config,
+        config.turbo_revoke_file.as_deref(),
+        "QUANTVIBE_TURBO_REVOKE_FILE",
+        "turbo_revoked",
+    );
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+    let body = format!(
+        "revoked_at_utc={}\nreason=auto_demoted\n",
+        now_utc.to_rfc3339()
+    );
+    if let Err(err) = fs::write(&path, body) {
+        tracing::error!(
+            path = %path.display(),
+            error = %err,
+            "failed to persist Turbo auto-demotion sentinel"
+        );
+    } else {
+        tracing::warn!(
+            path = %path.display(),
+            "persisted Turbo auto-demotion sentinel; subsequent cycles remain demoted until explicitly restored"
+        );
+    }
+}
+
 fn persist_runtime_state(
     store: &RuntimeStateStore,
     state: &AgentRuntimeState,
     completed_pending_refs: &BTreeSet<String>,
     writable: bool,
 ) {
+    persist_runtime_state_with_removals(
+        store,
+        state,
+        completed_pending_refs,
+        &BTreeSet::new(),
+        writable,
+    );
+}
+
+fn persist_runtime_state_with_removals(
+    store: &RuntimeStateStore,
+    state: &AgentRuntimeState,
+    completed_pending_refs: &BTreeSet<String>,
+    removed_exit_plan_keys: &BTreeSet<String>,
+    writable: bool,
+) {
     if !writable {
         return;
     }
     let res = store.update(|disk| {
+        for k in removed_exit_plan_keys {
+            disk.pending_exit_plans.remove(k);
+        }
         let mut merged = state.clone();
         merged.merge_external_pending_orders(disk, completed_pending_refs);
         *disk = merged;
@@ -3944,6 +4299,7 @@ struct PendingReviewItem {
 
 struct PipelineEvaluation {
     now_utc: chrono::DateTime<Utc>,
+    market_clock: MarketClock,
     open_orders: Vec<OpenOrder>,
     pre_snapshot: AccountSnapshot,
     spot_prices: BTreeMap<String, FixedDecimal>,
@@ -4100,6 +4456,7 @@ async fn evaluate_decision_pipeline(
     }
     let decision_syms_vec: Vec<String> = decision_syms.into_iter().collect();
     let dec_position_marks = position_marks_map(&pre_snapshot);
+    let clamped_quote_age_secs = clamp_quote_age_secs(risk_policy.max_quote_age_seconds);
     hydrate_from_broker_quotes(
         broker,
         &decision_syms_vec,
@@ -4107,7 +4464,7 @@ async fn evaluate_decision_pipeline(
         &mut temp_ctx.ground_truth,
         &dec_position_marks,
         None,
-        risk_policy.max_quote_age_seconds as i64,
+        clamped_quote_age_secs,
         false,
     )
     .await;
@@ -4126,7 +4483,7 @@ async fn evaluate_decision_pipeline(
             &mut temp_ctx.ground_truth,
             &hydrated_occ_syms,
             post_turn_now,
-            risk_policy.max_quote_age_seconds as i64,
+            clamped_quote_age_secs,
             Some(&newly_fetched_gt_syms),
         );
         sync_ground_truth_spots_from_quotes(
@@ -4134,7 +4491,7 @@ async fn evaluate_decision_pipeline(
             &mut temp_ctx.ground_truth,
             &hydrated_occ_syms,
             post_turn_now,
-            risk_policy.max_quote_age_seconds as i64,
+            clamped_quote_age_secs,
             Some(&newly_fetched_gt_syms),
         );
     }
@@ -4193,11 +4550,33 @@ async fn evaluate_decision_pipeline(
         }
     }
 
+    let refreshed_clock;
+    let active_market_clock = if rt.now_override.is_none() {
+        match broker.get_market_clock().await {
+            Ok(clk) => {
+                refreshed_clock = clk;
+                &refreshed_clock
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to refresh market_clock before Stage A; reusing cycle-start clock"
+                );
+                market_clock
+            }
+        }
+    } else {
+        market_clock
+    };
     let now_utc = rt.now_override.unwrap_or_else(Utc::now);
     let schedule_mode = config.effective_schedule_mode();
-    let effective_clock_mode = resolve_effective_schedule_mode(schedule_mode, Some(market_clock));
-    let market_session =
-        infer_us_market_session_with_mode(now_utc, Some(market_clock), effective_clock_mode);
+    let effective_clock_mode =
+        resolve_effective_schedule_mode(schedule_mode, Some(active_market_clock));
+    let market_session = infer_us_market_session_with_mode(
+        now_utc,
+        Some(active_market_clock),
+        effective_clock_mode,
+    );
 
     // Pre-Stage-A Extended-Hours Normalization:
     // 1. During PreMarket | AfterHours | Overnight when `allow_extended_hours` is enabled,
@@ -4296,7 +4675,9 @@ async fn evaluate_decision_pipeline(
     // and BOTH paper & live collars/sizing use real two-sided live quotes instead of stale marks.
     let order_syms_vec: Vec<String> = unique_order_syms.iter().cloned().collect();
     let mut live_quotes =
-        build_stage_a_live_quotes(&temp_ctx.quotes, broker, &order_syms_vec).await;
+        build_stage_a_live_quotes_at(&temp_ctx.quotes, broker, &order_syms_vec, rt.now_override)
+            .await;
+    let now_utc = rt.now_override.unwrap_or_else(Utc::now);
     for chain in temp_ctx.option_chains.values() {
         let ts = (!chain.as_of_utc.trim().is_empty()).then(|| chain.as_of_utc.clone());
         for opt in chain.all_contracts() {
@@ -4353,7 +4734,7 @@ async fn evaluate_decision_pipeline(
         now_utc,
         open_orders: &open_orders,
         agent_order_prefix: Some(agent_prefix),
-        market_clock: Some(market_clock),
+        market_clock: Some(active_market_clock),
         asset_specs: &asset_specs,
         live_quotes: &live_quotes,
         daily_stats: daily_stats.as_ref(),
@@ -4454,8 +4835,11 @@ async fn evaluate_decision_pipeline(
     }
 
     // 7. Stage B — TradePermissionPolicy v2 + Rolling Velocity + CRIMS + Actionable Feedback
-    let (market_regime, vix_level) =
-        extract_market_regime_and_vix(&temp_ctx.quotes, &temp_ctx.desk_cards);
+    let (market_regime, vix_level) = crate::permission::extract_market_regime_and_vix_with_cycle(
+        &temp_ctx.quotes,
+        &temp_ctx.desk_cards,
+        temp_ctx.market_cycle.as_ref(),
+    );
 
     // P0-2: velocity ledger / pending-approval faults fail closed when velocity is enforced.
     let mut ledger_io_error: Option<String> = None;
@@ -4786,6 +5170,7 @@ async fn evaluate_decision_pipeline(
 
     Ok(PipelineEvaluation {
         now_utc,
+        market_clock: active_market_clock.clone(),
         open_orders,
         pre_snapshot,
         spot_prices,
@@ -4809,6 +5194,7 @@ struct OpenOrderReconciliation {
     orders_to_submit: Vec<OrderIntent>,
     orders_cancelled: usize,
     orders_skipped_duplicate: usize,
+    refreshed_open_orders: Option<Vec<OpenOrder>>,
 }
 
 fn within_rel_tolerance(actual: FixedDecimal, target: FixedDecimal, tol_str: &str) -> bool {
@@ -5095,6 +5481,14 @@ pub async fn execute_order_adjustments_with_policy(
     let is_extended_hours = market_session.is_some_and(|ms| ms.is_extended_hours);
     let market_closed = market_session
         .is_some_and(|ms| matches!(ms.session, MarketSession::MaintenanceBreak | MarketSession::Closed));
+    let agent_prefix = agent_order_id_prefix(&config.agent_id);
+    let (tracked_exit_order_ids, tracked_entry_order_ids) = order_context::tracked(runtime_state);
+    let is_agent_owned = order_context::ownership(
+        open_orders,
+        &agent_prefix,
+        &tracked_exit_order_ids,
+        &tracked_entry_order_ids,
+    );
     let mut adjusted_count = 0usize;
 
     for adj in adjustments {
@@ -5110,7 +5504,8 @@ pub async fn execute_order_adjustments_with_policy(
             continue;
         }
         if let Some(allowed) = managed_set {
-            if !allowed.contains(&sym) {
+            let root = crate::risk::symbol_underlying_root(&sym);
+            if !allowed.contains(&sym) && !allowed.contains(&root) {
                 tracing::warn!(symbol = %sym, "skipping order_adjustment outside managed_symbols_allowlist");
                 continue;
             }
@@ -5178,6 +5573,15 @@ pub async fn execute_order_adjustments_with_policy(
                     tracing::warn!(symbol = %sym, order_id = %oid, "skipping order_adjustment: resting order not found");
                     continue;
                 };
+                if !is_agent_owned(existing) {
+                    tracing::warn!(
+                        symbol = %sym,
+                        order_id = %oid,
+                        client_order_id = %existing.client_order_id,
+                        "skipping order_adjustment: resting order is foreign or gateway-owned"
+                    );
+                    continue;
+                }
                 if existing.side != expected_close_side {
                     tracing::warn!(symbol = %sym, order_id = %oid, "skipping order_adjustment on non-closing side");
                     continue;
@@ -5245,7 +5649,11 @@ pub async fn execute_order_adjustments_with_policy(
                                 {
                                     plan.exit_order_ids.push(replaced.broker_order_ref.clone());
                                 }
-                                if existing.order_type == crate::risk::OrderType::StopLimit {
+                                if matches!(
+                                    existing.order_type,
+                                    crate::risk::OrderType::Stop
+                                        | crate::risk::OrderType::StopLimit
+                                ) {
                                     if let Some(sp) = adj.new_stop_price {
                                         plan.stop_loss_price = Some(sp);
                                     }
@@ -5484,22 +5892,24 @@ pub async fn execute_order_adjustments_with_policy(
                             &format!("{run_id}-{oid}"),
                             broker_caps.max_client_order_id_len,
                         );
-                        let (tp, sl, sl_lim) =
-                            if existing.order_type == crate::risk::OrderType::StopLimit {
-                                (
-                                    None,
-                                    adj.new_stop_price.or(existing.stop_price),
-                                    adj.new_stop_limit_price
-                                        .or(adj.new_limit_price)
-                                        .or(existing.limit_price),
-                                )
-                            } else {
-                                (
-                                    adj.new_limit_price.or(existing.limit_price),
-                                    adj.new_stop_price.or(existing.stop_price),
-                                    adj.new_stop_limit_price,
-                                )
-                            };
+                        let (tp, sl, sl_lim) = if matches!(
+                            existing.order_type,
+                            crate::risk::OrderType::Stop | crate::risk::OrderType::StopLimit
+                        ) {
+                            (
+                                None,
+                                adj.new_stop_price.or(existing.stop_price),
+                                adj.new_stop_limit_price
+                                    .or(adj.new_limit_price)
+                                    .or(existing.limit_price),
+                            )
+                        } else {
+                            (
+                                adj.new_limit_price.or(existing.limit_price),
+                                adj.new_stop_price.or(existing.stop_price),
+                                adj.new_stop_limit_price,
+                            )
+                        };
                         let intent = match build_exit_order_intent_for_side(
                             &sym,
                             pos.asset_type,
@@ -5531,6 +5941,24 @@ pub async fn execute_order_adjustments_with_policy(
                                 continue;
                             }
                         };
+                        if let Err(reason) = crate::cedar_guard::authorize_broker_order(
+                            config,
+                            &intent,
+                            Some(pos.mark_price),
+                            is_kill_switch_active(config),
+                            true,
+                            true,
+                        ) {
+                            remove_cancelled_exit_order_id(runtime_state, &sym, oid);
+                            tracing::error!(
+                                symbol = %sym,
+                                cancelled_order_id = %oid,
+                                reason = %reason,
+                                protection_at_risk = true,
+                                "Cedar guard denied replacement exit order after cancel+replace fallback; skipping submit"
+                            );
+                            continue;
+                        }
                         match broker.submit_order(&intent, Some(pos.mark_price)).await {
                             Ok(OrderSubmission::Pending {
                                 broker_order_ref,
@@ -5554,9 +5982,16 @@ pub async fn execute_order_adjustments_with_policy(
                                         {
                                             plan.exit_order_ids.push(broker_order_ref.clone());
                                         }
-                                        plan.take_profit_price = intent.take_profit_price;
-                                        plan.stop_loss_price = intent.stop_loss_price;
-                                        plan.stop_loss_limit_price = intent.stop_loss_limit_price;
+                                        if intent.take_profit_price.is_some() {
+                                            plan.take_profit_price = intent.take_profit_price;
+                                        }
+                                        if intent.stop_loss_price.is_some() {
+                                            plan.stop_loss_price = intent.stop_loss_price;
+                                        }
+                                        if intent.stop_loss_limit_price.is_some() {
+                                            plan.stop_loss_limit_price =
+                                                intent.stop_loss_limit_price;
+                                        }
                                         plan.updated_at_utc = now_iso.clone();
                                     }
                                 }
@@ -5667,6 +6102,21 @@ pub async fn execute_order_adjustments_with_policy(
                         );
                         continue;
                     }
+                    if let Err(reason) = crate::cedar_guard::authorize_broker_order(
+                        config,
+                        &intent,
+                        Some(pos.mark_price),
+                        is_kill_switch_active(config),
+                        true,
+                        true,
+                    ) {
+                        tracing::warn!(
+                            symbol = %sym,
+                            reason = %reason,
+                            "Cedar guard denied attach_exit order; skipping submit"
+                        );
+                        continue;
+                    }
                     match broker.submit_order(&intent, Some(pos.mark_price)).await {
                         Ok(OrderSubmission::Pending {
                             broker_order_ref, ..
@@ -5733,12 +6183,14 @@ async fn reconcile_open_orders(
     base_risk_ctx: &RiskEvalContext<'_>,
     mandate: Option<crate::mandate::Mandate>,
     dry_run: bool,
+    now_override: Option<DateTime<Utc>>,
 ) -> Result<OpenOrderReconciliation, EngineError> {
     if open_orders.is_empty() || approved_orders.is_empty() {
         return Ok(OpenOrderReconciliation {
             orders_to_submit: approved_orders,
             orders_cancelled: 0,
             orders_skipped_duplicate: 0,
+            refreshed_open_orders: None,
         });
     }
 
@@ -5788,6 +6240,7 @@ async fn reconcile_open_orders(
 
     let mut candidate_submit = Vec::with_capacity(approved_orders.len());
     let mut orders_skipped_duplicate: usize = 0;
+    let mut has_preserved_prefixed_agent_orders = false;
     let mut seen_cancel_refs: HashSet<String> = HashSet::new();
     let mut cancel_queue: Vec<&OpenOrder> = Vec::new();
 
@@ -5852,6 +6305,12 @@ async fn reconcile_open_orders(
                     tracked_entry_order_ids,
                     is_closed_or_ext,
                 ) {
+                    if !agent_order_prefix.is_empty()
+                        && (open.client_order_id.starts_with(agent_order_prefix)
+                            || open.client_order_id.starts_with("exit_ag_"))
+                    {
+                        has_preserved_prefixed_agent_orders = true;
+                    }
                     tracing::info!(
                         symbol = %sym,
                         broker_order_ref = %open.broker_order_ref,
@@ -5868,7 +6327,7 @@ async fn reconcile_open_orders(
         candidate_submit.push(intent);
     }
 
-    if dry_run || cancel_queue.is_empty() {
+    if dry_run || (cancel_queue.is_empty() && !has_preserved_prefixed_agent_orders) {
         if dry_run && !cancel_queue.is_empty() {
             tracing::info!(
                 count = cancel_queue.len(),
@@ -5879,6 +6338,7 @@ async fn reconcile_open_orders(
             orders_to_submit: candidate_submit,
             orders_cancelled: 0,
             orders_skipped_duplicate,
+            refreshed_open_orders: None,
         });
     }
 
@@ -6072,19 +6532,30 @@ async fn reconcile_open_orders(
         surviving_candidates.push(ord);
     }
 
-    // P0-2: Whenever ANY cancel settled, refresh account snapshot & re-evaluate the FULL combined
-    // surviving batch so cash, buying power, exposure, and max_orders_per_cycle stay strictly consistent!
-    let final_submit = if !pending_clear.is_empty() && !surviving_candidates.is_empty() {
-        *pre_snapshot = broker.get_account_snapshot().await?;
-        funding_ledger.apply_to_pre_snapshot(pre_snapshot, cumulative_realized_pnl);
-        let refreshed_open = match latest_open_after_cancel {
-            Some(list) => list,
-            None => broker.list_open_orders().await?,
+    // P0-2: Whenever ANY cancel settled OR preserved agent-owned resting orders remain, re-evaluate
+    // the FULL combined surviving batch with `agent_order_prefix: None` so preserved/un-cancelled
+    // agent orders count toward exposure, buying power, and crossing checks!
+    let (final_submit, refreshed_open_orders) = if (!pending_clear.is_empty()
+        || has_preserved_prefixed_agent_orders)
+        && !surviving_candidates.is_empty()
+    {
+        if !pending_clear.is_empty() {
+            *pre_snapshot = broker.get_account_snapshot().await?;
+            funding_ledger.apply_to_pre_snapshot(pre_snapshot, cumulative_realized_pnl);
+        }
+        let (refreshed_open, did_refresh) = match latest_open_after_cancel {
+            Some(list) => (list, true),
+            None if !pending_clear.is_empty() => (broker.list_open_orders().await?, true),
+            None => (open_orders.to_vec(), false),
         };
         let refreshed_ctx = RiskEvalContext {
-            now_utc: Utc::now(),
+            now_utc: if pending_clear.is_empty() {
+                base_risk_ctx.now_utc
+            } else {
+                now_override.unwrap_or_else(Utc::now)
+            },
             open_orders: &refreshed_open,
-            agent_order_prefix: base_risk_ctx.agent_order_prefix,
+            agent_order_prefix: None,
             market_clock: base_risk_ctx.market_clock,
             asset_specs: base_risk_ctx.asset_specs,
             live_quotes: base_risk_ctx.live_quotes,
@@ -6116,15 +6587,16 @@ async fn reconcile_open_orders(
             mandate,
         );
         rejected_orders.extend(re_eval.rejected);
-        re_eval.approved
+        (re_eval.approved, did_refresh.then_some(refreshed_open))
     } else {
-        surviving_candidates
+        (surviving_candidates, latest_open_after_cancel)
     };
 
     Ok(OpenOrderReconciliation {
         orders_to_submit: final_submit,
         orders_cancelled,
         orders_skipped_duplicate,
+        refreshed_open_orders,
     })
 }
 
@@ -6680,23 +7152,49 @@ pub fn live_quote_mid_or_last(q: &LiveQuote) -> Option<FixedDecimal> {
 /// Never allows an older broker quote (e.g. Friday Alpaca IEX during Pre-Market/After-Hours)
 /// to overwrite a strictly fresher platform quote, while allowing fresher/equal RTH/SIP/BOATS
 /// broker quotes to win.
+#[cfg(test)]
 pub(crate) fn should_prefer_broker_quote(
     existing: Option<&LiveQuote>,
     candidate: &LiveQuote,
 ) -> bool {
-    let Some(ex) = existing else {
-        return true;
+    should_prefer_broker_quote_at(existing, candidate, None)
+}
+
+/// Tolerance for cross-host/NTP clock skew on live Stage A quotes (matches `risk.rs` 5s gate).
+const MAX_STAGE_A_QUOTE_FUTURE_SKEW_SECS: i64 = 5;
+
+pub(crate) fn should_prefer_broker_quote_at(
+    existing: Option<&LiveQuote>,
+    candidate: &LiveQuote,
+    now_utc: Option<DateTime<Utc>>,
+) -> bool {
+    let parse_ts = |q: &LiveQuote| {
+        q.timestamp_utc
+            .as_deref()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s.trim()).ok())
+            .map(|dt| dt.with_timezone(&Utc))
     };
-    let ex_ts = ex
-        .timestamp_utc
-        .as_deref()
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s.trim()).ok())
-        .map(|dt| dt.with_timezone(&Utc));
-    let cand_ts = candidate
-        .timestamp_utc
-        .as_deref()
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s.trim()).ok())
-        .map(|dt| dt.with_timezone(&Utc));
+    let max_future = now_utc.map(|now| now + chrono::Duration::seconds(MAX_STAGE_A_QUOTE_FUTURE_SKEW_SECS));
+    let cand_ts = parse_ts(candidate);
+    let cand_future = match (max_future, cand_ts) {
+        (Some(limit), Some(ct)) => ct > limit,
+        _ => false,
+    };
+    let Some(ex) = existing else {
+        return !cand_future;
+    };
+    let ex_ts = parse_ts(ex);
+    let ex_future = match (max_future, ex_ts) {
+        (Some(limit), Some(et)) => et > limit,
+        _ => false,
+    };
+    if cand_future {
+        return false;
+    }
+    if ex_future {
+        // Never allow a future-timestamped platform quote to block a valid non-future broker quote.
+        return cand_ts.is_some();
+    }
     match (ex_ts, cand_ts) {
         (Some(et), Some(ct)) => ct >= et,
         (Some(_), None) => false,
@@ -6712,33 +7210,75 @@ pub async fn build_stage_a_live_quotes(
     broker: &dyn Broker,
     symbols: &[String],
 ) -> BTreeMap<String, LiveQuote> {
+    build_stage_a_live_quotes_at(platform_quotes, broker, symbols, None).await
+}
+
+pub(crate) async fn build_stage_a_live_quotes_at(
+    platform_quotes: &BTreeMap<String, Value>,
+    broker: &dyn Broker,
+    symbols: &[String],
+    now_utc: Option<DateTime<Utc>>,
+) -> BTreeMap<String, LiveQuote> {
     let mut out = parse_live_quotes(platform_quotes);
     if !symbols.is_empty() {
         if let Ok(broker_quotes) = broker.get_latest_quotes(symbols).await {
-            for (sym, q) in broker_quotes {
-                if should_prefer_broker_quote(out.get(&sym), &q) {
+            let eval_now = now_utc.unwrap_or_else(Utc::now);
+            let max_future =
+                eval_now + chrono::Duration::seconds(MAX_STAGE_A_QUOTE_FUTURE_SKEW_SECS);
+            for (raw_sym, mut q) in broker_quotes {
+                let sym = canonicalize_symbol(&raw_sym);
+                if sym.is_empty() {
+                    continue;
+                }
+                q.symbol = sym.clone();
+                if let Some(ts) = q
+                    .timestamp_utc
+                    .as_deref()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s.trim()).ok())
+                    .map(|dt| dt.with_timezone(&Utc))
+                {
+                    if ts > max_future {
+                        tracing::warn!(
+                            symbol = %sym,
+                            timestamp_utc = %ts,
+                            now_utc = %eval_now,
+                            "ignoring future-timestamped broker quote in Stage A merge"
+                        );
+                        continue;
+                    }
+                }
+                if should_prefer_broker_quote_at(out.get(&sym), &q, Some(eval_now)) {
                     out.insert(sym, q);
                 } else if let Some(existing) = out.get_mut(&sym) {
-                    let missing_book = existing.bid_price.filter(|p| p.is_positive()).is_none()
-                        || existing.ask_price.filter(|p| p.is_positive()).is_none();
+                    let missing_book = match (
+                        existing.bid_price.filter(|p| p.is_positive()),
+                        existing.ask_price.filter(|p| p.is_positive()),
+                    ) {
+                        (Some(b), Some(a)) => a < b,
+                        _ => true,
+                    };
                     if missing_book {
                         if let (Some(b), Some(a)) = (
                             q.bid_price.filter(|p| p.is_positive()),
                             q.ask_price.filter(|p| p.is_positive()),
                         ) {
-                            let within_60s = existing
+                            let parsed_pair = existing
                                 .timestamp_utc
                                 .as_deref()
                                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(s.trim()).ok())
-                                .zip(
-                                    q.timestamp_utc.as_deref().and_then(|s| {
-                                        chrono::DateTime::parse_from_rfc3339(s.trim()).ok()
-                                    }),
-                                )
-                                .is_some_and(|(et, ct)| (et - ct).num_seconds().abs() <= 60);
+                                .zip(q.timestamp_utc.as_deref().and_then(|s| {
+                                    chrono::DateTime::parse_from_rfc3339(s.trim()).ok()
+                                }));
+                            let within_60s =
+                                parsed_pair.is_some_and(|(et, ct)| (et - ct).num_seconds().abs() <= 60);
                             if a >= b && within_60s {
                                 existing.bid_price = Some(b);
                                 existing.ask_price = Some(a);
+                                if let Some((et, ct)) = parsed_pair {
+                                    if ct < et {
+                                        existing.timestamp_utc = q.timestamp_utc.clone();
+                                    }
+                                }
                             }
                         }
                     }
@@ -6758,7 +7298,12 @@ pub fn parse_live_quotes(quotes: &BTreeMap<String, Value>) -> BTreeMap<String, L
     for (sym, q) in quotes {
         let bid_price = quote_decimal_field(q, &["bid", "bid_price"]);
         let ask_price = quote_decimal_field(q, &["ask", "ask_price"]);
-        let timestamp_utc = ["as_of_utc", "timestamp_utc", "quote_timestamp_utc"]
+        let timestamp_utc = [
+            "as_of_utc",
+            "timestamp_utc",
+            "event_timestamp_utc",
+            "quote_timestamp_utc",
+        ]
             .iter()
             .find_map(|k| q.get(*k).and_then(Value::as_str))
             .map(str::trim)
@@ -7377,13 +7922,14 @@ fn parse_option_contract_from_raw(
         "P" | "PUT" => "PUT".to_string(),
         _ => return None,
     };
-    let exp_raw = obj
+    let expiration = obj
         .get("expiration")
         .or_else(|| obj.get("expiration_date"))
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| s.len() >= 10)?;
-    let expiration = exp_raw[..10].to_string();
+        .and_then(|s| s.get(..10))
+        .filter(|s| s.is_ascii())?
+        .to_string();
     let exp_date = NaiveDate::parse_from_str(&expiration, "%Y-%m-%d").ok()?;
     let dte = (exp_date - today_et).num_days();
     if require_dte_spread_liquidity {
@@ -7436,18 +7982,25 @@ fn parse_option_contract_from_raw(
         return None;
     }
 
-    let provided_occ = obj
+    let expected_root = crate::risk::symbol_underlying_root(canon_underlying);
+    let raw_provided_occ = obj
         .get("occ_symbol")
         .or_else(|| obj.get("contract_symbol"))
         .or_else(|| obj.get("contractSymbol"))
         .or_else(|| obj.get("symbol"))
         .and_then(Value::as_str)
-        .map(canonicalize_symbol)
-        .filter(|cand| {
-            parse_occ_option_symbol_full(cand).is_some_and(|(_, ot, st, exp)| {
-                ot == option_type && exp == expiration && (st.to_f64() - strike).abs() < 0.005
-            })
-        });
+        .map(canonicalize_symbol);
+    let mut provided_occ = None;
+    if let Some(cand) = raw_provided_occ {
+        if let Some((root, ot, st, exp)) = parse_occ_option_symbol_full(&cand) {
+            if crate::risk::symbol_underlying_root(&root) != expected_root {
+                return None;
+            }
+            if ot == option_type && exp == expiration && (st.to_f64() - strike).abs() < 0.005 {
+                provided_occ = Some(cand);
+            }
+        }
+    }
     let occ_symbol = provided_occ
         .or_else(|| format_occ_option_symbol(canon_underlying, &expiration, &option_type, strike))?;
 
@@ -7538,36 +8091,71 @@ pub fn max_affordable_option_contract_notional(
     }
     let nav = account.equity_nav.to_f64();
     if !nav.is_finite() || nav <= 0.0 {
-        return None;
+        return Some(0.0);
     }
     let mut cap = f64::INFINITY;
-    let cash = account.cash.to_f64();
-    if cash.is_finite() && cash > 0.0 {
+    if !policy.allow_margin {
+        let cash = account.cash.to_f64();
+        if !cash.is_finite() || cash <= 0.0 {
+            return Some(0.0);
+        }
         cap = cap.min(cash);
+        if let Some(nmbp) = account.non_marginable_buying_power {
+            let nm = nmbp.to_f64();
+            if !nm.is_finite() || nm <= 0.0 {
+                return Some(0.0);
+            }
+            cap = cap.min(nm);
+        }
+    }
+    let bp = account.buying_power.to_f64();
+    if !bp.is_finite() || bp <= 0.0 {
+        return Some(0.0);
+    }
+    cap = cap.min(bp);
+    if let Some(max_ord) = policy.max_order_notional_usd {
+        let v = max_ord.to_f64();
+        if !v.is_finite() || v <= 0.0 {
+            return Some(0.0);
+        }
+        cap = cap.min(v);
     }
     if let Some(single_opt_pct) = policy.max_single_option_position_pct {
         let v = single_opt_pct.to_f64();
-        if v.is_finite() && v > 0.0 {
-            cap = cap.min(nav * v);
+        if !v.is_finite() || v <= 0.0 {
+            return Some(0.0);
         }
+        cap = cap.min(nav * v);
     }
     let total_opt_pct = policy.max_options_allocation_pct.to_f64();
-    if total_opt_pct.is_finite() && total_opt_pct > 0.0 {
-        let existing_opt_mv: f64 = account
-            .positions
-            .iter()
-            .filter(|p| p.asset_type == AssetType::Option && !p.quantity.is_zero())
-            .map(|p| p.market_value.to_f64().abs())
-            .sum();
-        let remaining_opt_budget = (nav * total_opt_pct - existing_opt_mv).max(0.0);
-        cap = cap.min(remaining_opt_budget);
+    if !total_opt_pct.is_finite() || total_opt_pct <= 0.0 {
+        return Some(0.0);
     }
+    let existing_opt_mv: f64 = account
+        .positions
+        .iter()
+        .filter(|p| p.asset_type == AssetType::Option && !p.quantity.is_zero())
+        .map(|p| p.market_value.to_f64().abs())
+        .sum();
+    let remaining_opt_budget = (nav * total_opt_pct - existing_opt_mv).max(0.0);
+    cap = cap.min(remaining_opt_budget);
     let single_pos_pct = policy.max_single_position_pct.to_f64();
-    if single_pos_pct.is_finite() && single_pos_pct > 0.0 {
-        cap = cap.min(nav * single_pos_pct);
+    if !single_pos_pct.is_finite() || single_pos_pct <= 0.0 {
+        return Some(0.0);
+    }
+    cap = cap.min(nav * single_pos_pct);
+    if let Some(cap_res) =
+        crate::risk::compute_invested_capital_cap_state(policy, account, &[], &BTreeMap::new())
+    {
+        match cap_res {
+            Ok(st) => {
+                cap = cap.min(st.remaining_investable_headroom_usd.to_f64().max(0.0));
+            }
+            Err(_) => return Some(0.0),
+        }
     }
     if cap.is_finite() {
-        Some(cap)
+        Some(cap.max(0.0))
     } else {
         None
     }
@@ -7588,6 +8176,26 @@ pub fn filter_and_curate_option_chain_with_budget(
     fallback_spot: Option<f64>,
     today_et: NaiveDate,
     max_contract_notional: Option<f64>,
+) -> Option<HydratedOptionChain> {
+    filter_and_curate_option_chain_inner(
+        raw,
+        underlying,
+        fallback_spot,
+        today_et,
+        max_contract_notional,
+        None,
+        None,
+    )
+}
+
+fn filter_and_curate_option_chain_inner(
+    raw: &Value,
+    underlying: &str,
+    fallback_spot: Option<f64>,
+    today_et: NaiveDate,
+    max_contract_notional: Option<f64>,
+    freshness: Option<(DateTime<Utc>, i64)>,
+    held_occ_for_sym: Option<&BTreeSet<String>>,
 ) -> Option<HydratedOptionChain> {
     let canon_underlying = canonicalize_symbol(underlying);
     if canon_underlying.is_empty() {
@@ -7619,6 +8227,17 @@ pub fn filter_and_curate_option_chain_with_budget(
         .unwrap_or("")
         .trim()
         .to_string();
+    if let (Some((now_utc, max_age_secs)), false) = (freshness, as_of_utc.is_empty()) {
+        if !quote_time_is_fresh(&as_of_utc, now_utc, max_age_secs) {
+            tracing::debug!(
+                symbol = %canon_underlying,
+                as_of_utc = %as_of_utc,
+                max_age_secs,
+                "rejecting stale or future-timestamped option chain"
+            );
+            return None;
+        }
+    }
     let pricing_source = raw
         .get("pricing_source")
         .and_then(Value::as_str)
@@ -7636,34 +8255,54 @@ pub fn filter_and_curate_option_chain_with_budget(
     let mut calls: Vec<HydratedOptionContract> = Vec::new();
     let mut puts: Vec<HydratedOptionContract> = Vec::new();
     let mut seen_occ: BTreeSet<String> = BTreeSet::new();
+    let allow_new_entries = max_contract_notional.is_none_or(|m| m > 0.0);
 
-    for item in raw_contracts {
-        let Some(contract) =
-            parse_option_contract_from_raw(item, &canon_underlying, today_et, true)
-        else {
-            continue;
-        };
-        if let Some(max_notional) = max_contract_notional {
-            let ask_or_mark = contract
-                .ask
-                .filter(|&a| a.is_finite() && a > 0.0)
-                .unwrap_or(contract.mark);
-            if !ask_or_mark.is_finite() || ask_or_mark * 100.0 > max_notional + 1e-6 {
+    if allow_new_entries {
+        for item in raw_contracts {
+            let Some(contract) =
+                parse_option_contract_from_raw(item, &canon_underlying, today_et, true)
+            else {
+                continue;
+            };
+            if let Some(max_notional) = max_contract_notional {
+                let ask_or_mark = contract
+                    .ask
+                    .filter(|&a| a.is_finite() && a > 0.0)
+                    .unwrap_or(contract.mark);
+                if !ask_or_mark.is_finite() || ask_or_mark * 100.0 > max_notional + 1e-6 {
+                    continue;
+                }
+            }
+            if !seen_occ.insert(contract.occ_symbol.clone()) {
                 continue;
             }
-        }
-        if !seen_occ.insert(contract.occ_symbol.clone()) {
-            continue;
-        }
-        if contract.option_type == "CALL" {
-            calls.push(contract);
-        } else {
-            puts.push(contract);
+            if contract.option_type == "CALL" {
+                calls.push(contract);
+            } else {
+                puts.push(contract);
+            }
         }
     }
 
-    let curated_calls = curate_option_side(calls, true, spot_price, MAX_HYDRATED_CONTRACTS_PER_SIDE);
-    let curated_puts = curate_option_side(puts, false, spot_price, MAX_HYDRATED_CONTRACTS_PER_SIDE);
+    let mut curated_calls =
+        curate_option_side(calls, true, spot_price, MAX_HYDRATED_CONTRACTS_PER_SIDE);
+    let mut curated_puts =
+        curate_option_side(puts, false, spot_price, MAX_HYDRATED_CONTRACTS_PER_SIDE);
+
+    if let Some(held_targets) = held_occ_for_sym.filter(|s| !s.is_empty()) {
+        let held_map =
+            extract_option_contracts_for_symbols(raw, &canon_underlying, today_et, held_targets);
+        for (occ, contract) in held_map {
+            if contract.option_type == "CALL" {
+                if !curated_calls.iter().any(|c| c.occ_symbol == occ) {
+                    curated_calls.push(contract);
+                }
+            } else if !curated_puts.iter().any(|c| c.occ_symbol == occ) {
+                curated_puts.push(contract);
+            }
+        }
+    }
+
     if curated_calls.is_empty() && curated_puts.is_empty() {
         return None;
     }
@@ -7686,25 +8325,59 @@ async fn hydrate_option_chains(
     discovery_meta: &BTreeMap<String, (String, String)>,
     quotes: &BTreeMap<String, Value>,
     ground_truth: &mut BTreeMap<String, GroundTruthPackProto>,
+    positions: &[crate::risk::PositionSnapshot],
     subscription_warnings: &mut Vec<String>,
     platform_unreachable: &mut bool,
     max_contract_notional: Option<f64>,
+    max_quote_age_secs: i64,
     now_utc: DateTime<Utc>,
 ) -> BTreeMap<String, HydratedOptionChain> {
-    let candidates = select_option_chain_candidates(
-        watched_symbols,
-        symbols,
-        discovery_meta,
-        ground_truth,
-        MAX_OPTION_CHAIN_FETCH_ATTEMPTS,
-    );
+    let mut held_occ_by_underlying: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for pos in positions {
+        if pos.asset_type == AssetType::Option && !pos.quantity.is_zero() {
+            let occ = canonicalize_symbol(&pos.symbol);
+            if !occ.is_empty() {
+                let root = crate::risk::symbol_underlying_root(&occ);
+                if !root.is_empty() {
+                    held_occ_by_underlying.entry(root).or_default().insert(occ);
+                }
+            }
+        }
+    }
+    let zero_budget = max_contract_notional.is_some_and(|c| c <= 0.0);
+    if zero_budget && held_occ_by_underlying.is_empty() {
+        return BTreeMap::new();
+    }
+
+    let mut candidates: Vec<String> = Vec::new();
+    for root in held_occ_by_underlying.keys() {
+        if !candidates.contains(root) {
+            candidates.push(root.clone());
+        }
+    }
+    if !zero_budget {
+        for sym in select_option_chain_candidates(
+            watched_symbols,
+            symbols,
+            discovery_meta,
+            ground_truth,
+            MAX_OPTION_CHAIN_FETCH_ATTEMPTS,
+        ) {
+            if !candidates.contains(&sym) {
+                candidates.push(sym);
+            }
+        }
+    }
     let today_et = now_utc.with_timezone(&New_York).date_naive();
     let expires_at_utc = (now_utc + chrono::Duration::minutes(15)).to_rfc3339();
     let mut hydrated: BTreeMap<String, HydratedOptionChain> = BTreeMap::new();
+    let max_total_chains = MAX_HYDRATED_OPTION_CHAINS.max(held_occ_by_underlying.len());
 
     for sym in candidates {
-        if *platform_unreachable || hydrated.len() >= MAX_HYDRATED_OPTION_CHAINS {
-            break;
+        let held_for_sym = held_occ_by_underlying.get(&sym);
+        let is_held_underlying = held_for_sym.is_some();
+        if *platform_unreachable || (!is_held_underlying && hydrated.len() >= max_total_chains) {
+            continue;
         }
         let fallback_spot = ground_truth
             .get(&sym)
@@ -7719,12 +8392,14 @@ async fn hydrate_option_chains(
 
         match client.get_options_chain(&sym, None).await {
             Ok(raw) => {
-                if let Some(chain) = filter_and_curate_option_chain_with_budget(
+                if let Some(chain) = filter_and_curate_option_chain_inner(
                     &raw,
                     &sym,
                     fallback_spot,
                     today_et,
                     max_contract_notional,
+                    Some((now_utc, max_quote_age_secs)),
+                    held_for_sym,
                 ) {
                     let all_contracts: Vec<HydratedOptionContract> =
                         chain.all_contracts().cloned().collect();
@@ -7742,11 +8417,7 @@ async fn hydrate_option_chains(
                                         now_utc.timestamp()
                                     ),
                                     symbol: sym.clone(),
-                                    as_of_utc: if chain.as_of_utc.is_empty() {
-                                        now_utc.to_rfc3339()
-                                    } else {
-                                        chain.as_of_utc.clone()
-                                    },
+                                    as_of_utc: chain.as_of_utc.clone(),
                                     snapshot_sha256: String::new(),
                                     spot_price: Some(spot_dec),
                                     numeric_ground_truth: numeric,
@@ -7761,7 +8432,7 @@ async fn hydrate_option_chains(
                 } else {
                     tracing::debug!(
                         symbol = %sym,
-                        "options chain returned no liquid >= 1 DTE contracts; skipping symbol"
+                        "options chain returned no liquid >= 1 DTE contracts (or failed freshness); skipping symbol"
                     );
                 }
             }
@@ -7992,9 +8663,9 @@ async fn cleanup_stale_opening_entry_orders(
     interval_seconds: u64,
     now_utc: DateTime<Utc>,
     dry_run: bool,
-) -> usize {
+) -> (usize, BTreeSet<String>) {
     if open_orders.is_empty() {
-        return 0;
+        return (0, BTreeSet::new());
     }
     let (tracked_exit_order_ids, mut tracked_entry_order_ids) = order_context::tracked(runtime_state);
     for (ord_id, rec) in &runtime_state.pending_orders {
@@ -8044,7 +8715,7 @@ async fn cleanup_stale_opening_entry_orders(
         .collect();
 
     if stale_candidates.is_empty() {
-        return 0;
+        return (0, BTreeSet::new());
     }
 
     if dry_run {
@@ -8061,7 +8732,7 @@ async fn cleanup_stale_opening_entry_orders(
                 "dry-run: would cancel stale unfilled opening entry limit order to free buying power"
             );
         }
-        return 0;
+        return (0, BTreeSet::new());
     }
 
     let mut cancelled_ids: Vec<String> = Vec::new();
@@ -8104,7 +8775,7 @@ async fn cleanup_stale_opening_entry_orders(
     }
 
     if cancelled_ids.is_empty() {
-        return 0;
+        return (0, BTreeSet::new());
     }
 
     let cancelled_set: HashSet<&str> = cancelled_ids.iter().map(String::as_str).collect();
@@ -8130,8 +8801,10 @@ async fn cleanup_stale_opening_entry_orders(
     }
 
     // Mark confirmed unfilled cancelled entry plans/orders cleanly so ExitOrderManager doesn't
-    // keep polling a cancelled entry order.
+    // keep polling a cancelled entry order. Fail closed when get_order_status errors so a filled
+    // order whose status read failed is never silently discarded.
     let now_iso = Utc::now().to_rfc3339();
+    let mut confirmed_canceled: BTreeSet<String> = BTreeSet::new();
     for oid in &cancelled_ids {
         let confirmed_unfilled_canceled = match broker.get_order_status(oid).await {
             Ok(st) => {
@@ -8139,10 +8812,18 @@ async fn cleanup_stale_opening_entry_orders(
                 matches!(sl.as_str(), "canceled" | "cancelled" | "expired")
                     && st.filled_quantity.is_zero()
             }
-            Err(_) => !open_orders.iter().any(|o| o.broker_order_ref == *oid),
+            Err(err) => {
+                tracing::warn!(
+                    broker_order_ref = %oid,
+                    error = %err,
+                    "get_order_status failed after cancelling stale entry order; keeping pending order/exit plan until verified"
+                );
+                false
+            }
         };
         if confirmed_unfilled_canceled {
             runtime_state.complete_pending_order(oid);
+            confirmed_canceled.insert(oid.clone());
             if let Some(plan) = runtime_state.pending_exit_plans.get_mut(oid) {
                 if plan.status == PendingExitPlanStatus::AwaitingEntryFill {
                     plan.status = PendingExitPlanStatus::Canceled;
@@ -8152,7 +8833,7 @@ async fn cleanup_stale_opening_entry_orders(
         }
     }
 
-    cancelled_ids.len()
+    (cancelled_ids.len(), confirmed_canceled)
 }
 
 /// Minimum local client-side spacing (seconds) between periodic strategy-review trigger probes.
@@ -8650,6 +9331,7 @@ mod tests {
         let small_account = AccountSnapshot {
             equity_nav: FixedDecimal::from_i64(10_000).unwrap(),
             cash: FixedDecimal::from_i64(4_750).unwrap(),
+            buying_power: FixedDecimal::from_i64(4_750).unwrap(),
             ..AccountSnapshot::default()
         };
         let policy = RiskPolicy {
@@ -9550,6 +10232,7 @@ mod tests {
             &risk_ctx,
             None,
             false,
+            None,
         )
         .await
         .unwrap();
@@ -9661,8 +10344,8 @@ mod tests {
             expiration: None,
             position_intent: None,
             extended_hours: false,
-            time_in_force: Some("day".to_string()),
-            order_class: Some(crate::risk::OrderClass::Simple),
+            time_in_force: Some("gtc".to_string()),
+            order_class: Some(crate::risk::OrderClass::Bracket),
             take_profit_price: Some(fd("132")),
             stop_loss_price: Some(fd("82")),
             stop_loss_limit_price: None,
@@ -9697,6 +10380,7 @@ mod tests {
                 &risk_ctx,
                 None,
                 false,
+                None,
             )
             .await
             .unwrap();
@@ -9704,6 +10388,80 @@ mod tests {
             assert_eq!(rec.orders_cancelled, 0);
             assert_eq!(rec.orders_to_submit.len(), 1);
         }
+
+        // Verify a preserved prefixed agent order (`qv-ag-`) forces Stage A re-evaluation with
+        // `agent_order_prefix = None` so its exposure is counted against `max_single_position_pct`.
+        let preserved_rth_buy = OpenOrder {
+            broker_order_ref: "bb-rth-bracket".to_string(),
+            client_order_id: "qv-ag-bb-rth-buy".to_string(),
+            symbol: "BB".to_string(),
+            asset_type: AssetType::Equity,
+            side: OrderSide::Buy,
+            order_type: crate::risk::OrderType::Limit,
+            quantity: fd("40"),
+            filled_quantity: FixedDecimal::ZERO,
+            remaining_quantity: fd("40"),
+            notional: None,
+            limit_price: Some(fd("102")),
+            stop_price: None,
+            status: "new".to_string(),
+            order_class: Some("bracket".to_string()),
+            time_in_force: Some("gtc".to_string()),
+            submitted_at_utc: None,
+            parent_order_id: None,
+        };
+        let ext_clock = MarketClock::from_session(
+            "2026-12-15T21:30:00Z".to_string(),
+            MarketSession::AfterHours,
+            crate::permission::ScheduleMode::Hours23_5,
+            "2026-12-16T14:30:00Z".to_string(),
+            "2026-12-15T21:00:00Z".to_string(),
+        );
+        let mut ext_policy = risk_policy.clone();
+        ext_policy.allow_extended_hours = true;
+        ext_policy.require_bracket_on_entry = false;
+        let mut ext_buy = addon_buy.clone();
+        ext_buy.extended_hours = true;
+        ext_buy.time_in_force = Some("day".to_string());
+        ext_buy.order_class = Some(crate::risk::OrderClass::Simple);
+        let ext_now = chrono::DateTime::parse_from_rfc3339("2026-12-15T21:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let ext_ctx = RiskEvalContext {
+            now_utc: ext_now,
+            market_clock: Some(&ext_clock),
+            agent_order_prefix: Some("qv-ag-"),
+            ..risk_ctx.clone()
+        };
+        let mut rejected_cap = Vec::new();
+        let rec_cap = reconcile_open_orders(
+            &broker,
+            &ext_policy,
+            &mut pre_snapshot,
+            &ledger,
+            FixedDecimal::ZERO,
+            &spot_prices,
+            &[preserved_rth_buy],
+            "qv-ag-",
+            &HashSet::new(),
+            &HashSet::new(),
+            vec![ext_buy],
+            &mut rejected_cap,
+            &ext_ctx,
+            None,
+            false,
+            Some(ext_now),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rec_cap.orders_cancelled, 0);
+        assert!(rec_cap.orders_to_submit.is_empty());
+        assert!(
+            rejected_cap
+                .iter()
+                .any(|r| r.code == "MAX_SINGLE_POSITION_EXCEEDED"),
+            "expected MAX_SINGLE_POSITION_EXCEEDED when preserved qv-ag- RTH buy is counted under agent_order_prefix=None, got {rejected_cap:?}"
+        );
     }
 
     #[tokio::test]
@@ -9797,7 +10555,7 @@ mod tests {
         };
         let parent_tp = OpenOrder {
             broker_order_ref: "bb-tp".to_string(),
-            client_order_id: "exit_bb_tp".to_string(),
+            client_order_id: "exit_ag_bb_tp".to_string(),
             symbol: "BB".to_string(),
             asset_type: AssetType::Equity,
             side: OrderSide::Sell,
@@ -9817,7 +10575,7 @@ mod tests {
         // Child SL has `order_class: None`, linked via `parent_order_id: Some("bb-tp")`.
         let child_sl = OpenOrder {
             broker_order_ref: "bb-sl".to_string(),
-            client_order_id: "exit_bb_sl".to_string(),
+            client_order_id: "exit_ag_bb_sl".to_string(),
             order_type: crate::risk::OrderType::StopLimit,
             limit_price: Some(fd("94")),
             stop_price: Some(fd("95")),
@@ -10406,6 +11164,299 @@ mod tests {
         assert!(quotes["TQQQ"]["ask"].is_null());
         assert!(!ground_truth["TQQQ"].numeric_ground_truth.contains_key("bid_price"));
 
+        srv.abort();
+    }
+
+    #[test]
+    fn quote_freshness_backfill_crossed_and_future_skew_guards() {
+        let now: DateTime<Utc> = "2026-12-21T15:00:00Z".parse().unwrap();
+        assert!(quote_time_is_fresh("2026-12-21T15:00:00Z", now, 300));
+        assert!(!quote_time_is_fresh("2026-12-21T15:00:01Z", now, 300));
+        assert_eq!(clamp_quote_age_secs(300), 300);
+        assert!(clamp_quote_age_secs(u64::MAX) > 0);
+        assert!(chrono::Duration::try_seconds(clamp_quote_age_secs(u64::MAX)).is_some());
+
+        // Crossed book is treated as missing valid two-sided book.
+        assert!(quote_missing_two_sided_book(&serde_json::json!({"bid": 101.0, "ask": 100.0})));
+        assert!(!quote_missing_two_sided_book(&serde_json::json!({"bid": 100.0, "ask": 101.0})));
+
+        // quote_timestamp_utc is read by quote_needs_broker_refresh.
+        assert!(!quote_needs_broker_refresh(
+            &serde_json::json!({"quote_timestamp_utc": "2026-12-21T14:59:30Z", "source": "live"}),
+            now,
+            300
+        ));
+
+        // Future-skewed platform quote must not block a valid non-future broker quote.
+        let future_plat = LiveQuote {
+            symbol: "AAPL".into(),
+            bid_price: None,
+            ask_price: None,
+            last_price: Some(FixedDecimal::from_i64(200).unwrap()),
+            timestamp_utc: Some("2026-12-21T15:05:00Z".into()),
+        };
+        let valid_broker = LiveQuote {
+            symbol: "AAPL".into(),
+            bid_price: Some(FixedDecimal::from_i64(199).unwrap()),
+            ask_price: Some(FixedDecimal::from_i64(201).unwrap()),
+            last_price: Some(FixedDecimal::from_i64(200).unwrap()),
+            timestamp_utc: Some("2026-12-21T14:59:50Z".into()),
+        };
+        assert!(should_prefer_broker_quote_at(Some(&future_plat), &valid_broker, Some(now)));
+        // Slight NTP/RPC skew (<= 5s) is accepted; excessive future skew (> 5s) is rejected.
+        let slight_skew_broker = LiveQuote {
+            timestamp_utc: Some("2026-12-21T15:00:03Z".into()),
+            ..valid_broker.clone()
+        };
+        assert!(should_prefer_broker_quote_at(None, &slight_skew_broker, Some(now)));
+        assert!(should_prefer_broker_quote_at(Some(&valid_broker), &slight_skew_broker, Some(now)));
+        let future_broker = LiveQuote {
+            timestamp_utc: Some("2026-12-21T15:01:00Z".into()),
+            ..valid_broker.clone()
+        };
+        assert!(!should_prefer_broker_quote_at(None, &future_broker, Some(now)));
+        assert!(!should_prefer_broker_quote_at(Some(&valid_broker), &future_broker, Some(now)));
+
+        // Backfilling older broker bid/ask onto newer last-only quote preserves older timestamp & rejects >60s gap.
+        let mut quotes = BTreeMap::from([(
+            "QQQ".to_string(),
+            serde_json::json!({"price": 500.0, "as_of_utc": "2026-12-21T15:00:00Z", "source": "live"}),
+        )]);
+        let mut gt = BTreeMap::new();
+        let older_broker_10s = LiveQuote {
+            symbol: "QQQ".into(),
+            bid_price: Some(FixedDecimal::from_i64(499).unwrap()),
+            ask_price: Some(FixedDecimal::from_i64(501).unwrap()),
+            last_price: Some(FixedDecimal::from_i64(500).unwrap()),
+            timestamp_utc: Some("2026-12-21T14:59:50Z".into()),
+        };
+        apply_broker_quotes(
+            BTreeMap::from([("QQQ".into(), older_broker_10s)]),
+            &mut quotes,
+            &mut gt,
+            &BTreeMap::new(),
+            BTreeSet::new(),
+            now,
+            300,
+            false,
+        );
+        assert_eq!(quotes["QQQ"]["bid"], 499.0);
+        assert_eq!(quotes["QQQ"]["as_of_utc"], "2026-12-21T14:59:50Z");
+
+        let mut quotes_gap = BTreeMap::from([(
+            "QQQ".to_string(),
+            serde_json::json!({"price": 500.0, "as_of_utc": "2026-12-21T15:00:00Z", "source": "live"}),
+        )]);
+        let older_broker_90s = LiveQuote {
+            symbol: "QQQ".into(),
+            bid_price: Some(FixedDecimal::from_i64(499).unwrap()),
+            ask_price: Some(FixedDecimal::from_i64(501).unwrap()),
+            last_price: Some(FixedDecimal::from_i64(500).unwrap()),
+            timestamp_utc: Some("2026-12-21T14:58:30Z".into()),
+        };
+        apply_broker_quotes(
+            BTreeMap::from([("QQQ".into(), older_broker_90s)]),
+            &mut quotes_gap,
+            &mut gt,
+            &BTreeMap::new(),
+            BTreeSet::new(),
+            now,
+            300,
+            false,
+        );
+        assert!(quotes_gap["QQQ"].get("bid").is_none());
+    }
+
+    #[test]
+    fn option_chain_inner_rejects_stale_and_preserves_held_occ_at_zero_budget() {
+        let now: DateTime<Utc> = "2026-06-01T15:00:00Z".parse().unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
+        let raw_stale = serde_json::json!({
+            "status": "ok",
+            "symbol": "NVDA",
+            "spot_price": 150.0,
+            "as_of_utc": "2026-06-01T14:00:00Z",
+            "contracts": [
+                {"expiration": "2026-06-19", "option_type": "CALL", "strike": 150.0, "bid": 5.0, "ask": 5.2, "volume": 500, "open_interest": 1000}
+            ]
+        });
+        assert!(filter_and_curate_option_chain_inner(
+            &raw_stale,
+            "NVDA",
+            Some(150.0),
+            today,
+            Some(1000.0),
+            Some((now, 300)),
+            None,
+        )
+        .is_none());
+
+        let raw_fresh = serde_json::json!({
+            "status": "ok",
+            "symbol": "NVDA",
+            "spot_price": 150.0,
+            "as_of_utc": "2026-06-01T14:59:30Z",
+            "contracts": [
+                {"expiration": "2026-06-19", "option_type": "CALL", "strike": 150.0, "bid": 15.0, "ask": 15.5, "volume": 500, "open_interest": 1000}
+            ]
+        });
+        let held = BTreeSet::from(["NVDA260619C00150000".to_string()]);
+        // Zero budget drops new entries, but preserves held OCC contract.
+        let chain = filter_and_curate_option_chain_inner(
+            &raw_fresh,
+            "NVDA",
+            Some(150.0),
+            today,
+            Some(0.0),
+            Some((now, 300)),
+            Some(&held),
+        )
+        .expect("held OCC contract must be preserved even at zero budget");
+        assert_eq!(chain.calls.len(), 1);
+        assert_eq!(chain.calls[0].occ_symbol, "NVDA260619C00150000");
+
+        // Remote template clamp rejects NaN / out-of-range max_single_option_position_pct & max_daily_drawdown_pct.
+        let base = TemplateRiskProfile {
+            max_single_option_position_pct: Some(0.05),
+            max_daily_drawdown_pct: Some(0.03),
+            ..TemplateRiskProfile::default()
+        };
+        let bad = TemplateRiskProfile {
+            max_single_option_position_pct: Some(f64::NAN),
+            max_daily_drawdown_pct: Some(-0.5),
+            ..base.clone()
+        };
+        let clamped = clamp_remote_risk_profile(&bad, &base);
+        assert_eq!(clamped.max_single_option_position_pct, Some(0.05));
+        assert_eq!(clamped.max_daily_drawdown_pct, Some(0.03));
+    }
+
+    #[tokio::test]
+    async fn cleanup_stale_entry_fails_closed_on_status_error() {
+        use bytes::Bytes;
+        use http_body_util::Full;
+        use hyper::service::service_fn;
+        use hyper::{Request, Response, StatusCode};
+        use hyper_util::rt::TokioIo;
+        use std::convert::Infallible;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(|req: Request<hyper::body::Incoming>| async move {
+                        let (code, body) = match (req.method().as_str(), req.uri().path()) {
+                            ("DELETE", "/v1/orders/ord-stale-1") => (204u16, ""),
+                            ("GET", "/v1/orders") => (200u16, r#"{"orders":[]}"#),
+                            ("GET", "/v1/orders/ord-stale-1") => (500u16, r#"{"error":"boom"}"#),
+                            _ => (200u16, "{}"),
+                        };
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::from_u16(code).unwrap())
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(body)))
+                                .unwrap(),
+                        )
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, svc)
+                        .await;
+                });
+            }
+        });
+        let broker = crate::broker::gateway::TradeGatewayBroker::new(
+            format!("http://127.0.0.1:{}", addr.port()),
+            Some("tok".into()),
+            ExecutionEnv::Paper,
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        let now: DateTime<Utc> = "2026-06-15T15:30:00Z".parse().unwrap();
+        let prefix = agent_order_id_prefix("ag-stale");
+        let mut open = vec![OpenOrder {
+            broker_order_ref: "ord-stale-1".into(),
+            client_order_id: format!("{prefix}1"),
+            symbol: "NVDA".into(),
+            asset_type: AssetType::Equity,
+            side: OrderSide::Buy,
+            order_type: OrderType::Limit,
+            quantity: FixedDecimal::from_i64(5).unwrap(),
+            filled_quantity: FixedDecimal::ZERO,
+            remaining_quantity: FixedDecimal::from_i64(5).unwrap(),
+            notional: None,
+            limit_price: Some(FixedDecimal::from_i64(100).unwrap()),
+            stop_price: None,
+            status: "new".into(),
+            order_class: Some("simple".into()),
+            time_in_force: Some("day".into()),
+            submitted_at_utc: Some((now - chrono::Duration::seconds(3600)).to_rfc3339()),
+            parent_order_id: None,
+        }];
+        let mut snap = AccountSnapshot::default();
+        let mut rt = AgentRuntimeState::default();
+        rt.record_pending_order(
+            "ord-stale-1",
+            PendingOrderRecord {
+                client_order_id: format!("{prefix}1"),
+                symbol: "NVDA".into(),
+                side: OrderSide::Buy,
+                intent_commit_id: String::new(),
+                intent_reveal_nonce: String::new(),
+                close_avg_cost: None,
+                created_at_utc: now.to_rfc3339(),
+                streak_applied: false,
+                rationale: "test".into(),
+                run_id: "r".into(),
+                completed: false,
+            },
+        );
+        rt.record_pending_exit_plan(PendingExitPlan {
+            entry_order_id: "ord-stale-1".into(),
+            client_order_id: format!("{prefix}1"),
+            symbol: "NVDA".into(),
+            asset_type: AssetType::Equity,
+            side: OrderSide::Buy,
+            qty: FixedDecimal::from_i64(5).unwrap(),
+            entry_price: Some(FixedDecimal::from_i64(100).unwrap()),
+            take_profit_price: Some(FixedDecimal::from_i64(120).unwrap()),
+            stop_loss_price: Some(FixedDecimal::from_i64(90).unwrap()),
+            stop_loss_limit_price: None,
+            bracket_attached_natively: false,
+            exit_order_ids: Vec::new(),
+            status: PendingExitPlanStatus::AwaitingEntryFill,
+            created_at_utc: now.to_rfc3339(),
+            updated_at_utc: now.to_rfc3339(),
+        });
+        let (cancelled_n, confirmed) = cleanup_stale_opening_entry_orders(
+            &broker,
+            &RiskPolicy::default(),
+            &mut snap,
+            &mut open,
+            &mut rt,
+            &prefix,
+            None,
+            MarketSession::Regular,
+            300,
+            now,
+            false,
+        )
+        .await;
+        assert_eq!(cancelled_n, 1);
+        assert!(confirmed.is_empty(), "500 from get_order_status must not confirm cancel");
+        assert!(!rt.pending_orders["ord-stale-1"].completed);
+        assert_eq!(
+            rt.pending_exit_plans["ord-stale-1"].status,
+            PendingExitPlanStatus::AwaitingEntryFill
+        );
         srv.abort();
     }
 }

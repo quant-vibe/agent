@@ -36,6 +36,8 @@ impl FixedDecimal {
     pub const ZERO: Self = Self(0);
     pub const ONE: Self = Self(NANOS_PER_UNIT);
     pub const HUNDRED: Self = Self(100 * NANOS_PER_UNIT);
+    pub const MAX: Self = Self(i128::MAX);
+    pub const MIN: Self = Self(i128::MIN);
 
     #[inline]
     pub const fn from_scaled_nanos(nanos: i128) -> Self {
@@ -223,14 +225,95 @@ impl FixedDecimal {
         self.checked_neg()
     }
 
+    #[inline]
+    pub const fn saturating_add(self, rhs: Self) -> Self {
+        Self(self.0.saturating_add(rhs.0))
+    }
+
+    #[inline]
+    pub const fn saturating_sub(self, rhs: Self) -> Self {
+        Self(self.0.saturating_sub(rhs.0))
+    }
+
     /// Fractional ratio `numerator / denominator` (e.g., `0.05` for 5%).
     pub fn pct_ratio(numerator: Self, denominator: Self) -> Result<Self, DecimalError> {
         numerator.checked_div(denominator)
     }
 
-    /// Percentage points `(numerator / denominator) * 100` (e.g., `5.0` for 5%).
+    /// Percentage points `(numerator * 100) / denominator` (e.g., `5.0` for 5%),
+    /// scaled before dividing with a single half-away-from-zero round to avoid
+    /// double-rounding and precision loss.
     pub fn pct_points(numerator: Self, denominator: Self) -> Result<Self, DecimalError> {
-        numerator.checked_div(denominator)?.checked_mul(Self::HUNDRED)
+        const PCT_SCALE: u64 = 100 * (NANOS_PER_UNIT as u64); // 10^11
+        const PCT_SCALE_I128: i128 = PCT_SCALE as i128;
+        const PCT_SCALE_U128: u128 = PCT_SCALE as u128;
+
+        if denominator.0 == 0 {
+            return Err(DecimalError::DivisionByZero);
+        }
+        let q = numerator
+            .0
+            .checked_div(denominator.0)
+            .ok_or(DecimalError::Overflow)?;
+        let r = numerator
+            .0
+            .checked_rem(denominator.0)
+            .ok_or(DecimalError::Overflow)?;
+        let hi = q
+            .checked_mul(PCT_SCALE_I128)
+            .ok_or(DecimalError::Overflow)?;
+        if r == 0 {
+            return Ok(Self(hi));
+        }
+
+        let r_abs = r.unsigned_abs();
+        let d_abs = denominator.0.unsigned_abs();
+        let (mut lo_abs, rem_abs) = if let Some(scaled_r) = r_abs.checked_mul(PCT_SCALE_U128) {
+            (scaled_r / d_abs, scaled_r % d_abs)
+        } else {
+            // Exact overflow-free (r_abs * PCT_SCALE) / d_abs via binary doubling
+            // (holds for all 0 < r_abs < d_abs <= 2^127).
+            let mut acc_q: u128 = 0;
+            let mut acc_r: u128 = 0;
+            let mut base_q: u128 = 0;
+            let mut base_r: u128 = r_abs;
+            let mut s = PCT_SCALE;
+            while s > 0 {
+                if s & 1 == 1 {
+                    acc_q += base_q;
+                    let gap = d_abs - base_r;
+                    if acc_r >= gap {
+                        acc_r -= gap;
+                        acc_q += 1;
+                    } else {
+                        acc_r += base_r;
+                    }
+                }
+                s >>= 1;
+                if s > 0 {
+                    base_q <<= 1;
+                    let gap = d_abs - base_r;
+                    if base_r >= gap {
+                        base_r -= gap;
+                        base_q += 1;
+                    } else {
+                        base_r <<= 1;
+                    }
+                }
+            }
+            (acc_q, acc_r)
+        };
+
+        if rem_abs > 0 && rem_abs >= d_abs - rem_abs {
+            lo_abs += 1;
+        }
+        let negative = (numerator.0 < 0) ^ (denominator.0 < 0);
+        let lo = if negative {
+            -(lo_abs as i128)
+        } else {
+            lo_abs as i128
+        };
+        hi.checked_add(lo).map(Self).ok_or(DecimalError::Overflow)
     }
 
     /// Truncates toward zero to whole units (useful for whole-share quantity sizing).
@@ -348,10 +431,17 @@ impl<'de> Deserialize<'de> for FixedDecimal {
     }
 }
 
+const MAX_DECIMAL_INPUT_LEN: usize = 1024;
+
 fn parse_decimal_str(raw: &str, allow_rounding: bool) -> Result<FixedDecimal, DecimalError> {
     let s = raw.trim();
     if s.is_empty() {
         return Err(DecimalError::InvalidFormat(raw.to_string()));
+    }
+    if s.len() > MAX_DECIMAL_INPUT_LEN {
+        return Err(DecimalError::InvalidFormat(format!(
+            "decimal string exceeds maximum length of {MAX_DECIMAL_INPUT_LEN} bytes"
+        )));
     }
     let (negative, rest) = if let Some(stripped) = s.strip_prefix('-') {
         (true, stripped)
@@ -365,18 +455,35 @@ fn parse_decimal_str(raw: &str, allow_rounding: bool) -> Result<FixedDecimal, De
     }
 
     // Optional scientific notation suffix (`e` or `E` with signed integer exponent).
-    let (mantissa, exp10): (&str, i32) = if let Some(e_idx) = rest.find(['e', 'E']) {
+    // Validate syntax here; defer overflow/underflow checks until we inspect whether the
+    // mantissa is identically zero (e.g. `0e31` -> 0) and whether rounding is permitted
+    // (e.g. `1e-31` -> 0 in rounded mode).
+    let (mantissa, exp10): (&str, i64) = if let Some(e_idx) = rest.find(['e', 'E']) {
         let mant = &rest[..e_idx];
         let exp_str = &rest[e_idx + 1..];
         if mant.is_empty() || exp_str.is_empty() {
             return Err(DecimalError::InvalidFormat(raw.to_string()));
         }
-        let exp = exp_str
-            .parse::<i32>()
-            .map_err(|_| DecimalError::InvalidFormat(raw.to_string()))?;
-        if !(-30..=30).contains(&exp) {
-            return Err(DecimalError::Overflow);
+        let (exp_neg, exp_digits) = if let Some(stripped) = exp_str.strip_prefix('-') {
+            (true, stripped)
+        } else if let Some(stripped) = exp_str.strip_prefix('+') {
+            (false, stripped)
+        } else {
+            (false, exp_str)
+        };
+        if exp_digits.is_empty() || !exp_digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(DecimalError::InvalidFormat(raw.to_string()));
         }
+        let exp = match exp_str.parse::<i64>() {
+            Ok(v) => v,
+            Err(_) => {
+                if exp_neg {
+                    i64::MIN / 2
+                } else {
+                    i64::MAX / 2
+                }
+            }
+        };
         (mant, exp)
     } else {
         (rest, 0)
@@ -399,27 +506,38 @@ fn parse_decimal_str(raw: &str, allow_rounding: bool) -> Result<FixedDecimal, De
         return Err(DecimalError::InvalidFormat(raw.to_string()));
     }
 
-    // Combine all significant digits with decimal point position shifted by `exp10 + 9`
-    // so that integer value equals scaled nanos (`raw * 10^9`).
-    let mut digits = String::with_capacity(int_part.len() + frac.len());
-    digits.push_str(int_part);
-    digits.push_str(frac);
-    let trimmed_digits = digits.trim_start_matches('0');
-    if trimmed_digits.is_empty() {
+    // Trim leading zeros before allocating any buffer so long zero-padded inputs never
+    // trigger large allocations.
+    let int_trimmed = int_part.trim_start_matches('0');
+    let frac_no_trail = frac.trim_end_matches('0');
+    let (sig_int, sig_frac): (&str, &str) = if int_trimmed.is_empty() {
+        ("", frac_no_trail.trim_start_matches('0'))
+    } else {
+        (int_trimmed, frac_no_trail)
+    };
+    let sig_len = sig_int.len() + sig_frac.len();
+    if sig_len == 0 {
         return Ok(FixedDecimal::ZERO);
     }
 
-    // `value = trimmed_digits * 10^(exp10 - frac.len())`
-    // `scaled_nanos = trimmed_digits * 10^(exp10 - frac.len() + 9)`
-    let frac_len = i32::try_from(frac.len()).map_err(|_| DecimalError::Overflow)?;
-    let shift = exp10
-        .checked_sub(frac_len)
-        .and_then(|v| v.checked_add(9))
-        .ok_or(DecimalError::Overflow)?;
+    let mut digits_buf = String::with_capacity(sig_len);
+    digits_buf.push_str(sig_int);
+    digits_buf.push_str(sig_frac);
+    let bytes = digits_buf.as_bytes();
+
+    // `value = digits * 10^(exp10 - frac_no_trail.len())`
+    // `scaled_nanos = digits * 10^(exp10 - frac_no_trail.len() + 9)`
+    let frac_len = frac_no_trail.len() as i64;
+    let shift = exp10.saturating_sub(frac_len).saturating_add(9);
+    // `i128::MAX` is ~1.701e38 (39 digits -> max leading digit index 38).
+    let lead_pos = shift.saturating_add((sig_len as i64) - 1);
+    if lead_pos > 38 {
+        return Err(DecimalError::Overflow);
+    }
 
     let scaled: i128 = if shift >= 0 {
         let mut acc: i128 = 0;
-        for b in trimmed_digits.bytes() {
+        for &b in bytes {
             acc = acc
                 .checked_mul(10)
                 .and_then(|v| v.checked_add(i128::from(b - b'0')))
@@ -430,20 +548,17 @@ fn parse_decimal_str(raw: &str, allow_rounding: bool) -> Result<FixedDecimal, De
         }
         acc
     } else {
-        let drop_count = (-shift) as usize;
-        let bytes = trimmed_digits.as_bytes();
-        if drop_count > bytes.len() {
-            // All digits fall below 10^-9; check exactness or half-away-from-zero rounding.
+        let drop_count = shift.unsigned_abs();
+        if drop_count > bytes.len() as u64 {
+            // All significant digits fall strictly below 0.1 nano -> rounds to 0.
             if !allow_rounding {
                 return Err(DecimalError::InvalidFormat(format!(
                     "exceeds 9 fractional digits: {raw}"
                 )));
             }
-            // Only round up to 1 nano if drop_count == bytes.len() + 1 and leading digit >= 5?
-            // No: 0.0...0d... with drop_count > bytes.len() means value < 10^-9 * 0.1 -> rounds to 0!
             0
         } else {
-            let keep_len = bytes.len() - drop_count;
+            let keep_len = bytes.len() - (drop_count as usize);
             let keep = &bytes[..keep_len];
             let tail = &bytes[keep_len..];
             let mut acc: i128 = 0;
@@ -622,23 +737,39 @@ impl<'de> Deserialize<'de> for DecimalValue {
             {
                 let mut units: Option<i64> = None;
                 let mut nanos: Option<i32> = None;
+                let mut saw_units = false;
+                let mut saw_nanos = false;
 
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "units" => {
+                            if saw_units {
+                                return Err(de::Error::duplicate_field("units"));
+                            }
+                            saw_units = true;
                             if let Some(parsed) = map.next_value::<Option<IntOrStringI64>>()? {
                                 units = Some(parsed.into_i64().map_err(de::Error::custom)?);
                             }
                         }
                         "nanos" => {
+                            if saw_nanos {
+                                return Err(de::Error::duplicate_field("nanos"));
+                            }
+                            saw_nanos = true;
                             if let Some(n) = map.next_value::<Option<i32>>()? {
                                 nanos = Some(n);
                             }
                         }
-                        _ => {
-                            let _ = map.next_value::<de::IgnoredAny>()?;
+                        other => {
+                            return Err(de::Error::unknown_field(other, &["units", "nanos"]));
                         }
                     }
+                }
+
+                if !saw_units && !saw_nanos {
+                    return Err(de::Error::custom(
+                        "empty DecimalValue object `{}`; expected `units` and/or `nanos`",
+                    ));
                 }
 
                 DecimalValue::new(units.unwrap_or(0), nanos.unwrap_or(0))
@@ -717,9 +848,16 @@ mod tests {
         let from_int: DecimalValue = serde_json::from_str("42").unwrap();
         assert_eq!(from_int, DecimalValue { units: 42, nanos: 0 });
 
-        // Proto3 omitted / null fields
-        let from_empty: DecimalValue = serde_json::from_str("{}").unwrap();
-        assert_eq!(from_empty, DecimalValue::ZERO);
+        // Empty, unknown-key, and duplicate-key objects are rejected fail-closed;
+        // explicit single-field / null-complement objects remain accepted.
+        assert!(serde_json::from_str::<DecimalValue>("{}").is_err());
+        assert!(serde_json::from_str::<DecimalValue>(r#"{"foo":1}"#).is_err());
+        assert!(serde_json::from_str::<DecimalValue>(r#"{"units":1,"extra":2}"#).is_err());
+        assert!(serde_json::from_str::<DecimalValue>(r#"{"units":1,"units":2}"#).is_err());
+        assert_eq!(
+            serde_json::from_str::<DecimalValue>(r#"{"units":0}"#).unwrap(),
+            DecimalValue::ZERO
+        );
         let from_null_nanos: DecimalValue =
             serde_json::from_str(r#"{"units":10,"nanos":null}"#).unwrap();
         assert_eq!(from_null_nanos, DecimalValue { units: 10, nanos: 0 });

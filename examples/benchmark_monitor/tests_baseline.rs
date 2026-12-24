@@ -748,3 +748,139 @@ fn clean_delta_negative_zero_formatting_and_comparison_matrix() {
     let md_empty = report::render_text(&rep_empty);
     assert!(md_empty.contains("-> n/a (n/a)"));
 }
+
+#[test]
+fn verify_baseline_reports_strategy_fingerprint_and_rejects_ietf_ipv6_2001_23() {
+    use std::net::{IpAddr, Ipv6Addr};
+    use std::process::Command;
+
+    // 2001::/23 (2001:0000:: - 2001:01ff:ffff:...) is disallowed; 2001:200::1 is outside it.
+    assert!(snapshot::is_disallowed_remote_ip(IpAddr::V6(
+        "2001::1".parse::<Ipv6Addr>().unwrap()
+    )));
+    assert!(snapshot::is_disallowed_remote_ip(IpAddr::V6(
+        "2001:1ff:ffff:ffff::1".parse::<Ipv6Addr>().unwrap()
+    )));
+    assert!(!snapshot::is_disallowed_remote_ip(IpAddr::V6(
+        "2001:200::1".parse::<Ipv6Addr>().unwrap()
+    )));
+    assert!(snapshot::validate_api_base_url(Some("https://[2001:db8::1]")).is_err());
+    assert!(snapshot::validate_api_base_url(Some("https://[2001:1::1]")).is_err());
+
+    let tmp = tempfile::tempdir().unwrap();
+    let git_repo = tmp.path().join("git-repo");
+    copy_pinned_repo_files(&git_repo);
+    fs::create_dir_all(git_repo.join("src")).unwrap();
+    fs::create_dir_all(git_repo.join("proto")).unwrap();
+    fs::write(git_repo.join("Cargo.toml"), b"[package]\nname = \"t\"\n").unwrap();
+    fs::write(git_repo.join("src/lib.rs"), b"pub fn x() -> u32 { 1 }\n").unwrap();
+    fs::write(git_repo.join("proto/README"), b"proto\n").unwrap();
+
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&git_repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.name", "QuantVibe Test"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["add", "-A"]);
+    run_git(&["commit", "-q", "-m", "init"]);
+
+    let initial_fp = crate::fingerprint::strategy_fingerprint_in(&git_repo, None).unwrap();
+
+    // Update temp repo ledger and build a baseline bound to initial_fp.
+    let ledger_path = git_repo.join("docs/studies/ledger.json");
+    let mut rows: Value = serde_json::from_slice(&fs::read(&ledger_path).unwrap()).unwrap();
+    for row in rows.as_array_mut().unwrap() {
+        if matches!(row["id"].as_str(), Some("tactical-008" | "ownership-008")) {
+            row["after_source"] = json!(initial_fp);
+        }
+    }
+    fs::write(&ledger_path, serde_json::to_vec_pretty(&rows).unwrap()).unwrap();
+
+    let days = vec![
+        NaiveDate::from_ymd_opt(2026, 3, 2).unwrap(),
+        NaiveDate::from_ymd_opt(2026, 3, 3).unwrap(),
+    ];
+    let snap = tmp.path().join("snap");
+    make_sample_snapshot(
+        &snap,
+        &days,
+        &[100_000.0, 100_500.0],
+        &[100_000.0, 100_200.0],
+        &[500.0, 501.0],
+        fixed_utc(2026, 3, 4, 2, 0, 0),
+        "1.6.0",
+    );
+    let obs = observations::collect_from_snapshot(&snap, None).unwrap();
+    let rep = build_standalone_report(obs, "offline_snapshot");
+    let params = baseline_ops::BaselineBuildParams {
+        baseline_id: "baseline-git-fp-test",
+        git_commit: "5e4182dfe5ddc9af2a45b2f19327d75576be8a22",
+        strategy_fingerprint: &initial_fp,
+        short_term_ledger_id: "tactical-008",
+        long_term_ledger_id: "ownership-008",
+        repo_root: &git_repo,
+    };
+    let spec = baseline_ops::build_baseline_from_report(&rep, &params).unwrap();
+    let base_file = tmp.path().join("base.json");
+    baseline::write_baseline(&base_file, &spec).unwrap();
+
+    // Clean match (even though docs/studies/ledger.json was edited, it is outside SOURCES).
+    let matched = baseline::verify_baseline_file(&base_file, Some(&git_repo)).unwrap();
+    assert_eq!(matched["status"], "valid_baseline");
+    assert_eq!(matched["repo_alignment"]["matches_strategy_fingerprint"], true);
+    assert_eq!(matched["repo_alignment"]["current_strategy_fingerprint"], initial_fp);
+    assert_eq!(matched["repo_alignment"]["strategy_fingerprint_status"], "matched");
+
+    // Unstaged edit in src/ -> fails closed on fingerprint match without failing exit code.
+    fs::write(git_repo.join("src/lib.rs"), b"pub fn x() -> u32 { 2 }\n").unwrap();
+    let dirty = baseline::verify_baseline_file(&base_file, Some(&git_repo)).unwrap();
+    assert_eq!(dirty["status"], "valid_baseline");
+    assert_eq!(dirty["repo_alignment"]["matches_strategy_fingerprint"], false);
+    assert_eq!(
+        dirty["repo_alignment"]["strategy_fingerprint_status"],
+        "dirty_worktree_unstaged_or_untracked"
+    );
+
+    // Stage & commit edit in src/ -> reports diverged with new fingerprint, still valid_baseline.
+    run_git(&["add", "src/lib.rs"]);
+    run_git(&["commit", "-q", "-m", "bump src"]);
+    let new_fp = crate::fingerprint::strategy_fingerprint_in(&git_repo, None).unwrap();
+    assert_ne!(new_fp, initial_fp);
+    let diverged = baseline::verify_baseline_file(&base_file, Some(&git_repo)).unwrap();
+    assert_eq!(diverged["status"], "valid_baseline");
+    assert_eq!(
+        diverged["repo_alignment"]["status"],
+        "matches_incumbent_pinned_files"
+    );
+    assert_eq!(
+        diverged["repo_alignment"]["matches_strategy_fingerprint"],
+        false
+    );
+    assert_eq!(diverged["repo_alignment"]["current_strategy_fingerprint"], new_fp);
+    assert_eq!(
+        diverged["repo_alignment"]["strategy_fingerprint_status"],
+        "diverged"
+    );
+
+    // Non-git temp dir reports unavailable (null) without walking up or failing.
+    let non_git = tmp.path().join("non-git");
+    copy_pinned_repo_files(&non_git);
+    let unavail = baseline::verify_baseline_file(&base_file, Some(&non_git)).unwrap();
+    assert!(unavail["repo_alignment"]["matches_strategy_fingerprint"].is_null());
+    assert_eq!(
+        unavail["repo_alignment"]["strategy_fingerprint_status"],
+        "unavailable"
+    );
+}
+

@@ -12,7 +12,8 @@ use crate::dlp::{mask_sensitive_for_persistence, scan_json, DlpScanMode};
 use crate::engine::CycleSummary;
 use crate::state::{
     acquire_exclusive_lock, agent_state_scope, atomic_write_json_0600, default_state_dir,
-    read_json_or_default, resolve_velocity_ledger_path, STATE_LOCK_TIMEOUT,
+    quarantine_corrupt_state_file, read_json_or_default, resolve_velocity_ledger_path,
+    STATE_LOCK_TIMEOUT,
 };
 use crate::symbols::canonicalize_symbol;
 use crate::templates::{compute_content_sha256, ParsedTemplate};
@@ -371,7 +372,7 @@ pub fn apply_ui_overrides(cfg: &mut AgentConfig, ov: &UiConfigOverrides) {
     }
 }
 
-fn merge_risk_overrides(dst: &mut RiskOverrides, src: &RiskOverrides) {
+pub(crate) fn merge_risk_overrides(dst: &mut RiskOverrides, src: &RiskOverrides) {
     if src.max_single_position_pct.is_some() {
         dst.max_single_position_pct = src.max_single_position_pct;
     }
@@ -540,7 +541,7 @@ pub fn compose_effective_template(
 }
 
 pub fn resolve_ui_overrides_path(base_cfg: &AgentConfig) -> PathBuf {
-    let scope = agent_state_scope(&base_cfg.agent_id, ExecutionEnv::Paper);
+    let scope = agent_state_scope(&base_cfg.agent_id, base_cfg.execution_env);
     let stem = format!("ui_overrides_{scope}.json");
     if let Some(dir) = default_state_dir() {
         return dir.join(stem);
@@ -562,6 +563,43 @@ pub struct UiOverridesStore {
     path: PathBuf,
 }
 
+fn read_overrides_locked_or_quarantine(path: &Path) -> Result<(UiConfigOverrides, Option<PathBuf>), String> {
+    match read_json_or_default::<UiConfigOverrides>(path) {
+        Ok(ov) => Ok((ov, None)),
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+            tracing::error!(
+                path = %path.display(),
+                error = %err,
+                "corrupted UI overrides file detected; quarantining and defaulting to paused=true fail-closed"
+            );
+            let quarantined = quarantine_corrupt_state_file(path);
+            Ok((
+                UiConfigOverrides {
+                    paused: true,
+                    ..Default::default()
+                },
+                quarantined,
+            ))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Ok((UiConfigOverrides::default(), None))
+        }
+        Err(err) => Err(format!("failed to read UI overrides: {err}")),
+    }
+}
+
+fn ensure_overrides_secret_free(overrides: &UiConfigOverrides) -> Result<(), String> {
+    let report = scan_json(overrides, DlpScanMode::ConfigFile)
+        .map_err(|e| format!("failed to serialize UI overrides: {e}"))?;
+    if !report.passed {
+        return Err(format!(
+            "refused to save UI overrides: detected {} potential secret pattern(s); store API keys exclusively in the Write-Only API Key Vault",
+            report.violations.len()
+        ));
+    }
+    Ok(())
+}
+
 impl UiOverridesStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
@@ -579,22 +617,63 @@ impl UiOverridesStore {
         read_json_or_default(&self.path)
     }
 
+    /// Loads UI overrides, quarantining a corrupt file under the exclusive advisory lock and
+    /// failing closed with `paused = true` rather than silently clearing a pause state.
+    pub fn load_or_quarantine(&self) -> (UiConfigOverrides, Option<PathBuf>) {
+        match self.load() {
+            Ok(ov) => (ov, None),
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+                match acquire_exclusive_lock(&self.path, STATE_LOCK_TIMEOUT) {
+                    Ok(_guard) => match read_overrides_locked_or_quarantine(&self.path) {
+                        Ok(pair) => pair,
+                        Err(msg) => {
+                            tracing::error!(path = %self.path.display(), error = %msg, "failed reloading UI overrides under lock; defaulting to paused=true");
+                            (UiConfigOverrides { paused: true, ..Default::default() }, None)
+                        }
+                    },
+                    Err(lock_err) => {
+                        tracing::error!(path = %self.path.display(), error = %lock_err, "failed locking corrupt UI overrides file; defaulting to paused=true");
+                        (UiConfigOverrides { paused: true, ..Default::default() }, None)
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    error = %err,
+                    "failed reading UI overrides file; defaulting to empty overrides"
+                );
+                (UiConfigOverrides::default(), None)
+            }
+        }
+    }
+
     pub fn save(&self, overrides: &UiConfigOverrides) -> Result<(), String> {
         // Hard secret-hygiene check: refuse to store any secret pattern in non-secret UI overrides!
-        let report = scan_json(overrides, DlpScanMode::ConfigFile)
-            .map_err(|e| format!("failed to serialize UI overrides: {e}"))?;
-        if !report.passed {
-            return Err(format!(
-                "refused to save UI overrides: detected {} potential secret pattern(s); store API keys exclusively in the Write-Only API Key Vault",
-                report.violations.len()
-            ));
-        }
+        ensure_overrides_secret_free(overrides)?;
         let _guard = acquire_exclusive_lock(&self.path, STATE_LOCK_TIMEOUT)
             .map_err(|e| format!("failed to lock UI overrides file: {e}"))?;
         let mut copy = overrides.clone();
         copy.updated_at_utc = Utc::now().to_rfc3339();
         atomic_write_json_0600(&self.path, &copy)
             .map_err(|e| format!("failed to persist UI overrides: {e}"))
+    }
+
+    /// Atomically loads, mutates, DLP-scans, and persists UI overrides under a single exclusive
+    /// advisory lock so concurrent writers cannot lose updates to TOCTOU races.
+    pub fn update<F>(&self, mutate: F) -> Result<UiConfigOverrides, String>
+    where
+        F: FnOnce(&mut UiConfigOverrides) -> Result<(), String>,
+    {
+        let _guard = acquire_exclusive_lock(&self.path, STATE_LOCK_TIMEOUT)
+            .map_err(|e| format!("failed to lock UI overrides file: {e}"))?;
+        let (mut overrides, _quarantined) = read_overrides_locked_or_quarantine(&self.path)?;
+        mutate(&mut overrides)?;
+        ensure_overrides_secret_free(&overrides)?;
+        overrides.updated_at_utc = Utc::now().to_rfc3339();
+        atomic_write_json_0600(&self.path, &overrides)
+            .map_err(|e| format!("failed to persist UI overrides: {e}"))?;
+        Ok(overrides)
     }
 }
 
