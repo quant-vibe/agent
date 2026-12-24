@@ -189,7 +189,14 @@ async fn start_mock_trade_gateway(
         );
 
         let path_only = req.path.split('?').next().unwrap_or(&req.path);
-        let now_rfc = Utc::now().to_rfc3339();
+        let now_rfc = {
+            let clk_ts = scenario.lock().unwrap().clock.timestamp_utc.clone();
+            if clk_ts.trim().is_empty() {
+                Utc::now().to_rfc3339()
+            } else {
+                clk_ts
+            }
+        };
         match (req.method.as_str(), path_only) {
             ("GET", "/v1/health") => {
                 let msg = gw_pb::HealthStatus {
@@ -363,13 +370,20 @@ async fn start_mock_trade_gateway(
 }
 
 async fn start_mock_quantvibe_platform(
+    scenario: Arc<Mutex<GatewayScenario>>,
     fills_pushed: Arc<Mutex<Vec<Value>>>,
     runs_pushed: Arc<Mutex<Vec<Value>>>,
 ) -> MockHttpServer {
     MockHttpServer::start(move |req| {
         let path_only = req.path.split('?').next().unwrap_or(&req.path);
-        let now = Utc::now().to_rfc3339();
-        let exp = (Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+        let now_dt = {
+            let clk_ts = scenario.lock().unwrap().clock.timestamp_utc.clone();
+            chrono::DateTime::parse_from_rfc3339(clk_ts.trim())
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now())
+        };
+        let now = now_dt.to_rfc3339();
+        let exp = (now_dt + chrono::Duration::hours(2)).to_rfc3339();
 
         // Zero broker creds & zero AI keys may ever hit QuantVibe Platform!
         for forbidden_hdr in [
@@ -422,7 +436,8 @@ async fn start_mock_quantvibe_platform(
             let body = json!({
                 "model": "VOS-1",
                 "action": "BUY",
-                "target_weight_pct": 0.05,
+                "target_weight_pct": 5.0,
+                "margin_of_safety_pct": 25.0,
                 "limit_price": px,
                 "target_price": px * 1.25,
                 "stop_price": px * 0.90,
@@ -610,11 +625,24 @@ async fn three_container_architecture_extended_hours_23_5_all_session_phases_e2e
         clock: make_clock_proto("2026-12-07T02:41:50Z", MarketSession::Overnight, ScheduleMode::Hours23_5),
         submitted_orders: Arc::clone(&submitted_orders),
     }));
+    let scenario_now = || {
+        let ts = scenario.lock().unwrap().clock.timestamp_utc.clone();
+        Some(
+            chrono::DateTime::parse_from_rfc3339(&ts)
+                .unwrap()
+                .with_timezone(&Utc),
+        )
+    };
     let gw = start_mock_trade_gateway(Arc::clone(&scenario), gw_token_canary.into()).await;
 
     let fills_pushed = Arc::new(Mutex::new(Vec::<Value>::new()));
     let runs_pushed = Arc::new(Mutex::new(Vec::<Value>::new()));
-    let qv = start_mock_quantvibe_platform(Arc::clone(&fills_pushed), Arc::clone(&runs_pushed)).await;
+    let qv = start_mock_quantvibe_platform(
+        Arc::clone(&scenario),
+        Arc::clone(&fills_pushed),
+        Arc::clone(&runs_pushed),
+    )
+    .await;
 
     let scripted_output = Arc::new(Mutex::new(String::new()));
     let captured_tasks = Arc::new(Mutex::new(Vec::<swarm_pb::TaskRequest>::new()));
@@ -768,7 +796,7 @@ async fn three_container_architecture_extended_hours_23_5_all_session_phases_e2e
             dry_run: false,
             no_telemetry: false,
             allow_live: false,
-            now_override: None,
+            now_override: scenario_now(),
         },
     )
     .await
@@ -866,7 +894,7 @@ async fn three_container_architecture_extended_hours_23_5_all_session_phases_e2e
             dry_run: false,
             no_telemetry: true,
             allow_live: false,
-            now_override: None,
+            now_override: scenario_now(),
         },
     )
     .await
@@ -893,7 +921,7 @@ async fn three_container_architecture_extended_hours_23_5_all_session_phases_e2e
             dry_run: false,
             no_telemetry: true,
             allow_live: false,
-            now_override: None,
+            now_override: scenario_now(),
         },
     )
     .await
@@ -921,7 +949,7 @@ async fn three_container_architecture_extended_hours_23_5_all_session_phases_e2e
             dry_run: false,
             no_telemetry: true,
             allow_live: false,
-            now_override: None,
+            now_override: scenario_now(),
         },
     )
     .await
@@ -981,7 +1009,7 @@ async fn three_container_architecture_extended_hours_23_5_all_session_phases_e2e
                 dry_run: false,
                 no_telemetry: true,
                 allow_live: false,
-                now_override: None,
+                now_override: scenario_now(),
             },
         )
         .await
@@ -1028,7 +1056,7 @@ async fn three_container_architecture_extended_hours_23_5_all_session_phases_e2e
                 dry_run: false,
                 no_telemetry: true,
                 allow_live: false,
-                now_override: None,
+                now_override: scenario_now(),
             },
         )
         .await
@@ -1047,7 +1075,7 @@ async fn three_container_architecture_extended_hours_23_5_all_session_phases_e2e
                 dry_run: false,
                 no_telemetry: true,
                 allow_live: false,
-                now_override: None,
+                now_override: scenario_now(),
             },
         )
         .await
@@ -1107,7 +1135,7 @@ async fn three_container_architecture_extended_hours_23_5_all_session_phases_e2e
             dry_run: false,
             no_telemetry: true,
             allow_live: false,
-            now_override: None,
+            now_override: scenario_now(),
         },
     )
     .await
@@ -1158,7 +1186,7 @@ async fn three_container_architecture_extended_hours_23_5_all_session_phases_e2e
             dry_run: false,
             no_telemetry: true,
             allow_live: false,
-            now_override: None,
+            now_override: scenario_now(),
         },
     )
     .await
@@ -1200,7 +1228,7 @@ async fn embedded_web_ui_exposes_live_market_session_schedule_mode_and_extended_
     let dir = tempfile::tempdir().unwrap();
     let scenario = Arc::new(Mutex::new(GatewayScenario {
         clock: make_clock_proto(
-            "2026-12-07T02:41:50Z",
+            &Utc::now().to_rfc3339(),
             MarketSession::Overnight,
             ScheduleMode::Hours23_5,
         ),

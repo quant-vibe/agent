@@ -78,6 +78,11 @@ impl McpExternalAdapter {
         self
     }
 
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout.max(Duration::from_millis(50));
+        self
+    }
+
     pub fn auth_token(&self) -> &str {
         &self.auth_token
     }
@@ -220,7 +225,13 @@ impl DecisionAdapter for McpExternalAdapter {
 
         let addr = Self::validate_loopback_addr(&self.bind_addr)?;
         let listener = TcpListener::bind(addr).await?;
-        let context_json = serde_json::to_string(ctx)
+        let mut visible_ctx = ctx.clone();
+        visible_ctx.wash_sale_cooldowns = crate::adapters::visible_wash_sale_cooldowns(
+            ctx.risk_policy.wash_sale_policy,
+            &ctx.wash_sale_cooldowns,
+        )
+        .to_vec();
+        let context_json = serde_json::to_string(&visible_ctx)
             .map_err(|e| AdapterError::Parse(e.to_string()))?;
 
         tracing::info!(
@@ -261,8 +272,9 @@ impl DecisionAdapter for McpExternalAdapter {
             {
                 Ok(Ok(r)) => r,
                 Ok(Err(HttpReadError::PayloadTooLarge)) => {
-                    let _ = write_http_response(
+                    write_http_response_bounded(
                         &mut stream,
+                        deadline,
                         413,
                         "Payload Too Large",
                         r#"{"accepted":false,"error":"request body exceeds 4 MiB limit"}"#,
@@ -272,8 +284,9 @@ impl DecisionAdapter for McpExternalAdapter {
                 }
                 Ok(Err(HttpReadError::Malformed(reason))) => {
                     tracing::debug!(reason = %reason, "ignored malformed loopback HTTP request");
-                    let _ = write_http_response(
+                    write_http_response_bounded(
                         &mut stream,
+                        deadline,
                         400,
                         "Bad Request",
                         r#"{"accepted":false,"error":"malformed HTTP request"}"#,
@@ -295,39 +308,44 @@ impl DecisionAdapter for McpExternalAdapter {
 
             match (req.method.as_str(), req.path.as_str()) {
                 ("GET", "/health") => {
-                    write_http_response(
+                    write_http_response_bounded(
                         &mut stream,
+                        deadline,
                         200,
                         "OK",
                         r#"{"status":"ok","mode":"mcp_external"}"#,
                     )
-                    .await?;
+                    .await;
                 }
                 ("GET", "/context") => {
                     if let Err((code, reason, body)) =
                         validate_loopback_request_security(&req, &self.auth_token, false)
                     {
-                        write_http_response(&mut stream, code, reason, body).await?;
+                        write_http_response_bounded(&mut stream, deadline, code, reason, body)
+                            .await;
                         continue;
                     }
-                    write_http_response(&mut stream, 200, "OK", &context_json).await?;
+                    write_http_response_bounded(&mut stream, deadline, 200, "OK", &context_json)
+                        .await;
                 }
                 ("POST", "/decision") => {
                     if let Err((code, reason, body)) =
                         validate_loopback_request_security(&req, &self.auth_token, true)
                     {
-                        write_http_response(&mut stream, code, reason, body).await?;
+                        write_http_response_bounded(&mut stream, deadline, code, reason, body)
+                            .await;
                         continue;
                     }
                     match parse_adapter_decision_json(&req.body, ctx, "mcp_external") {
                         Ok(decision) => {
-                            write_http_response(
+                            write_http_response_bounded(
                                 &mut stream,
+                                deadline,
                                 200,
                                 "OK",
                                 r#"{"accepted":true}"#,
                             )
-                            .await?;
+                            .await;
                             return Ok(decision);
                         }
                         Err(err) => {
@@ -336,18 +354,26 @@ impl DecisionAdapter for McpExternalAdapter {
                                 "error": redact_secrets(&err.to_string(), &[&self.auth_token])
                             })
                             .to_string();
-                            write_http_response(&mut stream, 400, "Bad Request", &body).await?;
+                            write_http_response_bounded(
+                                &mut stream,
+                                deadline,
+                                400,
+                                "Bad Request",
+                                &body,
+                            )
+                            .await;
                         }
                     }
                 }
                 _ => {
-                    write_http_response(
+                    write_http_response_bounded(
                         &mut stream,
+                        deadline,
                         404,
                         "Not Found",
                         r#"{"error":"use GET /health, GET /context, or POST /decision"}"#,
                     )
-                    .await?;
+                    .await;
                 }
             }
         }
@@ -456,20 +482,16 @@ async fn read_http_request<S: AsyncReadExt + Unpin>(
     }
 
     let body = if is_chunked {
-        let mut raw_body = buf[header_end..].to_vec();
-        loop {
-            if let Some(decoded) = try_decode_chunked(&raw_body)? {
-                break String::from_utf8_lossy(&decoded).to_string();
-            }
-            if raw_body.len() > MAX_BODY_BYTES + 65_536 {
-                return Err(HttpReadError::PayloadTooLarge);
-            }
+        let mut decoder = ChunkedDecoder::new();
+        decoder.feed(&buf[header_end..])?;
+        while !decoder.is_done() {
             let n = stream.read(&mut chunk).await?;
             if n == 0 {
                 return Err(HttpReadError::Malformed("truncated chunked body".into()));
             }
-            raw_body.extend_from_slice(&chunk[..n]);
+            decoder.feed(&chunk[..n])?;
         }
+        String::from_utf8_lossy(&decoder.into_bytes()).to_string()
     } else {
         let expected = content_length.unwrap_or(0);
         while buf.len() < header_end + expected {
@@ -497,39 +519,184 @@ async fn read_http_request<S: AsyncReadExt + Unpin>(
     })
 }
 
-fn try_decode_chunked(data: &[u8]) -> Result<Option<Vec<u8>>, HttpReadError> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    loop {
-        let Some(crlf_rel) = data[pos..].windows(2).position(|w| w == b"\r\n") else {
-            return Ok(None);
-        };
-        let size_line = std::str::from_utf8(&data[pos..pos + crlf_rel])
-            .map_err(|_| HttpReadError::Malformed("non-UTF8 chunk size".into()))?;
-        let size_hex = size_line.split(';').next().unwrap_or("").trim();
-        let chunk_size = usize::from_str_radix(size_hex, 16)
-            .map_err(|_| HttpReadError::Malformed("invalid hex chunk size".into()))?;
-        pos += crlf_rel + 2;
-        if chunk_size == 0 {
-            if data.len() < pos + 2 {
-                return Ok(None);
+enum ChunkedState {
+    ReadingSize,
+    ReadingData { remaining: usize },
+    ReadingDataCrlf { saw_cr: bool },
+    ReadingTrailer { line_len: usize, saw_cr: bool },
+    Done,
+}
+
+struct ChunkedDecoder {
+    state: ChunkedState,
+    size_buf: Vec<u8>,
+    trailer_bytes: usize,
+    raw_bytes: usize,
+    out: Vec<u8>,
+}
+
+impl ChunkedDecoder {
+    fn new() -> Self {
+        Self {
+            state: ChunkedState::ReadingSize,
+            size_buf: Vec::new(),
+            trailer_bytes: 0,
+            raw_bytes: 0,
+            out: Vec::new(),
+        }
+    }
+
+    fn is_done(&self) -> bool {
+        matches!(self.state, ChunkedState::Done)
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.out
+    }
+
+    fn feed(&mut self, input: &[u8]) -> Result<(), HttpReadError> {
+        let mut i = 0usize;
+        while i < input.len() {
+            match self.state {
+                ChunkedState::Done => break,
+                ChunkedState::ReadingSize => {
+                    let b = input[i];
+                    i += 1;
+                    self.raw_bytes = self.raw_bytes.saturating_add(1);
+                    if self.raw_bytes > MAX_BODY_BYTES + MAX_HEADER_BYTES {
+                        return Err(HttpReadError::PayloadTooLarge);
+                    }
+                    self.size_buf.push(b);
+                    if self.size_buf.len() > 8 * 1024 {
+                        return Err(HttpReadError::Malformed("chunk size line too long".into()));
+                    }
+                    if self.size_buf.ends_with(b"\r\n") {
+                        let line_bytes = &self.size_buf[..self.size_buf.len() - 2];
+                        let size_line = std::str::from_utf8(line_bytes)
+                            .map_err(|_| HttpReadError::Malformed("non-UTF8 chunk size".into()))?;
+                        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+                        if size_hex.is_empty() {
+                            return Err(HttpReadError::Malformed("invalid hex chunk size".into()));
+                        }
+                        let chunk_size = usize::from_str_radix(size_hex, 16)
+                            .map_err(|_| HttpReadError::Malformed("invalid hex chunk size".into()))?;
+                        self.size_buf.clear();
+                        if chunk_size == 0 {
+                            self.state = ChunkedState::ReadingTrailer {
+                                line_len: 0,
+                                saw_cr: false,
+                            };
+                        } else {
+                            if self.out.len().saturating_add(chunk_size) > MAX_BODY_BYTES {
+                                return Err(HttpReadError::PayloadTooLarge);
+                            }
+                            self.state = ChunkedState::ReadingData {
+                                remaining: chunk_size,
+                            };
+                        }
+                    }
+                }
+                ChunkedState::ReadingData { remaining } => {
+                    let take = remaining.min(input.len() - i);
+                    self.raw_bytes = self.raw_bytes.saturating_add(take);
+                    if self.raw_bytes > MAX_BODY_BYTES + MAX_HEADER_BYTES {
+                        return Err(HttpReadError::PayloadTooLarge);
+                    }
+                    self.out.extend_from_slice(&input[i..i + take]);
+                    i += take;
+                    let left = remaining - take;
+                    self.state = if left == 0 {
+                        ChunkedState::ReadingDataCrlf { saw_cr: false }
+                    } else {
+                        ChunkedState::ReadingData { remaining: left }
+                    };
+                }
+                ChunkedState::ReadingDataCrlf { saw_cr } => {
+                    let b = input[i];
+                    i += 1;
+                    self.raw_bytes = self.raw_bytes.saturating_add(1);
+                    if !saw_cr {
+                        if b != b'\r' {
+                            return Err(HttpReadError::Malformed(
+                                "missing CRLF after chunk payload".into(),
+                            ));
+                        }
+                        self.state = ChunkedState::ReadingDataCrlf { saw_cr: true };
+                    } else {
+                        if b != b'\n' {
+                            return Err(HttpReadError::Malformed(
+                                "missing CRLF after chunk payload".into(),
+                            ));
+                        }
+                        self.state = ChunkedState::ReadingSize;
+                    }
+                }
+                ChunkedState::ReadingTrailer { line_len, saw_cr } => {
+                    let b = input[i];
+                    i += 1;
+                    self.trailer_bytes = self.trailer_bytes.saturating_add(1);
+                    self.raw_bytes = self.raw_bytes.saturating_add(1);
+                    if self.trailer_bytes > MAX_HEADER_BYTES
+                        || self.raw_bytes > MAX_BODY_BYTES + MAX_HEADER_BYTES
+                    {
+                        return Err(HttpReadError::PayloadTooLarge);
+                    }
+                    if saw_cr {
+                        if b != b'\n' {
+                            return Err(HttpReadError::Malformed(
+                                "malformed CRLF in chunked trailer".into(),
+                            ));
+                        }
+                        if line_len == 0 {
+                            self.state = ChunkedState::Done;
+                        } else {
+                            self.state = ChunkedState::ReadingTrailer {
+                                line_len: 0,
+                                saw_cr: false,
+                            };
+                        }
+                    } else if b == b'\r' {
+                        self.state = ChunkedState::ReadingTrailer {
+                            line_len,
+                            saw_cr: true,
+                        };
+                    } else {
+                        self.state = ChunkedState::ReadingTrailer {
+                            line_len: line_len + 1,
+                            saw_cr: false,
+                        };
+                    }
+                }
             }
-            return Ok(Some(out));
         }
-        if out.len().saturating_add(chunk_size) > MAX_BODY_BYTES {
-            return Err(HttpReadError::PayloadTooLarge);
+        Ok(())
+    }
+}
+
+async fn write_http_response_bounded<S: AsyncWriteExt + Unpin>(
+    stream: &mut S,
+    deadline: tokio::time::Instant,
+    status: u16,
+    reason: &str,
+    body: &str,
+) {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        tracing::debug!(status, "skipping loopback HTTP response write after deadline");
+        return;
+    }
+    match tokio::time::timeout(remaining, write_http_response(stream, status, reason, body)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            tracing::debug!(
+                status,
+                error = %err,
+                "loopback HTTP response write failed (client likely disconnected)"
+            );
         }
-        if data.len() < pos + chunk_size + 2 {
-            return Ok(None);
+        Err(_) => {
+            tracing::debug!(status, "loopback HTTP response write timed out");
         }
-        out.extend_from_slice(&data[pos..pos + chunk_size]);
-        pos += chunk_size;
-        if &data[pos..pos + 2] != b"\r\n" {
-            return Err(HttpReadError::Malformed(
-                "missing CRLF after chunk payload".into(),
-            ));
-        }
-        pos += 2;
     }
 }
 

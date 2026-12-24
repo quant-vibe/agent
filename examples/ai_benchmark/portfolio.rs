@@ -417,6 +417,8 @@ pub fn build_point_in_time_eval_maps(
     let mut desk_cards = BTreeMap::new();
 
     let half_spread_frac = dataset.manifest.cost_schedule.half_spread_bps / 10_000.0;
+    let at_or_after_close =
+        crate::dataset::snapshot_is_at_or_after_close(snap, decision_session).unwrap_or(false);
     for sym in &dataset.manifest.universe {
         asset_specs.insert(
             sym.clone(),
@@ -446,21 +448,23 @@ pub fn build_point_in_time_eval_maps(
                     timestamp_utc: Some(q.as_of_utc.clone()),
                 },
             );
-        } else if let Some(bar) = dataset.bar_on(sym, decision_session) {
-            let last = fixed_from_f64_or_zero(bar.close);
-            let bid = bar.bid.unwrap_or(bar.close * (1.0 - half_spread_frac));
-            let ask = bar.ask.unwrap_or(bar.close * (1.0 + half_spread_frac));
-            spot_prices.insert(sym.clone(), last);
-            live_quotes.insert(
-                sym.clone(),
-                LiveQuote {
-                    symbol: sym.clone(),
-                    bid_price: Some(fixed_from_f64_or_zero(bid)),
-                    ask_price: Some(fixed_from_f64_or_zero(ask)),
-                    last_price: Some(last),
-                    timestamp_utc: Some(snap.as_of_utc.clone()),
-                },
-            );
+        } else if at_or_after_close {
+            if let Some(bar) = dataset.bar_on(sym, decision_session) {
+                let last = fixed_from_f64_or_zero(bar.close);
+                let bid = bar.bid.unwrap_or(bar.close * (1.0 - half_spread_frac));
+                let ask = bar.ask.unwrap_or(bar.close * (1.0 + half_spread_frac));
+                spot_prices.insert(sym.clone(), last);
+                live_quotes.insert(
+                    sym.clone(),
+                    LiveQuote {
+                        symbol: sym.clone(),
+                        bid_price: Some(fixed_from_f64_or_zero(bid)),
+                        ask_price: Some(fixed_from_f64_or_zero(ask)),
+                        last_price: Some(last),
+                        timestamp_utc: Some(snap.as_of_utc.clone()),
+                    },
+                );
+            }
         }
         if let Some(raw_pack) = snap.ground_truth.get(sym) {
             let mut scoped = raw_pack.clone();
@@ -485,6 +489,44 @@ pub fn build_point_in_time_eval_maps(
     }
 
     (live_quotes, spot_prices, asset_specs, gt_packs, desk_cards)
+}
+
+/// Derives explicit `instrument_inverse_flags` for every symbol in the closed, frozen
+/// `dataset.manifest.universe` from `manifest.inverse_etfs` and snapshot ground-truth / card
+/// metadata so Stage A's fail-closed `regime_policy` gate distinguishes inverse ETFs from
+/// standard equities without treating known non-inverse universe equities as missing metadata.
+pub fn build_instrument_inverse_flags(
+    dataset: &DatasetPack,
+    snap: &SessionSnapshot,
+    gt_packs: &BTreeMap<String, GroundTruthPackProto>,
+    desk_cards: &BTreeMap<String, Value>,
+) -> BTreeMap<String, bool> {
+    let manifest_inv: std::collections::BTreeSet<&str> = dataset
+        .manifest
+        .inverse_etfs
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let mut flags = BTreeMap::new();
+    for sym in &dataset.manifest.universe {
+        let is_inv = if manifest_inv.contains(sym.as_str()) {
+            true
+        } else {
+            let raw_card = snap
+                .desk_cards
+                .get(sym)
+                .or_else(|| snap.tactical_cards.get(sym));
+            quant_agent::regime_policy::is_inverse_etf_instrument(
+                None,
+                snap.ground_truth.get(sym).or_else(|| gt_packs.get(sym)),
+                raw_card.or_else(|| desk_cards.get(sym)),
+                None,
+            )
+            .unwrap_or(false)
+        };
+        flags.insert(sym.clone(), is_inv);
+    }
+    flags
 }
 
 pub fn resolve_template(spec: &str) -> Result<ParsedTemplate> {

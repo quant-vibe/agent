@@ -597,6 +597,25 @@ pub fn verify_baseline_file(path: &Path, repo_root: Option<&Path>) -> Result<Val
         let short_match = sha(&short_bytes) == spec.incumbent.desks[0].template_sha256;
         let long_match = sha(&long_bytes) == spec.incumbent.desks[1].template_sha256;
         let all_match = lock_match && cfg_match && short_match && long_match;
+        let (matches_strategy_fp, current_strategy_fp, fp_status) =
+            match super::fingerprint::inspect_repo_root_fingerprint(&real_root) {
+                super::fingerprint::RepoFingerprintOutcome::Computed(fp) => {
+                    let matched = fp == spec.incumbent.strategy_fingerprint;
+                    (
+                        Value::Bool(matched),
+                        Value::String(fp),
+                        if matched { "matched" } else { "diverged" },
+                    )
+                }
+                super::fingerprint::RepoFingerprintOutcome::DirtyWorktree => (
+                    Value::Bool(false),
+                    Value::Null,
+                    "dirty_worktree_unstaged_or_untracked",
+                ),
+                super::fingerprint::RepoFingerprintOutcome::Unavailable => {
+                    (Value::Null, Value::Null, "unavailable")
+                }
+            };
         json!({
             "status": if all_match {
                 "matches_incumbent_pinned_files"
@@ -607,6 +626,9 @@ pub fn verify_baseline_file(path: &Path, repo_root: Option<&Path>) -> Result<Val
             "agent_config_example_matches": cfg_match,
             "short_term_template_matches": short_match,
             "long_term_template_matches": long_match,
+            "matches_strategy_fingerprint": matches_strategy_fp,
+            "current_strategy_fingerprint": current_strategy_fp,
+            "strategy_fingerprint_status": fp_status,
         })
     } else {
         Value::Null

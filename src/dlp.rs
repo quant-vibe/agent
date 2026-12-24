@@ -26,6 +26,11 @@ pub const RUNTIME_SECRET_ENV_KEYS: &[&str] = &[
     "TRADE_GATEWAY_AUTH_TOKEN",
     "QUANT_GATEWAY_AUTH_TOKEN",
     "QUANTVIBE_TRADE_GATEWAY_TOKEN",
+    "AGENT_ROOM_API_KEY",
+    "QUANTVIBE_AGENT_ROOM_API_KEY",
+    "QUANT_GATEWAY_VAULT_KEY",
+    "ANTHROPIC_API_KEY",
+    "XAI_API_KEY",
 ];
 
 const MIN_RUNTIME_SECRET_LEN: usize = 8;
@@ -74,7 +79,7 @@ fn compiled_rules() -> &'static [CompiledRule] {
                 "secret",
                 "critical",
                 "Potential QuantVibe API key detected; matched value redacted.",
-                r"\bqv_(?:live|test|agent)_[A-Za-z0-9_-]{12,}",
+                r"\bqv_(?:live|test|agent|pat)_[A-Za-z0-9_-]{12,}",
                 true,
                 false,
             ),
@@ -146,7 +151,7 @@ fn compiled_rules() -> &'static [CompiledRule] {
                 "network",
                 "high",
                 "Private or loopback IP address detected; matched value redacted.",
-                r"\b(?:10(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}|172\.(?:1[6-9]|2\d|3[01])(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){2}|192\.168(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){2}|169\.254(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){2}|127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3})\b",
+                r"\b(?:10(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){2}|192\.168(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){2}|169\.254(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){2}|127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}|(?:0{1,4}:){7}0{0,3}1)\b|(?i:\b(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):(?:[0-9a-f]{0,4}:){1,6}(?:[0-9a-f]{1,4}\b)?)",
                 false,
                 false,
             ),
@@ -289,7 +294,7 @@ fn pem_private_key_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----)?",
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----|[\s\S]*)",
         )
         .expect("valid pem private key regex")
     })
@@ -429,8 +434,23 @@ fn has_mixed_secret_classes(tok: &str) -> bool {
     (has_digit && has_upper && has_lower) || (has_digit && (has_upper || has_lower) && has_symbol)
 }
 
+fn split_kv_opaque_token(tok: &str) -> (Option<&str>, &str) {
+    if let Some((lhs, rhs)) = tok.split_once('=') {
+        let is_short_key = !lhs.is_empty()
+            && lhs.len() <= 32
+            && lhs
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+        if is_short_key && !rhs.is_empty() && !rhs.bytes().all(|b| b == b'=') {
+            return (Some(lhs), rhs);
+        }
+    }
+    (None, tok)
+}
+
 fn is_high_entropy_opaque_token(tok: &str) -> bool {
-    let seg = tok.split('=').next_back().unwrap_or(tok);
+    let (_, raw_val) = split_kv_opaque_token(tok);
+    let seg = raw_val.trim_end_matches('=');
     if seg.len() < 24 || seg.contains("://") || seg.contains("[REDACTED]") {
         return false;
     }
@@ -478,8 +498,8 @@ fn redact_high_entropy_tokens(input: &str) -> String {
             }
             let tok = &input[start..idx];
             if is_high_entropy_opaque_token(tok) {
-                if let Some((lhs, _rhs)) = tok.split_once('=') {
-                    if !tok.contains("://") && _rhs.len() >= 24 {
+                if let (Some(lhs), rhs) = split_kv_opaque_token(tok) {
+                    if !tok.contains("://") && rhs.trim_end_matches('=').len() >= 24 {
                         out.push_str(lhs);
                         out.push_str("=[REDACTED]");
                         continue;
@@ -491,6 +511,50 @@ fn redact_high_entropy_tokens(input: &str) -> String {
             }
         }
     }
+    out
+}
+
+/// Finds exact byte spans of standalone IPv6 loopback literals (`::1`) without matching
+/// suffixes of global IPv6 addresses (`2001:db8::1`), longer segments (`::10`, `::1:8080`),
+/// or path/identifier prefixes (`foo::1`), and without consuming surrounding brackets.
+fn find_ipv6_loopback_spans(input: &str) -> Vec<(usize, usize)> {
+    let bytes = input.as_bytes();
+    let mut spans = Vec::new();
+    let mut pos = 0usize;
+    while let Some(rel) = input[pos..].find("::1") {
+        let start = pos + rel;
+        let end = start + 3;
+        let prev_ok = start == 0
+            || !{
+                let b = bytes[start - 1];
+                b.is_ascii_alphanumeric() || b == b':' || b == b'_'
+            };
+        let next_ok = end == bytes.len()
+            || !{
+                let b = bytes[end];
+                b.is_ascii_alphanumeric() || b == b':' || b == b'_' || b == b'.'
+            };
+        if prev_ok && next_ok {
+            spans.push((start, end));
+        }
+        pos = end;
+    }
+    spans
+}
+
+fn redact_ipv6_loopback(input: &str) -> String {
+    let spans = find_ipv6_loopback_spans(input);
+    if spans.is_empty() {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len() + spans.len() * 8);
+    let mut last = 0usize;
+    for (start, end) in spans {
+        out.push_str(&input[last..start]);
+        out.push_str("[REDACTED]");
+        last = end;
+    }
+    out.push_str(&input[last..]);
     out
 }
 
@@ -506,6 +570,7 @@ pub fn redact_telemetry_text(text: &str, extra_secrets: &[&str]) -> String {
     for rule in compiled_rules() {
         out = rule.regex.replace_all(&out, "[REDACTED]").into_owned();
     }
+    out = redact_ipv6_loopback(&out);
     for (re, rep) in telemetry_parity_rules() {
         out = re.replace_all(&out, *rep).into_owned();
     }
@@ -634,6 +699,21 @@ pub fn scan_text_with_runtime_secrets(
                 line,
                 column,
                 message: rule.message.to_string(),
+            });
+        }
+    }
+
+    if mode != DlpScanMode::ConfigFile {
+        for (start, _) in find_ipv6_loopback_spans(input) {
+            let (line, column) = byte_offset_to_line_col(input, start);
+            violations.push(DlpViolationProto {
+                rule_id: "DLP_PRIVATE_IP".to_string(),
+                category: "network".to_string(),
+                severity: "high".to_string(),
+                line,
+                column,
+                message: "Private or loopback IP address detected; matched value redacted."
+                    .to_string(),
             });
         }
     }

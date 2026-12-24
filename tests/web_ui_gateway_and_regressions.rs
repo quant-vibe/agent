@@ -326,7 +326,12 @@ async fn brk_b_full_stack_canonicalization_alpaca_dexter_risk_engine_never_regre
                 "application/json".into(),
                 json!({
                     "symbol": "BRK-B",
-                    "vos1": { "verdict": "BUY", "conviction": 84, "target_weight": 0.08 }
+                    "vos1": {
+                        "verdict": "BUY",
+                        "conviction": 84,
+                        "target_weight": 0.08,
+                        "margin_of_safety_pct": 22.0
+                    }
                 })
                 .to_string()
                 .into_bytes(),
@@ -2258,6 +2263,18 @@ async fn two_layer_engine_enforces_common_layer_and_additive_broker_validation()
                     .into_bytes(),
                 )
             }
+            ("GET", "/api/v1/desk/cards/MSFT") => (
+                200,
+                "application/json".into(),
+                json!({
+                    "symbol": "MSFT",
+                    "model": "VOS-1",
+                    "verdict": "BUY",
+                    "margin_of_safety_pct": 25.0
+                })
+                .to_string()
+                .into_bytes(),
+            ),
             _ => (200, "application/json".into(), b"{}".to_vec()),
         }
     })
@@ -2984,8 +3001,13 @@ async fn trade_gateway_multi_cycle_delayed_fill_preserves_ai_rationale_e2e() {
             });
             return (200, "application/json".into(), body.to_string().into_bytes());
         }
-        if req.method == "GET" && path_only.contains("/desk-cards/") {
-            let body = json!({ "symbol": "BRK.B", "cards": [] });
+        if req.method == "GET" && path_only.contains("/desk/cards/") {
+            let body = json!({
+                "symbol": "BRK.B",
+                "model": "VOS-1",
+                "verdict": "BUY",
+                "margin_of_safety_pct": 25.0
+            });
             return (200, "application/json".into(), body.to_string().into_bytes());
         }
         if req.method == "POST" && path_only.ends_with("/telemetry/fills") {

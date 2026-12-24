@@ -7,7 +7,7 @@
 //! - Immutable ordered transcript of every tool call with canonical `response_sha256`.
 //! - Dual transport: direct in-process OpenAI tool-calling dispatch AND loopback-only HTTP JSON-RPC 2.0.
 
-use crate::dataset::{DatasetPack, SessionSnapshot};
+use crate::dataset::{snapshot_is_at_or_after_close, DatasetPack, SessionSnapshot};
 use crate::fs_safe::{canonical_json_bytes, sha256_hex};
 use crate::mandate_scope::{
     authorize_mandate_mcp_tool, clean_value, discovery_lens, permits_tool, project_card,
@@ -24,11 +24,40 @@ use quant_agent::symbols::canonicalize_symbol;
 use quant_agent::templates::ParsedTemplate;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 const MAX_QUOTE_SYMBOLS: usize = 100;
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+pub const DEFAULT_HTTP_MAX_TRACE_ENTRIES: usize = 10_000;
+
+#[derive(Debug, Default)]
+struct TraceBuffer {
+    entries: VecDeque<McpToolTraceEntry>,
+    next_seq: usize,
+    max_entries: Option<usize>,
+}
+
+impl TraceBuffer {
+    fn set_max_entries(&mut self, cap: usize) {
+        self.max_entries = Some(cap);
+        while self.entries.len() > cap {
+            self.entries.pop_front();
+        }
+    }
+
+    fn push(&mut self, entry: McpToolTraceEntry) {
+        if let Some(cap) = self.max_entries {
+            if cap == 0 {
+                return;
+            }
+            while self.entries.len() >= cap {
+                self.entries.pop_front();
+            }
+        }
+        self.entries.push_back(entry);
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,7 +86,8 @@ pub struct ControlledMcpServer {
     template: ParsedTemplate,
     agent_id: String,
     as_of_session: NaiveDate,
-    trace: Arc<Mutex<Vec<McpToolTraceEntry>>>,
+    snapshot_at_or_after_close: bool,
+    trace: Arc<Mutex<TraceBuffer>>,
 }
 
 impl ControlledMcpServer {
@@ -69,15 +99,33 @@ impl ControlledMcpServer {
         as_of_session: NaiveDate,
     ) -> Result<Self> {
         // Verify the requested as_of_session has a validated frozen snapshot up front.
-        dataset.snapshot_for(as_of_session)?;
+        let snap = dataset.snapshot_for(as_of_session)?;
+        let snapshot_at_or_after_close = snapshot_is_at_or_after_close(snap, as_of_session)?;
         Ok(Self {
             dataset,
             mandate,
             template,
             agent_id: agent_id.into(),
             as_of_session,
-            trace: Arc::new(Mutex::new(Vec::new())),
+            snapshot_at_or_after_close,
+            trace: Arc::new(Mutex::new(TraceBuffer::default())),
         })
+    }
+
+    pub fn with_max_trace_entries(self, cap: usize) -> Self {
+        self.trace
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_max_entries(cap);
+        self
+    }
+
+    /// Sets a trace retention cap when none has been configured yet (used by HTTP server mode).
+    pub fn ensure_max_trace_entries(&self, cap: usize) {
+        let mut guard = self.trace.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.max_entries.is_none() {
+            guard.set_max_entries(cap);
+        }
     }
 
     pub fn mandate(&self) -> Mandate {
@@ -93,7 +141,13 @@ impl ControlledMcpServer {
     }
 
     pub fn snapshot_trace(&self) -> Vec<McpToolTraceEntry> {
-        self.trace.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.trace
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .iter()
+            .cloned()
+            .collect()
     }
 
     /// Returns mandate-filtered MCP tool definitions from `quant_agent::mcp_server::tool_definitions()`.
@@ -163,7 +217,8 @@ impl ControlledMcpServer {
         let response_bytes_len = content_text.len();
 
         let mut guard = self.trace.lock().unwrap_or_else(|e| e.into_inner());
-        let seq = guard.len();
+        let seq = guard.next_seq;
+        guard.next_seq = guard.next_seq.saturating_add(1);
         let trace = McpToolTraceEntry {
             seq,
             as_of_session: self.as_of_session.to_string(),
@@ -365,21 +420,23 @@ impl ControlledMcpServer {
                     }),
                 );
                 found_syms.push(sym.clone());
-            } else if let Some(bar) = self.dataset.bar_on(sym, self.as_of_session) {
-                let bid = bar.bid.unwrap_or(bar.close * (1.0 - half_spread_frac));
-                let ask = bar.ask.unwrap_or(bar.close * (1.0 + half_spread_frac));
-                quotes.insert(
-                    sym.clone(),
-                    json!({
-                        "symbol": sym,
-                        "last_price": bar.close,
-                        "bid": bid,
-                        "ask": ask,
-                        "volume": bar.volume,
-                        "as_of_utc": snap.as_of_utc,
-                    }),
-                );
-                found_syms.push(sym.clone());
+            } else if self.snapshot_at_or_after_close {
+                if let Some(bar) = self.dataset.bar_on(sym, self.as_of_session) {
+                    let bid = bar.bid.unwrap_or(bar.close * (1.0 - half_spread_frac));
+                    let ask = bar.ask.unwrap_or(bar.close * (1.0 + half_spread_frac));
+                    quotes.insert(
+                        sym.clone(),
+                        json!({
+                            "symbol": sym,
+                            "last_price": bar.close,
+                            "bid": bid,
+                            "ask": ask,
+                            "volume": bar.volume,
+                            "as_of_utc": snap.as_of_utc,
+                        }),
+                    );
+                    found_syms.push(sym.clone());
+                }
             }
         }
         (
@@ -412,8 +469,15 @@ impl ControlledMcpServer {
             .unwrap_or(20)
             .clamp(5, 40) as usize;
 
-        // Strictly causal slice: NEVER reads any bar with date > self.as_of_session.
-        let bars = self.dataset.bars_up_to(&sym, self.as_of_session);
+        // Strictly causal slice: NEVER reads any bar with date > self.as_of_session,
+        // and withholds self.as_of_session's full-day high/low/close/volume until as_of_utc >= close.
+        let bars = if self.snapshot_at_or_after_close {
+            self.dataset.bars_up_to(&sym, self.as_of_session)
+        } else if let Some(prev_day) = self.as_of_session.pred_opt() {
+            self.dataset.bars_up_to(&sym, prev_day)
+        } else {
+            Vec::new()
+        };
         if bars.is_empty() {
             return (
                 Err((

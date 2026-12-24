@@ -385,6 +385,50 @@ pub enum QuantVibeClientError {
     Json(#[from] serde_json::Error),
     #[error("invalid header value: {0}")]
     InvalidHeader(String),
+    #[error("HTTP response body exceeded {0} byte limit")]
+    ResponseTooLarge(usize),
+}
+
+/// Default maximum HTTP response body size read from QuantVibe endpoints (16 MiB).
+pub(crate) const MAX_HTTP_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Streams a `reqwest::Response` body up to `max_bytes`, failing closed on overshoot or stream error.
+pub(crate) async fn read_response_bytes_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, QuantVibeClientError> {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Err(QuantVibeClientError::ResponseTooLarge(max_bytes));
+    }
+    let initial_cap = resp
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map(|len| len.min(max_bytes).min(256 * 1024))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|err| QuantVibeClientError::Transport(err.without_url()))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(QuantVibeClientError::ResponseTooLarge(max_bytes));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+/// Streams a `reqwest::Response` body up to `max_bytes` and decodes as UTF-8 (lossy).
+pub(crate) async fn read_response_text_bounded(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, QuantVibeClientError> {
+    let bytes = read_response_bytes_bounded(resp, max_bytes).await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 pub fn is_loopback_host(url: &Url) -> bool {
@@ -399,7 +443,12 @@ pub fn is_loopback_host(url: &Url) -> bool {
 pub fn is_rfc1918_or_ula(url: &Url) -> bool {
     match url.host() {
         Some(Host::Ipv4(ip)) => ip.is_private(),
-        Some(Host::Ipv6(ip)) => (ip.segments()[0] & 0xfe00) == 0xfc00,
+        Some(Host::Ipv6(ip)) => {
+            if ip.to_ipv4_mapped().is_some() {
+                return false;
+            }
+            (ip.segments()[0] & 0xfe00) == 0xfc00
+        }
         _ => false,
     }
 }
@@ -592,6 +641,7 @@ pub struct QuantVibeClient {
     allowed_upload_hosts: Vec<String>,
     loopback_target: bool,
     allow_local_anonymous_reads: bool,
+    agent_id: Option<String>,
     max_retries: usize,
     initial_backoff_ms: u64,
 }
@@ -625,6 +675,7 @@ impl QuantVibeClient {
         let loopback_target = is_loopback_host(&parsed);
 
         let http = reqwest::Client::builder()
+            .no_proxy()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
@@ -647,24 +698,40 @@ impl QuantVibeClient {
             allowed_upload_hosts: allowed_upload_hosts.to_vec(),
             loopback_target,
             allow_local_anonymous_reads: false,
+            agent_id: None,
             max_retries: DEFAULT_MAX_RETRIES,
             initial_backoff_ms: DEFAULT_INITIAL_BACKOFF_MS,
         })
     }
 
     /// Canonical factory constructing a `QuantVibeClient` from [`crate::config::AgentConfig`],
-    /// preserving `upload_policy`, `allowed_upload_hosts`, and `allow_local_anonymous_reads`.
+    /// preserving `upload_policy`, `allowed_upload_hosts`, `allow_local_anonymous_reads`, and `agent_id`.
     pub fn from_config(
         cfg: &crate::config::AgentConfig,
         api_key: Option<String>,
     ) -> Result<Self, QuantVibeClientError> {
-        Ok(Self::new_with_policy(
+        let mut client = Self::new_with_policy(
             &cfg.api_base_url,
             api_key,
             cfg.upload_policy,
             &cfg.allowed_upload_hosts,
         )?
-        .with_local_anonymous_reads(cfg.allow_local_anonymous_reads))
+        .with_local_anonymous_reads(cfg.allow_local_anonymous_reads);
+        if !cfg.agent_id.trim().is_empty() {
+            client = client.with_agent_id(cfg.agent_id.clone());
+        }
+        Ok(client)
+    }
+
+    /// Associates the owning agent_id with this client for mandate-scoped MCP pinning.
+    pub fn with_agent_id(mut self, agent_id: impl Into<String>) -> Self {
+        let trimmed = agent_id.into().trim().to_string();
+        self.agent_id = (!trimmed.is_empty()).then_some(trimmed);
+        self
+    }
+
+    pub(crate) fn agent_id(&self) -> Option<&str> {
+        self.agent_id.as_deref()
     }
 
     /// Opt in to anonymous read-only QuantVibe Platform requests when targeting a validated local
@@ -1197,7 +1264,7 @@ impl QuantVibeClient {
             .await
             .map_err(|err| QuantVibeClientError::Transport(err.without_url()))?;
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = read_response_text_bounded(resp, MAX_HTTP_RESPONSE_BYTES).await?;
         if status.is_success() {
             if text.trim().is_empty() {
                 return Ok(StrategyReviewTriggerResponse::default());
@@ -1249,7 +1316,7 @@ impl QuantVibeClient {
         if status == StatusCode::NO_CONTENT {
             return Ok(None);
         }
-        let text = resp.text().await.unwrap_or_default();
+        let text = read_response_text_bounded(resp, MAX_HTTP_RESPONSE_BYTES).await?;
         if status.is_success() {
             if text.trim().is_empty() {
                 return Ok(None);
@@ -1405,7 +1472,27 @@ impl QuantVibeClient {
                 Ok(resp) => {
                     let status = resp.status();
                     let retry_after = parse_retry_after_secs(resp.headers());
-                    let text = resp.text().await.unwrap_or_default();
+                    let text = match read_response_text_bounded(resp, MAX_HTTP_RESPONSE_BYTES).await
+                    {
+                        Ok(t) => t,
+                        Err(err @ QuantVibeClientError::Transport(_))
+                            if retryable && attempt + 1 < attempts =>
+                        {
+                            let backoff_ms = self
+                                .initial_backoff_ms
+                                .saturating_mul(1u64 << attempt.min(6))
+                                .min(MAX_BACKOFF_MS);
+                            tracing::debug!(
+                                path,
+                                error = %err,
+                                backoff_ms,
+                                "HTTP response body stream error; retrying"
+                            );
+                            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                            continue;
+                        }
+                        Err(err) => return Err(err),
+                    };
                     if status.is_success() {
                         if text.trim().is_empty() {
                             return Ok(serde_json::from_str("null")?);

@@ -370,7 +370,12 @@ pub fn parse_template_markdown(raw: &str) -> Result<ParsedTemplate, TemplateErro
                         section = Section::RequiredTools;
                     }
                 }
-                _ => {}
+                other => {
+                    return Err(TemplateError::InvalidField {
+                        field: other.into(),
+                        reason: format!("unknown frontmatter key `{other}`"),
+                    });
+                }
             }
         } else {
             if section == Section::RegimePolicy {
@@ -476,11 +481,18 @@ pub fn parse_template_markdown(raw: &str) -> Result<ParsedTemplate, TemplateErro
                             }
                         }
                         "max_daily_drawdown_pct" => {
-                            risk_profile.max_daily_drawdown_pct = Some(parse_yaml_f64(key, &val)?);
+                            risk_profile.max_daily_drawdown_pct = if is_null {
+                                None
+                            } else {
+                                Some(parse_yaml_f64(key, &val)?)
+                            };
                         }
                         "same_session_reentry_cooldown_mins" => {
-                            risk_profile.same_session_reentry_cooldown_mins =
-                                Some(parse_yaml_usize(key, &val)? as u64);
+                            risk_profile.same_session_reentry_cooldown_mins = if is_null {
+                                None
+                            } else {
+                                Some(parse_yaml_usize(key, &val)? as u64)
+                            };
                         }
                         "max_orders_per_cycle" => {
                             risk_profile.max_orders_per_cycle = parse_yaml_usize(key, &val)?;
@@ -534,7 +546,12 @@ pub fn parse_template_markdown(raw: &str) -> Result<ParsedTemplate, TemplateErro
                                     },
                                 )?;
                         }
-                        _ => {}
+                        other => {
+                            return Err(TemplateError::InvalidField {
+                                field: format!("risk_profile.{other}"),
+                                reason: format!("unknown risk_profile key `{other}`"),
+                            });
+                        }
                     }
                 }
                 Section::RequiredTools => {
@@ -543,9 +560,20 @@ pub fn parse_template_markdown(raw: &str) -> Result<ParsedTemplate, TemplateErro
                         if !tool.is_empty() {
                             required_mcp_tools.push(tool);
                         }
+                    } else {
+                        return Err(TemplateError::MalformedFrontmatter {
+                            line: line_no,
+                            message: "expected `- <tool>` entry in required_mcp_tools".to_string(),
+                        });
                     }
                 }
-                Section::Root => {}
+                Section::Root => {
+                    return Err(TemplateError::MalformedFrontmatter {
+                        line: line_no,
+                        message: "unexpected indented line outside a frontmatter section"
+                            .to_string(),
+                    });
+                }
             }
         }
     }
@@ -568,6 +596,29 @@ pub fn parse_template_markdown(raw: &str) -> Result<ParsedTemplate, TemplateErro
         0.0,
         1.0,
     )?;
+    if let Some(single_opt) = risk_profile.max_single_option_position_pct {
+        validate_ratio_field("max_single_option_position_pct", single_opt, 0.0, 1.0)?;
+    }
+    if let Some(daily_dd) = risk_profile.max_daily_drawdown_pct {
+        validate_ratio_field("max_daily_drawdown_pct", daily_dd, 0.001, 1.0)?;
+    }
+    if let Some(mins) = risk_profile.same_session_reentry_cooldown_mins {
+        if mins > 1_440 {
+            return Err(TemplateError::InvalidField {
+                field: "same_session_reentry_cooldown_mins".into(),
+                reason: format!("must be <= 1440, got {mins}"),
+            });
+        }
+    }
+    if risk_profile.max_orders_per_cycle == 0 || risk_profile.max_orders_per_cycle > 1_000 {
+        return Err(TemplateError::InvalidField {
+            field: "max_orders_per_cycle".into(),
+            reason: format!(
+                "must be within [1, 1000], got {}",
+                risk_profile.max_orders_per_cycle
+            ),
+        });
+    }
     validate_ratio_field(
         "max_limit_collar_pct",
         risk_profile.max_limit_collar_pct,
@@ -597,6 +648,9 @@ pub fn parse_template_markdown(raw: &str) -> Result<ParsedTemplate, TemplateErro
                 reason: format!("must be finite and within (0, 20], got {min_rr}"),
             });
         }
+    }
+    if let Some(disc_rr) = risk_profile.min_discretionary_close_rr {
+        validate_ratio_field("min_discretionary_close_rr", disc_rr, 0.0, 20.0)?;
     }
     if let Some(trade_risk) = risk_profile.max_trade_risk_pct_nav {
         if !trade_risk.is_finite() || trade_risk <= 0.0 || trade_risk > 1.0 {
@@ -666,10 +720,27 @@ fn strip_yaml_comment(line: &str) -> &str {
 fn unquote_yaml(s: &str) -> String {
     if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
         let inner = &s[1..s.len() - 1];
-        inner
-            .replace("\\\"", "\"")
-            .replace("\\\\", "\\")
-            .replace("\\n", "\n")
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
     } else if s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 {
         s[1..s.len() - 1].replace("''", "'")
     } else {
@@ -811,6 +882,48 @@ mod tests {
         let bad_bounds = "---\nslug: bad\nname: Bad\nrisk_profile:\n  max_single_position_pct: 1.5\n---\nBody\n";
         assert!(matches!(
             parse_template_markdown(bad_bounds),
+            Err(TemplateError::InvalidField { .. })
+        ));
+
+        let escaped = "---\nslug: esc\nname: \"path\\\\nliteral\\nnewline\\\\\\\"end\"\n---\nBody\n";
+        let parsed_esc = parse_template_markdown(escaped).unwrap();
+        assert_eq!(parsed_esc.name, "path\\nliteral\nnewline\\\"end");
+
+        let unknown_root = "---\nslug: u\nname: U\nextra_typo: 1\n---\nBody\n";
+        assert!(matches!(
+            parse_template_markdown(unknown_root),
+            Err(TemplateError::InvalidField { .. })
+        ));
+
+        let unknown_rp = "---\nslug: u\nname: U\nrisk_profile:\n  allow_typo: true\n---\nBody\n";
+        assert!(matches!(
+            parse_template_markdown(unknown_rp),
+            Err(TemplateError::InvalidField { .. })
+        ));
+
+        let bad_opt = "---\nslug: u\nname: U\nrisk_profile:\n  max_single_option_position_pct: 1.5\n---\nBody\n";
+        assert!(matches!(
+            parse_template_markdown(bad_opt),
+            Err(TemplateError::InvalidField { .. })
+        ));
+        let bad_dd = "---\nslug: u\nname: U\nrisk_profile:\n  max_daily_drawdown_pct: 0.0\n---\nBody\n";
+        assert!(matches!(
+            parse_template_markdown(bad_dd),
+            Err(TemplateError::InvalidField { .. })
+        ));
+        let bad_cd = "---\nslug: u\nname: U\nrisk_profile:\n  same_session_reentry_cooldown_mins: 1441\n---\nBody\n";
+        assert!(matches!(
+            parse_template_markdown(bad_cd),
+            Err(TemplateError::InvalidField { .. })
+        ));
+        let bad_disc = "---\nslug: u\nname: U\nrisk_profile:\n  min_discretionary_close_rr: -0.1\n---\nBody\n";
+        assert!(matches!(
+            parse_template_markdown(bad_disc),
+            Err(TemplateError::InvalidField { .. })
+        ));
+        let bad_orders = "---\nslug: u\nname: U\nrisk_profile:\n  max_orders_per_cycle: 0\n---\nBody\n";
+        assert!(matches!(
+            parse_template_markdown(bad_orders),
             Err(TemplateError::InvalidField { .. })
         ));
     }

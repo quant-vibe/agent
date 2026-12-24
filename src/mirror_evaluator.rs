@@ -137,6 +137,34 @@ pub enum MirrorDecision {
     },
 }
 
+fn mirror_notional_usd(signal: &MirrorOrderSignal) -> f64 {
+    let canon = crate::symbols::canonicalize_symbol(&signal.symbol);
+    let is_option = crate::broker::alpaca::parse_occ_option_symbol_full(&canon).is_some();
+    let multiplier = if is_option { 100.0 } else { 1.0 };
+    signal.follower_qty * signal.reference_price * multiplier
+}
+
+fn validate_mirror_room_url(base_url: &str, config: &AgentConfig) -> Result<(), String> {
+    let parsed = crate::quantvibe_client::validate_upload_target(base_url, config.upload_policy, &[])
+        .map_err(|e| e.to_string())?;
+    let disallowed_ip = match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_link_local() || ip.is_unspecified() || ip.is_multicast(),
+        Some(url::Host::Ipv6(ip)) => {
+            if let Some(v4) = ip.to_ipv4_mapped().or_else(|| ip.to_ipv4()) {
+                v4.is_link_local() || v4.is_unspecified() || v4.is_multicast()
+            } else {
+                let segs = ip.segments();
+                ip.is_unspecified() || ip.is_multicast() || (segs[0] & 0xffc0) == 0xfe80
+            }
+        }
+        _ => false,
+    };
+    if disallowed_ip {
+        return Err("agent_room_url must not target link-local, metadata, or unspecified IP addresses".to_string());
+    }
+    Ok(())
+}
+
 /// Pure deterministic `$0` profitability, spread, position-size, and bracket guard pre-screen.
 pub fn deterministic_mirror_prescreen(
     signal: &MirrorOrderSignal,
@@ -153,35 +181,67 @@ pub fn deterministic_mirror_prescreen(
         reasons.push("symbol is empty".to_string());
     }
     let side_upper = signal.side.trim().to_ascii_uppercase();
-    let is_opening = matches!(side_upper.as_str(), "BUY" | "BUY_TO_OPEN" | "SELL_SHORT");
+    let is_valid_side = matches!(
+        side_upper.as_str(),
+        "BUY"
+            | "BUY_TO_OPEN"
+            | "BUY_TO_CLOSE"
+            | "BUY_TO_COVER"
+            | "SELL"
+            | "SELL_TO_OPEN"
+            | "SELL_TO_CLOSE"
+            | "SELL_SHORT"
+    );
+    if !is_valid_side {
+        reasons.push(format!("unsupported mirror order side `{}`", signal.side.trim()));
+    }
+    let is_opening = matches!(
+        side_upper.as_str(),
+        "BUY" | "BUY_TO_OPEN" | "SELL_TO_OPEN" | "SELL_SHORT"
+    );
     if is_opening && !ctx.has_bracket_plan {
         reasons.push("opening mirror entry lacks mandatory bracket protection plan".to_string());
     }
-    if !ctx.estimated_spread_bps.is_finite() || ctx.estimated_spread_bps > DEFAULT_MAX_SPREAD_BPS {
+    if !ctx.estimated_spread_bps.is_finite() || ctx.estimated_spread_bps < 0.0 {
+        reasons.push(format!(
+            "estimated spread {:.1} bps must be finite and non-negative",
+            ctx.estimated_spread_bps
+        ));
+    } else if ctx.estimated_spread_bps > DEFAULT_MAX_SPREAD_BPS {
         reasons.push(format!(
             "estimated spread {:.1} bps exceeds {:.1} bps liquidity limit",
             ctx.estimated_spread_bps, DEFAULT_MAX_SPREAD_BPS
         ));
     }
-    let notional = signal.follower_qty * signal.reference_price;
-    if ctx.follower_equity_usd.is_finite() && ctx.follower_equity_usd > 0.0 {
+    let notional = mirror_notional_usd(signal);
+    if !notional.is_finite() {
+        reasons.push("mirrored order notional must be finite".to_string());
+    } else if !ctx.follower_equity_usd.is_finite() || ctx.follower_equity_usd <= 0.0 {
+        reasons.push("follower_equity_usd must be a positive finite number".to_string());
+    } else if !ctx.max_position_pct.is_finite()
+        || ctx.max_position_pct <= 0.0
+        || ctx.max_position_pct > 100.0
+    {
+        reasons.push("max_position_pct must be finite and in (0, 100]".to_string());
+    } else {
         let pos_pct = (notional / ctx.follower_equity_usd) * 100.0;
-        if ctx.max_position_pct.is_finite()
-            && ctx.max_position_pct > 0.0
-            && pos_pct > ctx.max_position_pct + 1e-6
-        {
+        if pos_pct > ctx.max_position_pct + 1e-6 {
             reasons.push(format!(
                 "mirrored position {:.2}% exceeds max_position_pct {:.2}%",
                 pos_pct, ctx.max_position_pct
             ));
         }
     }
-    let net_ev = ctx.expected_return_bps - ctx.estimated_spread_bps;
-    let denom = ctx.downside_risk_bps.abs().max(1.0);
-    let risk_adjusted_ev = if net_ev.is_finite() {
-        (net_ev / denom * 1000.0).round() / 1000.0
-    } else {
+    let risk_adjusted_ev = if !ctx.downside_risk_bps.is_finite() || ctx.downside_risk_bps <= 0.0 {
+        reasons.push("downside_risk_bps must be a positive finite number".to_string());
         -1.0
+    } else {
+        let net_ev = ctx.expected_return_bps - ctx.estimated_spread_bps;
+        if net_ev.is_finite() {
+            (net_ev / ctx.downside_risk_bps * 1000.0).round() / 1000.0
+        } else {
+            -1.0
+        }
     };
     if is_opening && risk_adjusted_ev <= 0.0 {
         reasons.push(format!(
@@ -212,12 +272,175 @@ fn build_room_proposal_json(
     map.insert("side".to_string(), json!(signal.side));
     map.insert("follower_qty".to_string(), json!(signal.follower_qty));
     map.insert("reference_price".to_string(), json!(signal.reference_price));
-    map.insert("notional_usd".to_string(), json!(signal.follower_qty * signal.reference_price));
+    map.insert("notional_usd".to_string(), json!(mirror_notional_usd(signal)));
     map.insert("mode".to_string(), json!(signal.mode));
     map.insert("time_sensitivity".to_string(), json!(signal.time_sensitivity));
     map.insert("leader_rationale".to_string(), json!(signal.leader_rationale));
     map.insert("risk_adjusted_ev".to_string(), json!(pre_screen.risk_adjusted_ev));
     map
+}
+
+enum RoomConsultationOutcome {
+    NotAttempted,
+    Error(String),
+    Resolved(Box<RoomConsultationResult>),
+}
+
+async fn consult_agent_room_outcome(
+    config: &AgentConfig,
+    signal: &MirrorOrderSignal,
+    pre_screen: &MirrorPreScreenResult,
+    invited_peer_ids: &[String],
+    max_wait_override: Option<Duration>,
+    poll_interval_override: Option<Duration>,
+) -> RoomConsultationOutcome {
+    if !config.agent_room_consent_enabled || signal.time_sensitivity == MirrorTimeSensitivity::Urgent
+    {
+        return RoomConsultationOutcome::NotAttempted;
+    }
+    let Some(base_url) = config
+        .agent_room_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return RoomConsultationOutcome::NotAttempted;
+    };
+    let Some(api_key) = config
+        .agent_room_api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return RoomConsultationOutcome::NotAttempted;
+    };
+
+    if let Err(reason) = validate_mirror_room_url(base_url, config) {
+        let safe = crate::dlp::redact_secrets(&reason, &[api_key]);
+        tracing::warn!(
+            symbol = %signal.symbol,
+            error = %safe,
+            "skipping agent-room consultation: agent_room_url rejected by URL security guard"
+        );
+        return RoomConsultationOutcome::Error(format!(
+            "agent_room_url rejected by URL security guard: {safe}"
+        ));
+    }
+
+    let deadline_secs = config
+        .agent_room_deadline_secs
+        .clamp(MIN_DEADLINE_SECS, MAX_DEADLINE_SECS);
+    let max_wait = max_wait_override
+        .unwrap_or_else(|| Duration::from_secs(deadline_secs))
+        .min(Duration::from_secs(MAX_DEADLINE_SECS));
+
+    let mut client_cfg = AgentRoomClientConfig::new(base_url, api_key)
+        .with_request_timeout(Duration::from_secs(10));
+    if let Some(poll) = poll_interval_override {
+        client_cfg = client_cfg.with_poll_interval(poll);
+    }
+    let client = match AgentRoomClient::new(client_cfg) {
+        Ok(c) => c,
+        Err(err) => {
+            let safe = crate::dlp::redact_secrets(&err.to_string(), &[api_key]);
+            tracing::warn!(
+                symbol = %signal.symbol,
+                error = %safe,
+                "skipping agent-room consultation: invalid room client config"
+            );
+            return RoomConsultationOutcome::Error(format!("invalid room client config: {safe}"));
+        }
+    };
+
+    let room_id = config
+        .agent_room_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_ROOM_ID);
+
+    let proposal_json = build_room_proposal_json(signal, pre_screen);
+    match crate::dlp::scan_json(&proposal_json, crate::dlp::DlpScanMode::TelemetryPayload) {
+        Ok(report) if !report.passed => {
+            tracing::warn!(
+                symbol = %signal.symbol,
+                violations = report.violations.len(),
+                "refusing agent-room consultation: proposal_json blocked by local DLP guard"
+            );
+            return RoomConsultationOutcome::Error(format!(
+                "proposal_json blocked by local DLP guard ({} violation(s))",
+                report.violations.len()
+            ));
+        }
+        Err(err) => {
+            tracing::warn!(
+                symbol = %signal.symbol,
+                error = %err,
+                "refusing agent-room consultation: failed to serialize proposal_json for DLP scan"
+            );
+            return RoomConsultationOutcome::Error(
+                "failed to serialize proposal_json for DLP scan".to_string(),
+            );
+        }
+        Ok(_) => {}
+    }
+
+    let mut req = OpenThreadRequest::new(
+        format!("mirror:{}:{}", signal.side, signal.symbol),
+        "order_review",
+        signal.follower_agent_id.clone(),
+        invited_peer_ids.to_vec(),
+    );
+    req.proposal_json = proposal_json;
+    req.deadline_seconds = Some(deadline_secs as u32);
+    req.max_turns_per_agent = Some(2);
+    req.early_close_on_quorum = true;
+
+    let opened = match client.open_thread(room_id, &req).await {
+        Ok(o) => o,
+        Err(err) => {
+            let safe = crate::dlp::redact_secrets(&err.to_string(), &[api_key]);
+            tracing::warn!(
+                symbol = %signal.symbol,
+                error = %safe,
+                "agent-room open_thread failed"
+            );
+            return RoomConsultationOutcome::Error(format!("agent-room open_thread failed: {safe}"));
+        }
+    };
+    let thread_id = opened.thread.thread_id.clone();
+    let outcome = match client
+        .wait_for_resolution(room_id, &thread_id, max_wait)
+        .await
+    {
+        Ok(o) => o,
+        Err(err) => {
+            let safe = crate::dlp::redact_secrets(&err.to_string(), &[api_key]);
+            tracing::warn!(
+                symbol = %signal.symbol,
+                thread_id = %thread_id,
+                error = %safe,
+                "agent-room wait_for_resolution failed"
+            );
+            return RoomConsultationOutcome::Error(format!(
+                "agent-room wait_for_resolution failed: {safe}"
+            ));
+        }
+    };
+
+    let verdict = outcome.verdict().cloned();
+    let timed_out = !outcome.is_resolved();
+    RoomConsultationOutcome::Resolved(Box::new(RoomConsultationResult {
+        thread_id,
+        consensus_verdict: verdict.as_ref().map(|v| v.consensus_verdict),
+        suggested_qty_pct: verdict.as_ref().and_then(|v| v.suggested_qty_pct),
+        dissenting_risks: verdict
+            .as_ref()
+            .map(|v| v.dissenting_risks.clone())
+            .unwrap_or_default(),
+        outcome,
+        timed_out,
+    }))
 }
 
 /// Strictly consent-gated, bounded-time Agent Discussion Room consultation.
@@ -232,73 +455,19 @@ pub async fn consult_agent_room_if_consented(
     max_wait_override: Option<Duration>,
     poll_interval_override: Option<Duration>,
 ) -> Option<RoomConsultationResult> {
-    if !config.agent_room_consent_enabled || signal.time_sensitivity == MirrorTimeSensitivity::Urgent
+    match consult_agent_room_outcome(
+        config,
+        signal,
+        pre_screen,
+        invited_peer_ids,
+        max_wait_override,
+        poll_interval_override,
+    )
+    .await
     {
-        return None;
+        RoomConsultationOutcome::Resolved(r) => Some(*r),
+        RoomConsultationOutcome::NotAttempted | RoomConsultationOutcome::Error(_) => None,
     }
-    let base_url = config
-        .agent_room_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    let api_key = config
-        .agent_room_api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-
-    let deadline_secs = config
-        .agent_room_deadline_secs
-        .clamp(MIN_DEADLINE_SECS, MAX_DEADLINE_SECS);
-    let max_wait = max_wait_override
-        .unwrap_or_else(|| Duration::from_secs(deadline_secs))
-        .min(Duration::from_secs(MAX_DEADLINE_SECS));
-
-    let mut client_cfg = AgentRoomClientConfig::new(base_url, api_key)
-        .with_request_timeout(Duration::from_secs(10));
-    if let Some(poll) = poll_interval_override {
-        client_cfg = client_cfg.with_poll_interval(poll);
-    }
-    let client = AgentRoomClient::new(client_cfg).ok()?;
-
-    let room_id = config
-        .agent_room_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_ROOM_ID);
-
-    let mut req = OpenThreadRequest::new(
-        format!("mirror:{}:{}", signal.side, signal.symbol),
-        "order_review",
-        signal.follower_agent_id.clone(),
-        invited_peer_ids.to_vec(),
-    );
-    req.proposal_json = build_room_proposal_json(signal, pre_screen);
-    req.deadline_seconds = Some(deadline_secs as u32);
-    req.max_turns_per_agent = Some(2);
-    req.early_close_on_quorum = true;
-
-    let opened = client.open_thread(room_id, &req).await.ok()?;
-    let thread_id = opened.thread.thread_id.clone();
-    let outcome = client
-        .wait_for_resolution(room_id, &thread_id, max_wait)
-        .await
-        .ok()?;
-
-    let verdict = outcome.verdict().cloned();
-    let timed_out = !outcome.is_resolved();
-    Some(RoomConsultationResult {
-        thread_id,
-        consensus_verdict: verdict.as_ref().map(|v| v.consensus_verdict),
-        suggested_qty_pct: verdict.as_ref().and_then(|v| v.suggested_qty_pct),
-        dissenting_risks: verdict
-            .as_ref()
-            .map(|v| v.dissenting_risks.clone())
-            .unwrap_or_default(),
-        outcome,
-        timed_out,
-    })
 }
 
 /// Evaluate a mirrored order signal with deterministic pre-screen, optional independent reviewer,
@@ -324,6 +493,19 @@ pub async fn evaluate_mirror_order_with_timings(
     max_wait_override: Option<Duration>,
     poll_interval_override: Option<Duration>,
 ) -> MirrorDecision {
+    let mode_norm = signal.mode.trim().to_ascii_lowercase();
+    if !matches!(mode_norm.as_str(), "user_approval" | "agent_decides" | "allow_all") {
+        return MirrorDecision::Reject {
+            reason: format!(
+                "Unsupported mirror mode `{}` (expected user_approval, agent_decides, or allow_all)",
+                signal.mode.trim()
+            ),
+            room_thread_id: None,
+            consensus_verdict: None,
+            dissenting_risks: vec!["unknown_mirror_mode".to_string()],
+        };
+    }
+
     let pre = deterministic_mirror_prescreen(signal, ctx);
     if !pre.passed {
         return MirrorDecision::Reject {
@@ -339,29 +521,47 @@ pub async fn evaluate_mirror_order_with_timings(
     let mut review_note = format!("Pre-screen passed (EV={:.3})", pre.risk_adjusted_ev);
 
     if let Some(rev) = reviewer {
-        if let Some(assess) = rev.review_signal(signal, &pre).await {
-            risks.extend(assess.risks);
-            if !assess.approved {
+        let Some(assess) = rev.review_signal(signal, &pre).await else {
+            return MirrorDecision::Reject {
+                reason: "Independent reviewer returned no assessment (fail-closed)".to_string(),
+                room_thread_id: None,
+                consensus_verdict: None,
+                dissenting_risks: vec!["independent_reviewer_unavailable".to_string()],
+            };
+        };
+        risks.extend(assess.risks);
+        if !assess.approved {
+            return MirrorDecision::Reject {
+                reason: format!("Independent review rejected: {}", assess.rationale),
+                room_thread_id: None,
+                consensus_verdict: None,
+                dissenting_risks: risks,
+            };
+        }
+        if let Some(pct) = assess.suggested_qty_pct {
+            if !pct.is_finite() || pct <= 0.0 || pct > 100.0 {
+                risks.push("invalid_suggested_qty_pct".to_string());
                 return MirrorDecision::Reject {
-                    reason: format!("Independent review rejected: {}", assess.rationale),
+                    reason: format!(
+                        "Independent review returned invalid suggested_qty_pct ({pct})"
+                    ),
                     room_thread_id: None,
                     consensus_verdict: None,
                     dissenting_risks: risks,
                 };
             }
-            if let Some(pct) = assess.suggested_qty_pct.filter(|p| p.is_finite() && *p > 0.0 && *p <= 100.0) {
-                adjusted_qty = round_qty_4(adjusted_qty * (pct / 100.0));
-            }
-            if !assess.rationale.trim().is_empty() {
-                review_note = assess.rationale;
-            }
+            adjusted_qty = round_qty_4(adjusted_qty * (pct / 100.0));
+        }
+        if !assess.rationale.trim().is_empty() {
+            review_note = assess.rationale;
         }
     }
 
     let mut room_thread_id: Option<String> = None;
     let mut consensus_verdict: Option<ConsensusVerdictKind> = None;
+    let mut room_timed_out = false;
 
-    if let Some(room) = consult_agent_room_if_consented(
+    match consult_agent_room_outcome(
         config,
         signal,
         &pre,
@@ -371,43 +571,87 @@ pub async fn evaluate_mirror_order_with_timings(
     )
     .await
     {
-        room_thread_id = Some(room.thread_id);
-        consensus_verdict = room.consensus_verdict;
-        risks.extend(room.dissenting_risks);
+        RoomConsultationOutcome::NotAttempted => {}
+        RoomConsultationOutcome::Error(err_reason) => {
+            risks.push("agent_room_error".to_string());
+            return MirrorDecision::Reject {
+                reason: format!(
+                    "Peer discussion room consultation failed (fail-closed): {err_reason}"
+                ),
+                room_thread_id: None,
+                consensus_verdict: None,
+                dissenting_risks: risks,
+            };
+        }
+        RoomConsultationOutcome::Resolved(room) => {
+            room_thread_id = Some(room.thread_id);
+            consensus_verdict = room.consensus_verdict;
+            risks.extend(room.dissenting_risks);
 
-        if !room.timed_out {
-            match room.consensus_verdict {
-                Some(ConsensusVerdictKind::Reject) => {
-                    return MirrorDecision::Reject {
-                        reason: "Peer discussion room reached reject consensus".to_string(),
-                        room_thread_id,
-                        consensus_verdict,
-                        dissenting_risks: risks,
-                    };
-                }
-                Some(ConsensusVerdictKind::Modify) => {
-                    if let Some(pct) = room
-                        .suggested_qty_pct
-                        .filter(|p| p.is_finite() && *p > 0.0 && *p <= 100.0)
-                    {
+            if !room.timed_out {
+                match room.consensus_verdict {
+                    Some(ConsensusVerdictKind::Reject) => {
+                        return MirrorDecision::Reject {
+                            reason: "Peer discussion room reached reject consensus".to_string(),
+                            room_thread_id,
+                            consensus_verdict,
+                            dissenting_risks: risks,
+                        };
+                    }
+                    Some(ConsensusVerdictKind::Modify) => {
+                        let Some(pct) = room
+                            .suggested_qty_pct
+                            .filter(|p| p.is_finite() && *p > 0.0 && *p <= 100.0)
+                        else {
+                            risks.push("invalid_suggested_qty_pct".to_string());
+                            return MirrorDecision::Reject {
+                                reason: "Peer discussion room Modify verdict lacked valid suggested_qty_pct in (0, 100] (fail-closed)".to_string(),
+                                room_thread_id,
+                                consensus_verdict,
+                                dissenting_risks: risks,
+                            };
+                        };
                         adjusted_qty = round_qty_4(adjusted_qty * (pct / 100.0));
                         review_note = format!(
                             "{review_note}; peer room scaled quantity to {pct:.1}% ({adjusted_qty})"
                         );
                     }
+                    Some(ConsensusVerdictKind::Approve) => {
+                        review_note = format!("{review_note}; peer room approved");
+                    }
+                    Some(ConsensusVerdictKind::Abstain | ConsensusVerdictKind::NoQuorum) | None => {
+                        risks.push("peer_room_no_consensus".to_string());
+                        if mode_norm == "user_approval" {
+                            review_note = format!(
+                                "{review_note}; peer room abstained/no quorum, escalating to user approval"
+                            );
+                        } else {
+                            return MirrorDecision::Reject {
+                                reason: "Peer discussion room reached no consensus (abstain/no quorum, fail-closed)".to_string(),
+                                room_thread_id,
+                                consensus_verdict,
+                                dissenting_risks: risks,
+                            };
+                        }
+                    }
                 }
-                Some(ConsensusVerdictKind::Approve) => {
-                    review_note = format!("{review_note}; peer room approved");
-                }
-                Some(ConsensusVerdictKind::Abstain | ConsensusVerdictKind::NoQuorum) | None => {
-                    review_note = format!("{review_note}; peer room abstained/no quorum");
+            } else {
+                room_timed_out = true;
+                risks.push("peer_room_timeout".to_string());
+                if mode_norm == "user_approval" {
+                    review_note = format!(
+                        "{review_note}; peer room timed out, requiring explicit user approval"
+                    );
+                } else {
+                    return MirrorDecision::Reject {
+                        reason: "Peer discussion room timed out before consensus (fail-closed)"
+                            .to_string(),
+                        room_thread_id,
+                        consensus_verdict,
+                        dissenting_risks: risks,
+                    };
                 }
             }
-        } else {
-            // Bounded timeout fails open cleanly to independent evaluation.
-            review_note = format!(
-                "{review_note}; peer room timed out cleanly, proceeding on independent evaluation"
-            );
         }
     }
 
@@ -420,7 +664,7 @@ pub async fn evaluate_mirror_order_with_timings(
         };
     }
 
-    if signal.mode.trim().eq_ignore_ascii_case("user_approval") {
+    if mode_norm == "user_approval" || room_timed_out {
         MirrorDecision::RequestUserApproval {
             adjusted_qty,
             reason: review_note,
@@ -544,13 +788,13 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[derive(Clone, Copy)]
-    enum MockRoomBehavior {
+    enum LocalRoomBehavior {
         Reject,
         ModifyHalf,
         StayOpenTimeout,
     }
 
-    async fn spawn_mock_room(behavior: MockRoomBehavior) -> (String, Arc<AtomicUsize>) {
+    async fn spawn_local_room(behavior: LocalRoomBehavior) -> (String, Arc<AtomicUsize>) {
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_clone = Arc::clone(&hits);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -575,10 +819,10 @@ mod tests {
                                 ("open", Value::Null)
                             } else {
                                 match behavior {
-                                    MockRoomBehavior::Reject => (
+                                    LocalRoomBehavior::Reject => (
                                         "decided",
                                         json!({
-                                            "thread_id": "thr_mock_1",
+                                            "thread_id": "thr_local_1",
                                             "app_id": "app_1",
                                             "tenant_id": "default",
                                             "room_id": "mirror-review",
@@ -598,10 +842,10 @@ mod tests {
                                             "resolved_at_utc": "2026-12-13T00:00:05Z"
                                         }),
                                     ),
-                                    MockRoomBehavior::ModifyHalf => (
+                                    LocalRoomBehavior::ModifyHalf => (
                                         "decided",
                                         json!({
-                                            "thread_id": "thr_mock_1",
+                                            "thread_id": "thr_local_1",
                                             "app_id": "app_1",
                                             "tenant_id": "default",
                                             "room_id": "mirror-review",
@@ -621,12 +865,12 @@ mod tests {
                                             "resolved_at_utc": "2026-12-13T00:00:05Z"
                                         }),
                                     ),
-                                    MockRoomBehavior::StayOpenTimeout => ("open", Value::Null),
+                                    LocalRoomBehavior::StayOpenTimeout => ("open", Value::Null),
                                 }
                             };
                             let payload = json!({
                                 "thread": {
-                                    "thread_id": "thr_mock_1",
+                                    "thread_id": "thr_local_1",
                                     "app_id": "app_1",
                                     "tenant_id": "default",
                                     "room_id": "mirror-review",
@@ -674,6 +918,13 @@ mod tests {
         (format!("http://{addr}"), hits)
     }
 
+    fn sample_ctx() -> MirrorPreScreenContext {
+        MirrorPreScreenContext {
+            follower_equity_usd: 100_000.0,
+            ..MirrorPreScreenContext::default()
+        }
+    }
+
     fn sample_signal(sensitivity: MirrorTimeSensitivity, mode: &str) -> MirrorOrderSignal {
         MirrorOrderSignal {
             execution_id: "mexec_1".to_string(),
@@ -692,7 +943,7 @@ mod tests {
 
     #[tokio::test]
     async fn urgent_order_bypasses_agent_room_even_when_consented() {
-        let (room_url, hits) = spawn_mock_room(MockRoomBehavior::Reject).await;
+        let (room_url, hits) = spawn_local_room(LocalRoomBehavior::Reject).await;
         let cfg = AgentConfig {
             agent_room_url: Some(room_url),
             agent_room_api_key: Some("ark_secret_token_12345".to_string()),
@@ -703,7 +954,7 @@ mod tests {
         let decision = evaluate_mirror_order(
             &cfg,
             &sig,
-            &MirrorPreScreenContext::default(),
+            &sample_ctx(),
             None,
             &["ag_peer_1".to_string()],
         )
@@ -714,7 +965,7 @@ mod tests {
 
     #[tokio::test]
     async fn unconsented_agent_never_calls_agent_room() {
-        let (room_url, hits) = spawn_mock_room(MockRoomBehavior::Reject).await;
+        let (room_url, hits) = spawn_local_room(LocalRoomBehavior::Reject).await;
         let cfg = AgentConfig {
             agent_room_url: Some(room_url),
             agent_room_api_key: Some("ark_secret_token_12345".to_string()),
@@ -725,7 +976,7 @@ mod tests {
         let decision = evaluate_mirror_order(
             &cfg,
             &sig,
-            &MirrorPreScreenContext::default(),
+            &sample_ctx(),
             None,
             &["ag_peer_1".to_string()],
         )
@@ -737,7 +988,7 @@ mod tests {
     #[tokio::test]
     async fn consented_non_urgent_order_respects_room_reject_modify_and_bounded_timeout() {
         // 1. Reject consensus blocks execution
-        let (reject_url, reject_hits) = spawn_mock_room(MockRoomBehavior::Reject).await;
+        let (reject_url, reject_hits) = spawn_local_room(LocalRoomBehavior::Reject).await;
         let cfg_rej = AgentConfig {
             agent_room_url: Some(reject_url),
             agent_room_api_key: Some("ark_secret_token_12345".to_string()),
@@ -748,7 +999,7 @@ mod tests {
         let dec_rej = evaluate_mirror_order_with_timings(
             &cfg_rej,
             &sig,
-            &MirrorPreScreenContext::default(),
+            &sample_ctx(),
             None,
             &["ag_peer_1".to_string()],
             Some(Duration::from_millis(250)),
@@ -765,7 +1016,7 @@ mod tests {
         ));
 
         // 2. Modify 50% scales quantity from 20.0 -> 10.0
-        let (mod_url, _) = spawn_mock_room(MockRoomBehavior::ModifyHalf).await;
+        let (mod_url, _) = spawn_local_room(LocalRoomBehavior::ModifyHalf).await;
         let cfg_mod = AgentConfig {
             agent_room_url: Some(mod_url),
             agent_room_api_key: Some("ark_secret_token_12345".to_string()),
@@ -775,7 +1026,7 @@ mod tests {
         let dec_mod = evaluate_mirror_order_with_timings(
             &cfg_mod,
             &sig,
-            &MirrorPreScreenContext::default(),
+            &sample_ctx(),
             None,
             &["ag_peer_1".to_string()],
             Some(Duration::from_millis(250)),
@@ -791,8 +1042,8 @@ mod tests {
             } if (adjusted_qty - 10.0).abs() < 1e-6
         ));
 
-        // 3. Hard deadline timeout fails open cleanly without hanging
-        let (to_url, _) = spawn_mock_room(MockRoomBehavior::StayOpenTimeout).await;
+        // 3. Hard deadline timeout fails closed without hanging (user_approval requires human approval)
+        let (to_url, _) = spawn_local_room(LocalRoomBehavior::StayOpenTimeout).await;
         let cfg_to = AgentConfig {
             agent_room_url: Some(to_url),
             agent_room_api_key: Some("ark_secret_token_12345".to_string()),
@@ -804,7 +1055,7 @@ mod tests {
         let dec_to = evaluate_mirror_order_with_timings(
             &cfg_to,
             &sig_ua,
-            &MirrorPreScreenContext::default(),
+            &sample_ctx(),
             None,
             &["ag_peer_1".to_string()],
             Some(Duration::from_millis(80)),

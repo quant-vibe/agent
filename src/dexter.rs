@@ -54,7 +54,20 @@ pub fn relative_error_pct(cited: f64, truth: f64) -> f64 {
             100.0
         }
     } else {
-        ((cited - truth).abs() / truth.abs()) * 100.0
+        let diff = cited - truth;
+        let err = if diff.is_finite() {
+            (diff.abs() / truth.abs()) * 100.0
+        } else {
+            let scale = cited.abs().max(truth.abs());
+            let diff_scaled = (cited / scale - truth / scale).abs();
+            let truth_scaled = truth.abs() / scale;
+            (diff_scaled / truth_scaled) * 100.0
+        };
+        if err.is_finite() {
+            err
+        } else {
+            f64::MAX
+        }
     }
 }
 
@@ -160,17 +173,15 @@ fn lookup_truth_entry(truth_map: &BTreeMap<String, f64>, key: &str) -> Option<(S
     None
 }
 
-/// Builds the canonical Dexter ground-truth lookup map from one or more `GroundTruthPackProto`
-/// snapshots. Emits `{SYM}.{k}` for EVERY share-class alias (e.g. BOTH `BRK.B.{k}` and
-/// `BRK-B.{k}`), indexes every pre-hydrated `>= 1 DTE` option contract's verified metrics under
-/// `{OCC}.{field}` (and `{SYM}.{OCC}.{field}`), plus bare keys (taking the primary/first pack
-/// when multiple packs share a bare key).
-pub fn build_ground_truth_map(packs: &[GroundTruthPackProto]) -> BTreeMap<String, f64> {
+fn build_ground_truth_index(
+    packs: &[GroundTruthPackProto],
+) -> (BTreeMap<String, f64>, BTreeMap<String, String>) {
     let mut truth_map: BTreeMap<String, f64> = BTreeMap::new();
+    let mut bare_key_owner: BTreeMap<String, String> = BTreeMap::new();
 
     for pack in packs {
+        let canon_sym = canonicalize_symbol(&pack.symbol);
         let aliases = symbol_aliases(&pack.symbol);
-        let spot = pack.spot_f64();
 
         for (k, &v) in &pack.numeric_ground_truth {
             // Strip any embedded symbol prefix from `k` (supporting `BRK.B.metric` and `BRK-B.metric`)
@@ -178,20 +189,43 @@ pub fn build_ground_truth_map(packs: &[GroundTruthPackProto]) -> BTreeMap<String
                 .filter(|(ksym, _)| aliases.iter().any(|a| canonicalize_symbol(a) == *ksym))
                 .map(|(_, m)| m)
                 .unwrap_or_else(|| k.clone());
+            let norm_metric = bare_metric.trim().to_ascii_lowercase();
+            if norm_metric.is_empty() {
+                continue;
+            }
 
             for alias in &aliases {
-                truth_map.insert(format!("{alias}.{bare_metric}"), v);
+                truth_map.entry(format!("{alias}.{norm_metric}")).or_insert(v);
             }
-            truth_map.entry(bare_metric).or_insert(v);
+            if !truth_map.contains_key(&norm_metric) {
+                truth_map.insert(norm_metric.clone(), v);
+                if !canon_sym.is_empty() {
+                    bare_key_owner
+                        .entry(norm_metric)
+                        .or_insert_with(|| canon_sym.clone());
+                }
+            }
         }
 
-        for spot_alias in ["spot_price", "price", "last_price"] {
-            for alias in &aliases {
-                truth_map
-                    .entry(format!("{alias}.{spot_alias}"))
-                    .or_insert(spot);
+        if let Some(spot_fixed) = pack.spot_fixed() {
+            let spot = spot_fixed.to_f64();
+            if spot.is_finite() && spot > 0.0 {
+                for spot_alias in ["spot_price", "price", "last_price"] {
+                    for alias in &aliases {
+                        truth_map
+                            .entry(format!("{alias}.{spot_alias}"))
+                            .or_insert(spot);
+                    }
+                    if !truth_map.contains_key(spot_alias) {
+                        truth_map.insert(spot_alias.to_string(), spot);
+                        if !canon_sym.is_empty() {
+                            bare_key_owner
+                                .entry(spot_alias.to_string())
+                                .or_insert_with(|| canon_sym.clone());
+                        }
+                    }
+                }
             }
-            truth_map.entry(spot_alias.to_string()).or_insert(spot);
         }
 
         for opt in &pack.hydrated_options {
@@ -199,7 +233,16 @@ pub fn build_ground_truth_map(packs: &[GroundTruthPackProto]) -> BTreeMap<String
         }
     }
 
-    truth_map
+    (truth_map, bare_key_owner)
+}
+
+/// Builds the canonical Dexter ground-truth lookup map from one or more `GroundTruthPackProto`
+/// snapshots. Emits `{SYM}.{k}` (with lowercased metric name `k`) for EVERY share-class alias
+/// (e.g. BOTH `BRK.B.{k}` and `BRK-B.{k}`), indexes every pre-hydrated `>= 1 DTE` option
+/// contract's verified metrics under `{OCC}.{field}` (and `{SYM}.{OCC}.{field}`), plus bare keys
+/// (taking the primary/first pack when multiple packs share a key).
+pub fn build_ground_truth_map(packs: &[GroundTruthPackProto]) -> BTreeMap<String, f64> {
+    build_ground_truth_index(packs).0
 }
 
 /// Filters `cited_metrics` to finite keys that exist in `build_ground_truth_map(packs)`
@@ -217,15 +260,25 @@ pub fn filter_cited_metrics(
         if !val.is_finite() {
             continue;
         }
-        if let Some((canonical_key, _)) = lookup_truth_entry(&truth_map, key) {
+        if let Some((canonical_key, truth_val)) = lookup_truth_entry(&truth_map, key) {
             // Preserve exact caller key if it is already indexed in truth_map (e.g. `BRK-B.spot_price`
-            // or `BRK.B.spot_price`), otherwise emit canonical matched key.
+            // or `BRK.B.spot_price`), otherwise emit canonical matched key. If duplicate-case keys
+            // collapse onto the same canonical key, retain the larger relative error so a passing
+            // duplicate can never overwrite a mismatching citation.
             let out_key = if truth_map.contains_key(key) {
                 key.clone()
             } else {
                 canonical_key
             };
-            filtered.insert(out_key, val);
+            filtered
+                .entry(out_key)
+                .and_modify(|existing| {
+                    if relative_error_pct(val, truth_val) > relative_error_pct(*existing, truth_val)
+                    {
+                        *existing = val;
+                    }
+                })
+                .or_insert(val);
         }
     }
 
@@ -255,7 +308,7 @@ pub fn verify_grounding(
             mismatches.push(MetricMismatch {
                 key: key.clone(),
                 cited,
-                truth: truth_map.get(key).copied(),
+                truth: lookup_truth_entry(&truth_map, key).map(|(_, v)| v),
                 rel_error_pct: 100.0,
                 reason: "cited metric is non-finite (NaN or Inf)".to_string(),
             });
@@ -406,12 +459,12 @@ pub fn verify_execution_grounding(
     } else {
         None
     };
-    let mut failed_keys: BTreeSet<String> = report
+    let failed_keys: BTreeSet<String> = report
         .mismatches
         .iter()
         .map(|m| m.key.to_ascii_uppercase())
         .collect();
-    let truth_map = build_ground_truth_map(packs);
+    let (truth_map, bare_key_owner) = build_ground_truth_index(packs);
     let mut verified_symbols: BTreeSet<String> = BTreeSet::new();
 
     for (key, &val) in &scoped_cited {
@@ -431,10 +484,9 @@ pub fn verify_execution_grounding(
             }
         } else if let Some(ref sym) = single_pack_sym {
             verified_symbols.insert(sym.clone());
-        } else if let Some(first_pack) = packs.first() {
-            let first_sym = canonicalize_symbol(&first_pack.symbol);
-            if !first_sym.is_empty() {
-                verified_symbols.insert(first_sym);
+        } else if let Some(owner_sym) = bare_key_owner.get(&key.trim().to_ascii_lowercase()) {
+            if !owner_sym.is_empty() {
+                verified_symbols.insert(owner_sym.clone());
             }
         }
     }
@@ -594,7 +646,6 @@ pub fn verify_execution_grounding(
             report.passed_count += 1;
         } else {
             let k = format!("reviewed_investments.{sym}.spot_price");
-            failed_keys.insert(k.to_ascii_uppercase());
             report.mismatches.push(MetricMismatch {
                 key: k,
                 cited: rev_spot,

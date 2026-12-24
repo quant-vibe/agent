@@ -3,6 +3,8 @@ mod archive;
 mod attribution;
 mod paired;
 mod replication;
+#[path = "../shared/fingerprint.rs"]
+mod fingerprint;
 #[path = "../shared/sign.rs"]
 mod sign;
 #[cfg(test)]
@@ -24,14 +26,6 @@ use std::{env, fs};
 const REGISTRY: &str = "docs/studies/ledger.json";
 const BEGIN: &str = "<!-- trader-studies:begin -->";
 const END: &str = "<!-- trader-studies:end -->";
-const SOURCES: &[&str] = &[
-    "Cargo.toml",
-    "Cargo.lock",
-    "src",
-    "templates",
-    "proto",
-    "agent_config.example.txtpb",
-];
 const DESKS: [Mandate; 2] = [Mandate::ShortTerm, Mandate::LongTerm];
 
 #[derive(Parser)]
@@ -104,47 +98,13 @@ fn git(args: &[&str], paths: &[&str]) -> Result<Vec<u8>> {
 }
 
 fn is_hex(s: &str, n: usize) -> bool {
-    s.len() == n
-        && s.bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    fingerprint::is_lower_hex(s, n)
 }
 
 // A new documentation commit must not invalidate its own record. Use the same
 // ordered mode, object ID and NUL-terminated path representation for either tree.
 fn fingerprint(base: Option<&str>) -> Result<String> {
-    let bytes = match base {
-        Some(oid) => {
-            ensure!(
-                is_hex(oid, 40) || is_hex(oid, 64),
-                "base must be a full commit ID"
-            );
-            git(
-                &[
-                    "ls-tree",
-                    "-rz",
-                    "--full-tree",
-                    "--format=%(objectmode) %(objectname) 0%x09%(path)",
-                    oid,
-                    "--",
-                ],
-                SOURCES,
-            )?
-        }
-        None => {
-            git(&["diff", "--quiet", "--"], SOURCES)?;
-            ensure!(
-                git(
-                    &["ls-files", "--others", "--exclude-standard", "-z", "--"],
-                    SOURCES
-                )?
-                .is_empty(),
-                "stage new strategy files first"
-            );
-            git(&["ls-files", "--stage", "-z", "--"], SOURCES)?
-        }
-    };
-    ensure!(!bytes.is_empty(), "empty strategy tree");
-    Ok(hex::encode(Sha256::digest(bytes)))
+    fingerprint::strategy_fingerprint_in(Path::new("."), base)
 }
 
 fn validate_text(s: &str) -> Result<()> {
@@ -373,6 +333,7 @@ fn ledger(current: &str, base: Option<&str>, tests: bool) -> Result<Ledger> {
         include_bytes!("archive.rs").as_slice(),
         include_bytes!("replication.rs").as_slice(),
         include_bytes!("paired.rs").as_slice(),
+        include_bytes!("../shared/fingerprint.rs").as_slice(),
         include_bytes!("../shared/sign.rs").as_slice(),
         include_bytes!("attribution.rs").as_slice(),
         include_bytes!("tests.rs").as_slice(),

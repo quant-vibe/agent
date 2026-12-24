@@ -11,6 +11,8 @@ mod artifacts;
 mod controlled_mcp;
 mod dataset;
 mod execution;
+#[path = "../shared/fingerprint.rs"]
+mod fingerprint;
 mod fs_safe;
 mod mandate_scope;
 mod mcp_http;
@@ -33,7 +35,7 @@ use artifacts::{
     PairedProvenanceMeta,
 };
 use clap::{Parser, Subcommand};
-use controlled_mcp::ControlledMcpServer;
+use controlled_mcp::{ControlledMcpServer, DEFAULT_HTTP_MAX_TRACE_ENTRIES};
 use dataset::{parse_weekday_date, DatasetPack};
 use execution::{run_arm_trial, ArmTrialTranscript};
 use fs_safe::{read_regular_file, validate_fresh_private_output_dir, MAX_DATASET_FILE_BYTES};
@@ -45,7 +47,7 @@ use quant_agent::templates::ParsedTemplate;
 use replay::replay_arm_transcript;
 use serde_json::json;
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -146,7 +148,7 @@ enum Command {
         temperature: f64,
         #[arg(long)]
         seed: Option<u64>,
-        #[arg(long, default_value_t = 1)]
+        #[arg(long, default_value_t = 2)]
         trials: usize,
         #[arg(long = "max-tool-rounds", default_value_t = 12)]
         max_tool_rounds: usize,
@@ -253,12 +255,28 @@ fn validate_template_matches_desk(
     Ok(())
 }
 
+fn shell_quote_arg(raw: &str) -> String {
+    if !raw.is_empty()
+        && raw.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'@')
+        })
+    {
+        raw.to_owned()
+    } else {
+        format!("'{}'", raw.replace('\'', "'\\''"))
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     run_cli(Cli::parse()).await
 }
 
 pub(crate) async fn run_cli(cli: Cli) -> Result<()> {
+    run_cli_with_repo_root(cli, None).await
+}
+
+pub(crate) async fn run_cli_with_repo_root(cli: Cli, repo_root_override: Option<&Path>) -> Result<()> {
     match cli.command {
         Command::ValidateDataset {
             dataset,
@@ -310,13 +328,16 @@ pub(crate) async fn run_cli(cli: Cli) -> Result<()> {
                 None => format!("mcp-{}", Uuid::new_v4().simple()),
             };
             let pack = Arc::new(DatasetPack::load(&dataset)?);
-            let mcp = Arc::new(ControlledMcpServer::new(
-                Arc::clone(&pack),
-                mandate,
-                parsed_tpl,
-                format!("serve_mcp_{}", mandate.canonical_slug()),
-                as_of_date,
-            )?);
+            let mcp = Arc::new(
+                ControlledMcpServer::new(
+                    Arc::clone(&pack),
+                    mandate,
+                    parsed_tpl,
+                    format!("serve_mcp_{}", mandate.canonical_slug()),
+                    as_of_date,
+                )?
+                .with_max_trace_entries(DEFAULT_HTTP_MAX_TRACE_ENTRIES),
+            );
             let tools: Vec<String> = mcp
                 .tools_list()
                 .iter()
@@ -481,16 +502,55 @@ pub(crate) async fn run_cli(cli: Cli) -> Result<()> {
 
             let provenance = match (before_source, after_source) {
                 (Some(bs), Some(asrc)) => {
-                    if let Some(ref bb) = baseline_binding {
-                        ensure!(
-                            bs == bb.incumbent_strategy_fingerprint,
-                            "--before-source (`{bs}`) does not match frozen baseline `{}` incumbent.strategy_fingerprint (`{}`)",
-                            bb.baseline_id,
-                            bb.incumbent_strategy_fingerprint
+                    let Some(ref bb) = baseline_binding else {
+                        bail!(
+                            "--before-source and --after-source require --baseline-file so --before-source is bound to a frozen incumbent baseline; arbitrary unverified --before-source strings on the same checkout are rejected"
                         );
-                    }
+                    };
+                    ensure!(
+                        bs == bb.incumbent_strategy_fingerprint,
+                        "--before-source (`{bs}`) does not match frozen baseline `{}` incumbent.strategy_fingerprint (`{}`)",
+                        bb.baseline_id,
+                        bb.incumbent_strategy_fingerprint
+                    );
+                    let anchor_dir = match repo_root_override {
+                        Some(p) => p.to_path_buf(),
+                        None => std::env::current_dir()
+                            .context("failed resolving current directory to verify --after-source")?,
+                    };
+                    let toplevel = fingerprint::git_toplevel(&anchor_dir).with_context(|| {
+                        format!(
+                            "cannot locate git repository root from `{}` to verify --after-source against the running checkout's strategy fingerprint",
+                            anchor_dir.display()
+                        )
+                    })?;
+                    let actual_after = fingerprint::strategy_fingerprint_in(&toplevel, None)
+                        .with_context(|| {
+                            format!(
+                                "cannot compute running checkout strategy fingerprint under `{}` to verify --after-source (matching `trader_evidence fingerprint`); stage or commit all edits and new files in strategy SOURCES (Cargo.toml, Cargo.lock, src, templates, proto, agent_config.example.txtpb) first",
+                                toplevel.display()
+                            )
+                        })?;
+                    ensure!(
+                        asrc == actual_after,
+                        "--after-source (`{asrc}`) does not match the running checkout's computed strategy fingerprint (`{actual_after}`, via `git ls-files --stage` matching `trader_evidence fingerprint`); pass the exact fingerprint of the staged/committed checkout"
+                    );
                     let variants = attempted_variants.unwrap_or(1);
+                    let baseline_path = baseline_file
+                        .as_deref()
+                        .context("missing --baseline-file for provenance command")?;
                     let seed_flag = seed.map(|s| format!(" --seed {s}")).unwrap_or_default();
+                    let command = format!(
+                        "ai_benchmark run-paired --dataset {} --desk {} --before-template {} --after-template {} --model {} --openai-base-url {} --api-key-env {} --temperature {temperature}{seed_flag} --trials {trials} --max-tool-rounds {max_tool_rounds} --timeout-secs {timeout_secs} --starting-cash {starting_cash} --baseline-file {} --attempted-variants {variants}",
+                        shell_quote_arg(&dataset.to_string_lossy()),
+                        mandate.canonical_slug(),
+                        shell_quote_arg(&before_tpl.slug),
+                        shell_quote_arg(&after_tpl.slug),
+                        shell_quote_arg(&model),
+                        shell_quote_arg(&openai_base_url),
+                        shell_quote_arg(&api_key_env),
+                        shell_quote_arg(&baseline_path.to_string_lossy()),
+                    );
                     let meta = PairedProvenanceMeta {
                         before_source: bs,
                         after_source: asrc,
@@ -500,13 +560,7 @@ pub(crate) async fn run_cli(cli: Cli) -> Result<()> {
                         verifier_id: verifier_id.unwrap_or_else(|| "verifier-1".to_owned()),
                         workspace_id: workspace_id.unwrap_or_else(|| "workspace-1".to_owned()),
                         toolchain: format!("quantvibe-agent/{}", env!("CARGO_PKG_VERSION")),
-                        command: format!(
-                            "ai_benchmark run-paired --desk {} --before-template {} --after-template {} --model {} --temperature {temperature}{seed_flag} --trials {trials} --starting-cash {starting_cash} --attempted-variants {variants}",
-                            mandate.canonical_slug(),
-                            before_tpl.slug,
-                            after_tpl.slug,
-                            model,
-                        ),
+                        command,
                     };
                     meta.validate()?;
                     Some(meta)

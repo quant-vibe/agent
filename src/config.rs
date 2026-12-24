@@ -27,7 +27,7 @@ pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 pub const DEFAULT_OPENAI_MODEL: &str = "gpt-4.1";
 pub const DEFAULT_BENCHMARK_SYMBOL: &str = "SPY";
 pub const DEFAULT_STARTING_CASH_USD: f64 = 10_000.0;
-pub const DEFAULT_MCP_EXTERNAL_BIND: &str = "127.0.0.1:8787";
+pub const DEFAULT_MCP_EXTERNAL_BIND: &str = "127.0.0.1:8789";
 pub const DEFAULT_UI_BIND: &str = "127.0.0.1:8787";
 pub const DEFAULT_APPROVAL_TTL_SECONDS: u64 = 900;
 pub const DEFAULT_SCHEDULE_MODE: &str = "23_5";
@@ -906,8 +906,7 @@ impl AgentConfig {
                     cfg.risk_overrides.regime_policy = Some(parse_regime_policy_block(block)?);
                 }
                 "max_orders_per_cycle" => {
-                    cfg.risk_overrides.max_orders_per_cycle =
-                        Some(value.expect_u64(&key)? as usize);
+                    cfg.risk_overrides.max_orders_per_cycle = Some(value.expect_usize(&key)?);
                 }
                 "allow_market_orders" => {
                     cfg.risk_overrides.allow_market_orders = Some(value.expect_bool(&key)?);
@@ -952,7 +951,7 @@ impl AgentConfig {
                     cfg.risk_overrides.max_daily_drawdown_pct = Some(value.expect_f64(&key)?);
                 }
                 "max_orders_per_day" => {
-                    cfg.risk_overrides.max_orders_per_day = Some(value.expect_u64(&key)? as usize);
+                    cfg.risk_overrides.max_orders_per_day = Some(value.expect_usize(&key)?);
                 }
                 "max_daily_gross_notional_usd" => {
                     cfg.risk_overrides.max_daily_gross_notional_usd = Some(value.expect_f64(&key)?);
@@ -1074,7 +1073,11 @@ impl AgentConfig {
                     cfg.permission_policy = Some(parse_permission_policy_block(block)?);
                 }
                 _ => {
-                    // Safely ignore unknown non-secret fields for forward compatibility.
+                    return Err(ConfigError::InvalidField {
+                        field: key.clone(),
+                        value: key,
+                        reason: "unknown agent_config.txtpb field".into(),
+                    });
                 }
             }
         }
@@ -1308,6 +1311,38 @@ impl AgentConfig {
             })?;
             self.risk_overrides.allow_extended_hours = Some(allow_ext);
         }
+        if let Some(v) = non_empty_env(env, "QUANTVIBE_NEWS_REVIEW_POLL_SECONDS") {
+            self.news_review_poll_seconds =
+                v.trim().parse::<u64>().map_err(|_| ConfigError::InvalidField {
+                    field: "QUANTVIBE_NEWS_REVIEW_POLL_SECONDS".to_string(),
+                    value: v,
+                    reason: "expected non-negative integer seconds".to_string(),
+                })?;
+        }
+        if let Some(v) = non_empty_env(env, "QUANTVIBE_NEWS_REVIEW_MATERIAL_ONLY") {
+            self.news_review_material_only =
+                parse_bool_str(&v).map_err(|reason| ConfigError::InvalidField {
+                    field: "QUANTVIBE_NEWS_REVIEW_MATERIAL_ONLY".to_string(),
+                    value: v,
+                    reason,
+                })?;
+        }
+        if let Some(v) = non_empty_env(env, "QUANTVIBE_PRICE_REVIEW_POLL_SECONDS") {
+            self.price_review_poll_seconds =
+                v.trim().parse::<u64>().map_err(|_| ConfigError::InvalidField {
+                    field: "QUANTVIBE_PRICE_REVIEW_POLL_SECONDS".to_string(),
+                    value: v,
+                    reason: "expected non-negative integer seconds".to_string(),
+                })?;
+        }
+        if let Some(v) = non_empty_env(env, "QUANTVIBE_PRICE_REVIEW_MOVE_BPS") {
+            self.price_review_move_bps =
+                v.trim().parse::<u64>().map_err(|_| ConfigError::InvalidField {
+                    field: "QUANTVIBE_PRICE_REVIEW_MOVE_BPS".to_string(),
+                    value: v,
+                    reason: "expected non-negative integer basis points".to_string(),
+                })?;
+        }
         if let Some(v) = non_empty_env(env, "QUANTVIBE_NEWS_REVIEW_COOLDOWN_SECONDS") {
             let secs = v.trim().parse::<u64>().map_err(|_| ConfigError::InvalidField {
                 field: "QUANTVIBE_NEWS_REVIEW_COOLDOWN_SECONDS".to_string(),
@@ -1322,6 +1357,13 @@ impl AgentConfig {
                 value: v.clone(),
                 reason: "expected finite float in 0.35..=0.95".to_string(),
             })?;
+            if !score.is_finite() {
+                return Err(ConfigError::InvalidField {
+                    field: "QUANTVIBE_NEWS_REVIEW_MIN_SCORE".to_string(),
+                    value: v,
+                    reason: "expected finite float in 0.35..=0.95".to_string(),
+                });
+            }
             self.news_review_min_score = Some(score);
         }
         if let Some(v) = non_empty_env(env, "QUANTVIBE_REQUIRE_BRACKET_ON_ENTRY") {
@@ -1501,10 +1543,29 @@ impl AgentConfig {
         }
         crate::price_review::validate(self).map_err(ConfigError::Validation)?;
         crate::news_review::validate(self).map_err(ConfigError::Validation)?;
-        if self.interval_seconds == 0 {
-            return Err(ConfigError::Validation(
-                "interval_seconds must be > 0".into(),
-            ));
+        if self.interval_seconds == 0 || self.interval_seconds > 604_800 {
+            return Err(ConfigError::Validation(format!(
+                "interval_seconds must be within [1, 604800], got {}",
+                self.interval_seconds
+            )));
+        }
+        if self.closed_interval_seconds > 604_800 {
+            return Err(ConfigError::Validation(format!(
+                "closed_interval_seconds must be <= 604800 (0 = disabled), got {}",
+                self.closed_interval_seconds
+            )));
+        }
+        if self.weekend_interval_seconds > 604_800 {
+            return Err(ConfigError::Validation(format!(
+                "weekend_interval_seconds must be <= 604800 (0 = disabled), got {}",
+                self.weekend_interval_seconds
+            )));
+        }
+        if !(5..=86_400).contains(&self.exit_monitor_interval_secs) {
+            return Err(ConfigError::Validation(format!(
+                "exit_monitor_interval_secs must be within [5, 86400], got {}",
+                self.exit_monitor_interval_secs
+            )));
         }
         // P1-8: Reject mismatched (execution_env, alpaca_paper) right at config validation time.
         match (self.execution_env, self.alpaca_paper) {
@@ -1738,6 +1799,30 @@ impl AgentConfig {
             return Err(ConfigError::Validation(
                 "force_exit_to_target requires target_invested_cap_usd to be set".to_string(),
             ));
+        }
+        if let Some(age) = self.risk_overrides.max_quote_age_seconds {
+            if age == 0
+                || i64::try_from(age).is_err()
+                || chrono::Duration::try_seconds(age as i64).is_none()
+            {
+                return Err(ConfigError::Validation(format!(
+                    "max_quote_age_seconds must be positive and fit within chrono::Duration, got {age}"
+                )));
+            }
+        }
+        if let Some(n) = self.risk_overrides.max_orders_per_cycle {
+            if n == 0 || n > 1_000 {
+                return Err(ConfigError::Validation(format!(
+                    "max_orders_per_cycle must be within [1, 1000], got {n}"
+                )));
+            }
+        }
+        if let Some(n) = self.risk_overrides.max_orders_per_day {
+            if n == 0 || n > 10_000 {
+                return Err(ConfigError::Validation(format!(
+                    "max_orders_per_day must be within [1, 10000], got {n}"
+                )));
+            }
         }
         if let Some(ref policy) = self.permission_policy {
             policy.validate().map_err(ConfigError::Validation)?;
@@ -1997,6 +2082,33 @@ impl TxtpbValue {
             })
     }
 
+    fn expect_usize(self, field: &str) -> Result<usize, ConfigError> {
+        let v = self.expect_u64(field)?;
+        usize::try_from(v).map_err(|_| ConfigError::InvalidField {
+            field: field.to_string(),
+            value: v.to_string(),
+            reason: "integer exceeds usize::MAX".to_string(),
+        })
+    }
+
+    fn expect_u32(self, field: &str) -> Result<u32, ConfigError> {
+        let v = self.expect_u64(field)?;
+        u32::try_from(v).map_err(|_| ConfigError::InvalidField {
+            field: field.to_string(),
+            value: v.to_string(),
+            reason: "integer exceeds u32::MAX".to_string(),
+        })
+    }
+
+    fn expect_i64_nonneg(self, field: &str) -> Result<i64, ConfigError> {
+        let v = self.expect_u64(field)?;
+        i64::try_from(v).map_err(|_| ConfigError::InvalidField {
+            field: field.to_string(),
+            value: v.to_string(),
+            reason: "integer exceeds i64::MAX".to_string(),
+        })
+    }
+
     fn expect_f64(self, field: &str) -> Result<f64, ConfigError> {
         let raw = self.expect_scalar_string(field)?;
         raw.trim()
@@ -2027,14 +2139,21 @@ impl TxtpbValue {
     }
 }
 
+const MAX_TXTPB_DEPTH: usize = 32;
+
 struct TxtpbParser<'a> {
     src: &'a str,
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> TxtpbParser<'a> {
     fn new(src: &'a str) -> Self {
-        Self { src, pos: 0 }
+        Self {
+            src,
+            pos: 0,
+            depth: 0,
+        }
     }
 
     fn remaining(&self) -> &'a str {
@@ -2127,38 +2246,53 @@ impl<'a> TxtpbParser<'a> {
         open: char,
         close: char,
     ) -> Result<Vec<(String, TxtpbValue)>, ConfigError> {
+        if self.depth >= MAX_TXTPB_DEPTH {
+            return Err(ConfigError::Parse {
+                offset: self.pos,
+                message: format!("txtpb nesting depth exceeds limit of {MAX_TXTPB_DEPTH}"),
+            });
+        }
+        self.depth += 1;
         let start = self.pos;
         self.next_char(); // consume open
         let mut entries = Vec::new();
-        loop {
+        let res = loop {
             self.skip_ws_and_comments();
             let Some(c) = self.peek() else {
-                return Err(ConfigError::Parse {
+                break Err(ConfigError::Parse {
                     offset: start,
                     message: format!("unterminated block `{open}...{close}`"),
                 });
             };
             if c == close {
                 self.next_char();
-                return Ok(entries);
+                break Ok(entries);
             }
-            let key = self.parse_ident()?;
+            let key = match self.parse_ident() {
+                Ok(k) => k,
+                Err(e) => break Err(e),
+            };
             let key_lower = key.to_ascii_lowercase();
             if FORBIDDEN_SECRET_FIELDS.contains(&key_lower.as_str()) {
-                return Err(ConfigError::ForbiddenSecretField(key));
+                break Err(ConfigError::ForbiddenSecretField(key));
             }
             self.skip_ws_and_comments();
             if self.peek() == Some(':') {
                 self.next_char();
             }
-            let val = self.parse_value()?;
+            let val = match self.parse_value() {
+                Ok(v) => v,
+                Err(e) => break Err(e),
+            };
             entries.push((key, val));
             self.skip_ws_and_comments();
             while matches!(self.peek(), Some(',') | Some(';')) {
                 self.next_char();
                 self.skip_ws_and_comments();
             }
-        }
+        };
+        self.depth -= 1;
+        res
     }
 
     fn parse_value(&mut self) -> Result<TxtpbValue, ConfigError> {
@@ -2184,20 +2318,32 @@ impl<'a> TxtpbParser<'a> {
         }
 
         if c == '[' {
+            if self.depth >= MAX_TXTPB_DEPTH {
+                return Err(ConfigError::Parse {
+                    offset: self.pos,
+                    message: format!("txtpb nesting depth exceeds limit of {MAX_TXTPB_DEPTH}"),
+                });
+            }
+            self.depth += 1;
             self.next_char();
             let mut items = Vec::new();
-            loop {
+            let res = loop {
                 self.skip_ws_and_comments();
                 if self.peek() == Some(']') {
                     self.next_char();
-                    return Ok(TxtpbValue::List(items));
+                    break Ok(TxtpbValue::List(items));
                 }
-                items.push(self.parse_value()?);
+                match self.parse_value() {
+                    Ok(item) => items.push(item),
+                    Err(e) => break Err(e),
+                }
                 self.skip_ws_and_comments();
                 if self.peek() == Some(',') {
                     self.next_char();
                 }
-            }
+            };
+            self.depth -= 1;
+            return res;
         }
 
         if c == '{' {
@@ -2213,7 +2359,7 @@ impl<'a> TxtpbParser<'a> {
         // Number or unquoted identifier / boolean / enum
         let start = self.pos;
         while let Some(ch) = self.peek() {
-            if ch.is_whitespace() || ch == '#' || ch == ',' || ch == ';' || ch == ']' || ch == '}' {
+            if ch.is_whitespace() || matches!(ch, '#' | ',' | ';' | ']' | '}' | '>') {
                 break;
             }
             self.next_char();
@@ -2355,7 +2501,7 @@ fn parse_permission_policy_block(
         let key_lower = key.to_ascii_lowercase();
         match key_lower.as_str() {
             "schema_version" => {
-                cfg.schema_version = u32::try_from(value.expect_u64(&key)?).unwrap_or(2);
+                cfg.schema_version = value.expect_u32(&key)?;
             }
             "preset" => {
                 let s = value.expect_scalar_string(&key)?;
@@ -2376,7 +2522,7 @@ fn parse_permission_policy_block(
                 cfg.agent_decides_min_conviction = parse_conviction_threshold(f);
             }
             "min_grounded_metrics" => {
-                cfg.min_grounded_metrics = value.expect_u64(&key)? as usize;
+                cfg.min_grounded_metrics = value.expect_usize(&key)?;
             }
             "agent_decides_fallback" => {
                 let raw = value.expect_scalar_string(&key)?;
@@ -2395,8 +2541,13 @@ fn parse_permission_policy_block(
                 cfg.pinned_template_sha256 = if s.trim().is_empty() { None } else { Some(s) };
             }
             "max_permission_adapt_retries" => {
+                let v = value.expect_u64(&key)?;
                 cfg.max_permission_adapt_retries =
-                    u8::try_from(value.expect_u64(&key)?).unwrap_or(u8::MAX);
+                    u8::try_from(v).map_err(|_| ConfigError::InvalidField {
+                        field: key,
+                        value: v.to_string(),
+                        reason: "integer exceeds u8::MAX".into(),
+                    })?;
             }
             "restricted_symbols" | "restricted_symbol" => {
                 for raw in value.expect_string_or_list(&key)? {
@@ -2495,18 +2646,24 @@ fn parse_permission_policy_block(
                     });
                 }
             },
-            _ => {}
+            _ => {
+                return Err(ConfigError::InvalidField {
+                    field: format!("permission_policy.{key}"),
+                    value: key,
+                    reason: "unknown permission_policy field".into(),
+                });
+            }
         }
     }
     Ok(cfg)
 }
 
 fn parse_conviction_threshold(raw: f64) -> i32 {
-    if !raw.is_finite() || raw < 0.0 {
+    if !raw.is_finite() || raw < 0.0 || raw > 100.0 {
         return 101;
     }
-    // Accept both `0..=100` integer scale (`75`) AND `0.0..=1.0` fractional scale (`0.75`).
-    if raw > 0.0 && raw <= 1.0 {
+    // Scale strictly fractional `(0.0, 1.0)` inputs (e.g. `0.75` -> `75`) without turning integer `1` into `100`.
+    if raw > 0.0 && raw < 1.0 {
         (raw * 100.0).round() as i32
     } else {
         raw.round() as i32
@@ -2523,7 +2680,13 @@ fn parse_risk_reducing_policy_block(
                 p.auto_allow_protective_exits = value.expect_bool(&key)?
             }
             "allow_during_kill_switch" => p.allow_during_kill_switch = value.expect_bool(&key)?,
-            _ => {}
+            _ => {
+                return Err(ConfigError::InvalidField {
+                    field: format!("risk_reducing_policy.{key}"),
+                    value: key,
+                    reason: "unknown risk_reducing_policy field".into(),
+                });
+            }
         }
     }
     Ok(p)
@@ -2635,7 +2798,13 @@ fn parse_turbo_scope_block(
                     }
                 }
             }
-            _ => {}
+            _ => {
+                return Err(ConfigError::InvalidField {
+                    field: format!("turbo_mode.scope.{key}"),
+                    value: key,
+                    reason: "unknown turbo scope field".into(),
+                });
+            }
         }
     }
     Ok(s)
@@ -2651,7 +2820,7 @@ fn parse_auto_demote_block(
                 a.auto_demote_drawdown_pct = Some(value.expect_fixed_decimal(&key)?);
             }
             "auto_demote_consecutive_losses" | "consecutive_losses" => {
-                a.auto_demote_consecutive_losses = Some(value.expect_u64(&key)? as u32);
+                a.auto_demote_consecutive_losses = Some(value.expect_u32(&key)?);
             }
             "auto_demote_vix_threshold" | "vix_threshold" => {
                 a.auto_demote_vix_threshold = Some(value.expect_fixed_decimal(&key)?);
@@ -2671,9 +2840,15 @@ fn parse_auto_demote_block(
                 }
             }
             "auto_demote_grounding_failures" | "grounding_failures" => {
-                a.auto_demote_grounding_failures = Some(value.expect_u64(&key)? as u32);
+                a.auto_demote_grounding_failures = Some(value.expect_u32(&key)?);
             }
-            _ => {}
+            _ => {
+                return Err(ConfigError::InvalidField {
+                    field: format!("auto_demote_on.{key}"),
+                    value: key,
+                    reason: "unknown auto_demote_on field".into(),
+                });
+            }
         }
     }
     Ok(a)
@@ -2725,7 +2900,7 @@ fn parse_turbo_mode_block(
                 tm.max_weekly_notional_usd = Some(value.expect_fixed_decimal(&key)?);
             }
             "max_daily_auto_orders" => {
-                tm.max_daily_auto_orders = Some(value.expect_u64(&key)? as u32);
+                tm.max_daily_auto_orders = Some(value.expect_u32(&key)?);
             }
             "max_symbol_daily_notional_usd" => {
                 tm.max_symbol_daily_notional_usd = Some(value.expect_fixed_decimal(&key)?);
@@ -2738,14 +2913,19 @@ fn parse_turbo_mode_block(
                     Some(value.expect_fixed_decimal(&key)?);
             }
             "auto_demote_consecutive_losses" => {
-                tm.auto_demote_on.auto_demote_consecutive_losses =
-                    Some(value.expect_u64(&key)? as u32);
+                tm.auto_demote_on.auto_demote_consecutive_losses = Some(value.expect_u32(&key)?);
             }
             "auto_demote_vix_threshold" => {
                 tm.auto_demote_on.auto_demote_vix_threshold =
                     Some(value.expect_fixed_decimal(&key)?);
             }
-            _ => {}
+            _ => {
+                return Err(ConfigError::InvalidField {
+                    field: format!("turbo_mode.{key}"),
+                    value: key,
+                    reason: "unknown turbo_mode field".into(),
+                });
+            }
         }
     }
     Ok(tm)
@@ -2765,14 +2945,14 @@ fn parse_velocity_budget_block(
     };
     for (key, value) in entries {
         match key.to_ascii_lowercase().as_str() {
-            "window_seconds" => vb.window_seconds = value.expect_u64(&key)? as i64,
+            "window_seconds" => vb.window_seconds = value.expect_i64_nonneg(&key)?,
             "max_auto_notional_usd" => {
                 vb.max_auto_notional_usd = Some(value.expect_fixed_decimal(&key)?);
             }
             "max_auto_equity_pct" => {
                 vb.max_auto_equity_pct = Some(value.expect_fixed_decimal(&key)?);
             }
-            "max_auto_orders" => vb.max_auto_orders = Some(value.expect_u64(&key)? as u32),
+            "max_auto_orders" => vb.max_auto_orders = Some(value.expect_u32(&key)?),
             "max_symbol_notional_usd" => {
                 vb.max_symbol_notional_usd = Some(value.expect_fixed_decimal(&key)?);
             }
@@ -2786,7 +2966,13 @@ fn parse_velocity_budget_block(
                     })?;
             }
             "risk_reducing_exempt" => vb.risk_reducing_exempt = value.expect_bool(&key)?,
-            _ => {}
+            _ => {
+                return Err(ConfigError::InvalidField {
+                    field: format!("velocity_budgets.{key}"),
+                    value: key,
+                    reason: "unknown velocity_budgets field".into(),
+                });
+            }
         }
     }
     Ok(vb)
@@ -2820,7 +3006,13 @@ fn parse_concentration_caps_block(
                         reason,
                     })?;
             }
-            _ => {}
+            _ => {
+                return Err(ConfigError::InvalidField {
+                    field: format!("concentration_caps.{key}"),
+                    value: key,
+                    reason: "unknown concentration_caps field".into(),
+                });
+            }
         }
     }
     Ok(c)
@@ -2866,7 +3058,13 @@ fn parse_regime_adjustment_block(
                     })?);
             }
             "demote_turbo" => r.demote_turbo = value.expect_bool(&key)?,
-            _ => {}
+            _ => {
+                return Err(ConfigError::InvalidField {
+                    field: format!("regime_adjustments.{key}"),
+                    value: key,
+                    reason: "unknown regime_adjustments field".into(),
+                });
+            }
         }
     }
     Ok(r)
@@ -2889,7 +3087,7 @@ fn parse_drawdown_tier_block(
                 d.min_intraday_drawdown_pct = value.expect_fixed_decimal(&key)?;
             }
             "min_consecutive_losses" => {
-                d.min_consecutive_losses = Some(value.expect_u64(&key)? as u32);
+                d.min_consecutive_losses = Some(value.expect_u32(&key)?);
             }
             "notional_scale" => d.notional_scale = value.expect_fixed_decimal(&key)?,
             "conviction_bump" => {
@@ -2907,7 +3105,13 @@ fn parse_drawdown_tier_block(
                         }
                     })?);
             }
-            _ => {}
+            _ => {
+                return Err(ConfigError::InvalidField {
+                    field: format!("drawdown_ladder.{key}"),
+                    value: key,
+                    reason: "unknown drawdown_ladder field".into(),
+                });
+            }
         }
     }
     Ok(d)
@@ -2924,7 +3128,7 @@ fn apply_ai_gate_block(
                     parse_conviction_threshold(value.expect_f64(&key)?);
             }
             "min_grounded_metrics" => {
-                cfg.min_grounded_metrics = value.expect_u64(&key)? as usize;
+                cfg.min_grounded_metrics = value.expect_usize(&key)?;
             }
             "on_grounding_failure" => {
                 let raw = value.expect_scalar_string(&key)?;
@@ -2942,7 +3146,13 @@ fn apply_ai_gate_block(
                 let s = value.expect_string(&key)?;
                 cfg.pinned_template_sha256 = if s.trim().is_empty() { None } else { Some(s) };
             }
-            _ => {}
+            _ => {
+                return Err(ConfigError::InvalidField {
+                    field: format!("ai_gate.{key}"),
+                    value: key,
+                    reason: "unknown ai_gate field".into(),
+                });
+            }
         }
     }
     Ok(())
@@ -2961,7 +3171,7 @@ fn parse_governance_block(
                 g.approval_ttl_seconds_option = value.expect_u64(&key)?
             }
             "max_approval_slippage_bps" => {
-                g.max_approval_slippage_bps = value.expect_u64(&key)? as u32;
+                g.max_approval_slippage_bps = value.expect_u32(&key)?;
             }
             "require_explicit_loosen_confirm" => {
                 g.require_explicit_loosen_confirm = value.expect_bool(&key)?;
@@ -2975,7 +3185,13 @@ fn parse_governance_block(
                         reason,
                     })?;
             }
-            _ => {}
+            _ => {
+                return Err(ConfigError::InvalidField {
+                    field: format!("governance.{key}"),
+                    value: key,
+                    reason: "unknown governance field".into(),
+                });
+            }
         }
     }
     Ok(g)
@@ -3116,7 +3332,13 @@ fn apply_rule_matcher_entries(
                     }
                 }
             }
-            _ => {}
+            _ => {
+                return Err(ConfigError::InvalidField {
+                    field: format!("permission_policy.rule.{key}"),
+                    value: key,
+                    reason: "unknown permission_policy rule field".into(),
+                });
+            }
         }
     }
     Ok(())
@@ -3206,13 +3428,6 @@ mod tests {
             allow_options: false
             allow_short: false
             max_limit_collar_pct: 0.04
-
-            # Forward-compatible unknown non-secret fields
-            future_flag: true
-            future_section {
-              nested_key: "ignored safely"
-              nested_num: 42
-            }
         "#;
 
         let cfg = AgentConfig::parse_txtpb(txt).unwrap();
@@ -3766,5 +3981,117 @@ mod tests {
                 "expected bad swarm_mcp_url `{bad_url}` to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn txtpb_hardening_rejects_unknown_keys_deep_nesting_overflows_and_fixes_conviction_one() {
+        assert_eq!(DEFAULT_MCP_EXTERNAL_BIND, "127.0.0.1:8789");
+        assert_ne!(DEFAULT_MCP_EXTERNAL_BIND, DEFAULT_UI_BIND);
+
+        // Unknown top-level and nested keys fail closed.
+        assert!(matches!(
+            AgentConfig::parse_txtpb("future_flag: true"),
+            Err(ConfigError::InvalidField { .. })
+        ));
+        assert!(matches!(
+            AgentConfig::parse_txtpb("permission_policy { bogus_key: 1 }"),
+            Err(ConfigError::InvalidField { .. })
+        ));
+        assert!(matches!(
+            AgentConfig::parse_txtpb("permission_policy { turbo_mode { bogus: true } }"),
+            Err(ConfigError::InvalidField { .. })
+        ));
+        assert!(matches!(
+            AgentConfig::parse_txtpb("permission_policy { rules { id: \"r1\" action: \"DENY\" match { bogus: 1 } } }"),
+            Err(ConfigError::InvalidField { .. })
+        ));
+
+        // Angle-bracket block delimiter `<...>` with unquoted trailing token (no space before `>`).
+        let angle =
+            AgentConfig::parse_txtpb("permission_policy <agent_decides_min_conviction:1>").unwrap();
+        assert_eq!(
+            angle.permission_policy.as_ref().unwrap().agent_decides_min_conviction,
+            1,
+            "integer conviction 1 must stay 1, not scale to 100"
+        );
+        let frac = AgentConfig::parse_txtpb(
+            "permission_policy { agent_decides_min_conviction: 0.75 }",
+        )
+        .unwrap();
+        assert_eq!(
+            frac.permission_policy.as_ref().unwrap().agent_decides_min_conviction,
+            75
+        );
+        assert_eq!(parse_conviction_threshold(100.0), 100);
+        assert_eq!(parse_conviction_threshold(100.5), 101);
+        assert_eq!(parse_conviction_threshold(f64::NAN), 101);
+
+        // Deep nesting hits MAX_TXTPB_DEPTH cleanly without stack overflow.
+        let deep_blocks = format!("{}a: 1{}", "permission_policy { ".repeat(40), " }".repeat(40));
+        assert!(matches!(
+            AgentConfig::parse_txtpb(&deep_blocks),
+            Err(ConfigError::Parse { .. })
+        ));
+        let deep_lists = format!("symbols: {}1{}", "[".repeat(40), "]".repeat(40));
+        assert!(matches!(
+            AgentConfig::parse_txtpb(&deep_lists),
+            Err(ConfigError::Parse { .. })
+        ));
+
+        // Integer overflow fails instead of silently truncating.
+        assert!(matches!(
+            AgentConfig::parse_txtpb(
+                "permission_policy { turbo_mode { max_daily_auto_orders: 99999999999999 } }"
+            ),
+            Err(ConfigError::InvalidField { .. })
+        ));
+        assert!(matches!(
+            AgentConfig::parse_txtpb(
+                "permission_policy { velocity_budgets { window_seconds: 18446744073709551615 } }"
+            ),
+            Err(ConfigError::InvalidField { .. })
+        ));
+        assert!(matches!(
+            AgentConfig::parse_txtpb("permission_policy { schema_version: 99999999999 }"),
+            Err(ConfigError::InvalidField { .. })
+        ));
+
+        // New news/price review env vars and non-finite news_review_min_score rejection.
+        let mut cfg = AgentConfig::default();
+        let mut env = BTreeMap::new();
+        env.insert("QUANTVIBE_NEWS_REVIEW_POLL_SECONDS".into(), "45".into());
+        env.insert("QUANTVIBE_NEWS_REVIEW_MATERIAL_ONLY".into(), "true".into());
+        env.insert("QUANTVIBE_PRICE_REVIEW_POLL_SECONDS".into(), "30".into());
+        env.insert("QUANTVIBE_PRICE_REVIEW_MOVE_BPS".into(), "250".into());
+        cfg.apply_env_map(&env).unwrap();
+        assert_eq!(cfg.news_review_poll_seconds, 45);
+        assert!(cfg.news_review_material_only);
+        assert_eq!(cfg.price_review_poll_seconds, 30);
+        assert_eq!(cfg.price_review_move_bps, 250);
+
+        let mut bad_env = BTreeMap::new();
+        bad_env.insert("QUANTVIBE_NEWS_REVIEW_MIN_SCORE".into(), "NaN".into());
+        assert!(cfg.apply_env_map(&bad_env).is_err());
+
+        // Validation bounds.
+        let mut bad = AgentConfig::default();
+        bad.risk_overrides.max_quote_age_seconds = Some(u64::MAX);
+        assert!(bad.validate().is_err());
+        let bad2 = AgentConfig {
+            exit_monitor_interval_secs: 1,
+            ..AgentConfig::default()
+        };
+        assert!(bad2.validate().is_err());
+        let bad3 = AgentConfig {
+            closed_interval_seconds: 999_999,
+            ..AgentConfig::default()
+        };
+        assert!(bad3.validate().is_err());
+        let mut bad4 = AgentConfig::default();
+        bad4.risk_overrides.max_orders_per_cycle = Some(0);
+        assert!(bad4.validate().is_err());
+        let mut bad5 = AgentConfig::default();
+        bad5.risk_overrides.max_orders_per_day = Some(0);
+        assert!(bad5.validate().is_err());
     }
 }

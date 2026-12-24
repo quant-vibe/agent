@@ -692,10 +692,10 @@ async fn spawn_standalone_mock_gateway(
             ),
             ("GET", "/v1/clock") => {
                 let clock = pb::MarketClockProto {
-                    timestamp_utc: "2026-06-01T14:30:00Z".into(),
+                    timestamp_utc: now_rfc.clone(),
                     is_open: true,
-                    next_open_utc: "2026-06-02T13:30:00Z".into(),
-                    next_close_utc: "2026-06-01T20:00:00Z".into(),
+                    next_open_utc: (Utc::now() + chrono::Duration::hours(24)).to_rfc3339(),
+                    next_close_utc: (Utc::now() + chrono::Duration::hours(3)).to_rfc3339(),
                     session_phase: "regular".into(),
                     can_trade_equities: true,
                     can_trade_options: true,

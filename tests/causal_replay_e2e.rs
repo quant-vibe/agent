@@ -433,8 +433,8 @@ async fn replay_multiday_chronological_mtm_carries_positions_without_future_pnl_
         &tpl_path,
         "---\nslug: mtm-test\nname: MTM Test\nsummary: Chronological MTM.\n\
          category: momentum_short_term\nversion: 1.0.0\nrecommended_adapter: openai_compatible\n\
-         risk_profile:\n  allow_options: false\n  allow_short: false\n  allow_margin: false\n\
-         \x20 max_single_position_pct: 0.90\n  max_invested_capital_pct: 0.95\n  max_options_allocation_pct: 0.0\n\
+         risk_profile:\n  allow_options: false\n  allow_short: false\n\
+         \x20 max_single_position_pct: 0.90\n  max_options_allocation_pct: 0.0\n\
          \x20 max_orders_per_cycle: 4\n  allow_market_orders: false\n  allow_stop_market_orders: false\n\
          \x20 max_limit_collar_pct: 0.05\n  regime_policy:\n    enabled: false\n---\n\n# MTM\n",
     )

@@ -194,6 +194,26 @@ pub fn validate_ai_client_params(
     Ok(())
 }
 
+const DNS_LOOKUP_TIMEOUT_SECS: u64 = 10;
+
+async fn resolve_host_with_timeout(domain: &str, port: u16) -> Result<Vec<SocketAddr>> {
+    let resolved: Vec<SocketAddr> = tokio::time::timeout(
+        Duration::from_secs(DNS_LOOKUP_TIMEOUT_SECS),
+        tokio::net::lookup_host((domain, port)),
+    )
+    .await
+    .with_context(|| {
+        format!("DNS lookup timed out for `{domain}` after {DNS_LOOKUP_TIMEOUT_SECS}s")
+    })?
+    .with_context(|| format!("DNS lookup failed for `{domain}`"))?
+    .collect();
+    ensure!(
+        !resolved.is_empty(),
+        "DNS lookup returned no addresses for `{domain}`"
+    );
+    Ok(resolved)
+}
+
 pub async fn build_hardened_openai_client(
     cfg: &AiClientConfig,
 ) -> Result<(reqwest::Client, String)> {
@@ -235,14 +255,7 @@ pub async fn build_hardened_openai_client(
         // Also resolve & pin `Host::Domain("localhost")` so /etc/hosts or DNS overrides cannot
         // redirect plaintext HTTP `localhost` requests to a non-loopback or metadata IP.
         if let Host::Domain(domain) = parsed.host().context("OpenAI base URL missing host")? {
-            let resolved: Vec<SocketAddr> = tokio::net::lookup_host((domain, port))
-                .await
-                .with_context(|| format!("DNS lookup failed for `{domain}`"))?
-                .collect();
-            ensure!(
-                !resolved.is_empty(),
-                "DNS lookup returned no addresses for `{domain}`"
-            );
+            let resolved = resolve_host_with_timeout(domain, port).await?;
             for addr in &resolved {
                 ensure!(
                     addr.ip().is_loopback(),
@@ -258,14 +271,7 @@ pub async fn build_hardened_openai_client(
         );
         match parsed.host().context("OpenAI base URL missing host")? {
             Host::Domain(domain) => {
-                let resolved: Vec<SocketAddr> = tokio::net::lookup_host((domain, port))
-                    .await
-                    .with_context(|| format!("DNS lookup failed for `{domain}`"))?
-                    .collect();
-                ensure!(
-                    !resolved.is_empty(),
-                    "DNS lookup returned no addresses for `{domain}`"
-                );
+                let resolved = resolve_host_with_timeout(domain, port).await?;
                 for addr in &resolved {
                     ensure!(
                         !is_disallowed_remote_ip(addr.ip()),

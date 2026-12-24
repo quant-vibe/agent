@@ -20,6 +20,11 @@ pub(super) fn tracked(runtime_state: &AgentRuntimeState) -> (HashSet<String>, Ha
     (tracked_exit_order_ids, tracked_entry_order_ids)
 }
 
+fn is_gateway_owned_exit(open: &OpenOrder) -> bool {
+    let cid = open.client_order_id.trim();
+    cid.starts_with("exit_tp_") || cid.starts_with("exit_sl_")
+}
+
 pub(super) fn ownership<'a>(
     open_orders: &'a [OpenOrder],
     agent_order_prefix: &'a str,
@@ -28,8 +33,12 @@ pub(super) fn ownership<'a>(
 ) -> impl Fn(&OpenOrder) -> bool + 'a {
     let mut agent_oco_groups: HashSet<&str> = HashSet::new();
     let is_direct_agent_owned = move |open: &OpenOrder| -> bool {
-        (!agent_order_prefix.is_empty() && open.client_order_id.starts_with(agent_order_prefix))
-            || open.client_order_id.starts_with("exit_")
+        if is_gateway_owned_exit(open) {
+            return false;
+        }
+        let cid = open.client_order_id.as_str();
+        (!agent_order_prefix.is_empty() && cid.starts_with(agent_order_prefix))
+            || cid.starts_with("exit_ag_")
             || tracked_exit_order_ids.contains(&open.broker_order_ref)
             || crate::risk::oco_group_id(open).is_some_and(|gid| {
                 tracked_exit_order_ids.contains(gid) || tracked_entry_order_ids.contains(gid)
@@ -44,6 +53,9 @@ pub(super) fn ownership<'a>(
     }
 
     move |open| {
+        if is_gateway_owned_exit(open) {
+            return false;
+        }
         is_direct_agent_owned(open)
             || crate::risk::oco_group_id(open).is_some_and(|gid| agent_oco_groups.contains(gid))
     }

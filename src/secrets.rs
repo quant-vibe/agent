@@ -36,7 +36,7 @@ pub enum SecretStoreError {
     BrokerSecretDisallowed(String),
     #[error("unsupported secret key `{0}` (allowed in quant-agent: QUANTVIBE_API_KEY, TRADE_GATEWAY_TOKEN, AGENT_AI_API_KEY, QUANTVIBE_SWARM_TOKEN)")]
     UnknownKey(String),
-    #[error("secret value cannot be empty or contain newline/control characters")]
+    #[error("secret value cannot be empty or contain whitespace or control characters")]
     InvalidValue,
     #[error("secret store I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -205,7 +205,7 @@ impl SecretStore {
         raw_value: &str,
     ) -> Result<SecretStatus, SecretStoreError> {
         let trimmed = raw_value.trim();
-        if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
             return Err(SecretStoreError::InvalidValue);
         }
         let now = Utc::now().to_rfc3339();
@@ -240,9 +240,24 @@ impl SecretStore {
         Ok(self.status_for_from_vault(key, &vault))
     }
 
+    fn load_file_or_default(&self, context: &str) -> SecretVaultFile {
+        match self.load_file() {
+            Ok(vault) => vault,
+            Err(err) => {
+                tracing::error!(
+                    path = %self.path.display(),
+                    context,
+                    error = %crate::dlp::redact_secrets(&err.to_string(), &[]),
+                    "failed to load secret store; falling back to empty vault"
+                );
+                SecretVaultFile::default()
+            }
+        }
+    }
+
     /// Returns strictly non-secret status for every allowlisted secret key.
     pub fn status_all(&self) -> Vec<SecretStatus> {
-        let vault = self.load_file().unwrap_or_default();
+        let vault = self.load_file_or_default("status_all");
         SecretKeyName::ALL
             .iter()
             .map(|&k| self.status_for_from_vault(k, &vault))
@@ -250,7 +265,7 @@ impl SecretStore {
     }
 
     pub fn status_for(&self, key: SecretKeyName) -> SecretStatus {
-        let vault = self.load_file().unwrap_or_default();
+        let vault = self.load_file_or_default("status_for");
         self.status_for_from_vault(key, &vault)
     }
 
@@ -283,12 +298,11 @@ impl SecretStore {
     /// Internal runtime resolution ONLY: local `0600` vault takes precedence over
     /// environment variables so key saves/rotations via Web UI take effect immediately.
     pub(crate) fn resolve_runtime_secret(&self, key: SecretKeyName) -> Option<String> {
-        if let Ok(vault) = self.load_file() {
-            if let Some(entry) = vault.entries.get(key.env_name()) {
-                let trimmed = entry.value.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_string());
-                }
+        let vault = self.load_file_or_default("resolve_runtime_secret");
+        if let Some(entry) = vault.entries.get(key.env_name()) {
+            let trimmed = entry.value.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
             }
         }
         lookup_env_secret(key)
@@ -297,9 +311,7 @@ impl SecretStore {
     /// Internal helper ONLY for passing stored secret values to `dlp::redact_secrets`
     /// so no error string or log message can ever echo a saved secret.
     pub(crate) fn stored_values_for_redaction(&self) -> Vec<String> {
-        let Ok(vault) = self.load_file() else {
-            return Vec::new();
-        };
+        let vault = self.load_file_or_default("stored_values_for_redaction");
         vault
             .entries
             .values()

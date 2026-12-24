@@ -22,7 +22,7 @@ agent-swarm-client = { git = "https://github.com/omnisolo-llc/omni-agent-swarm",
 agent-swarm-core = { git = "https://github.com/omnisolo-llc/omni-agent-swarm", tag = "v0.5.1" }
 agent-swarm-proto = { git = "https://github.com/omnisolo-llc/omni-agent-swarm", tag = "v0.5.1" }
 agent-swarm-room = { git = "https://github.com/omnisolo-llc/omni-agent-swarm", tag = "v0.5.1" }
-alpaca-markets = { git = "https://github.com/quant-vibe/alpaca.git", tag = "v0.2.0" }
+alpaca-markets = { git = "https://github.com/quant-vibe/alpaca.git", rev = "b3b916b7c5b475c4c5bf45185fbeed34d9397b96" }
 anyhow = "1"
 async-openai = { version = "0.41.3", default-features = false, features = ["rustls", "chat-completion", "byot", "middleware"] }
 async-trait = "0.1"

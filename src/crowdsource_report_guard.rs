@@ -383,20 +383,53 @@ impl VanillaCrowdsourceGuard {
     }
 }
 
-/// Calls an external TLSNotary prover (`QUANTVIBE_TLSN_PROVER_URL`) if configured.
-/// Returns `Ok(None)` when unset or blank; fails closed on invalid URL, HTTP errors, or malformed proofs.
-pub async fn request_tlsn_proof_if_configured(
-    prover_url: Option<&str>,
-    req: &TlsNotaryProofRequest,
-) -> Result<Option<TlsNotaryProof>> {
-    let Some(raw) = prover_url.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
-    };
+fn is_disallowed_tlsn_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    let is_cgnat = o[0] == 100 && (64..=127).contains(&o[1]);
+    let is_benchmark = o[0] == 198 && (18..=19).contains(&o[1]);
+    let is_this_net = o[0] == 0;
+    ip.is_private()
+        || ip.is_link_local()
+        || ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || ip.is_documentation()
+        || is_cgnat
+        || is_benchmark
+        || is_this_net
+}
+
+fn is_disallowed_tlsn_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped().or_else(|| ip.to_ipv4()) {
+        return is_disallowed_tlsn_ipv4(v4);
+    }
+    let segs = ip.segments();
+    let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+    let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+    let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
+    let is_doc = segs[0] == 0x2001 && segs[1] == 0x0db8;
+    let is_ietf_special = segs[0] == 0x2001 && (segs[1] & 0xfe00) == 0x0000;
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || is_ula
+        || is_link_local
+        || is_site_local
+        || is_doc
+        || is_ietf_special
+}
+
+fn validate_tlsn_prover_url(raw: &str) -> Result<Url> {
     if raw.bytes().any(|b| b.is_ascii_control()) {
         bail!("QUANTVIBE_TLSN_PROVER_URL must not contain control characters");
     }
-    let parsed = Url::parse(raw)
-        .map_err(|e| anyhow!("invalid QUANTVIBE_TLSN_PROVER_URL: {}", redact_secrets(&e.to_string(), &[])))?;
+    let parsed = Url::parse(raw).map_err(|e| {
+        anyhow!(
+            "invalid QUANTVIBE_TLSN_PROVER_URL: {}",
+            redact_secrets(&e.to_string(), &[])
+        )
+    })?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         bail!("QUANTVIBE_TLSN_PROVER_URL must not contain embedded credentials");
     }
@@ -406,10 +439,51 @@ pub async fn request_tlsn_proof_if_configured(
     if parsed.port() == Some(0) {
         bail!("QUANTVIBE_TLSN_PROVER_URL port must be non-zero");
     }
-    if !(parsed.scheme() == "https" || (parsed.scheme() == "http" && is_loopback_host(&parsed))) {
-        bail!("QUANTVIBE_TLSN_PROVER_URL must use https:// (or loopback http://)");
+    let allow_loopback = cfg!(test) && is_loopback_host(&parsed);
+    if !allow_loopback {
+        if parsed.scheme() != "https" {
+            bail!("QUANTVIBE_TLSN_PROVER_URL must use https://");
+        }
+        match parsed.host() {
+            Some(url::Host::Ipv4(ip)) if is_disallowed_tlsn_ipv4(ip) => {
+                bail!("QUANTVIBE_TLSN_PROVER_URL must not target private, loopback, link-local, or metadata IP addresses");
+            }
+            Some(url::Host::Ipv6(ip)) if is_disallowed_tlsn_ipv6(ip) => {
+                bail!("QUANTVIBE_TLSN_PROVER_URL must not target private, loopback, link-local, or metadata IP addresses");
+            }
+            Some(url::Host::Domain(d)) => {
+                let lower = d.trim().to_ascii_lowercase();
+                if lower.is_empty()
+                    || lower.ends_with('.')
+                    || lower == "localhost"
+                    || lower.ends_with(".localhost")
+                    || lower.ends_with(".internal")
+                    || lower.ends_with(".local")
+                    || !lower.contains('.')
+                {
+                    bail!("QUANTVIBE_TLSN_PROVER_URL must target a public DNS host or IP");
+                }
+            }
+            None => bail!("QUANTVIBE_TLSN_PROVER_URL is missing host"),
+            _ => {}
+        }
+    } else if !matches!(parsed.scheme(), "http" | "https") {
+        bail!("QUANTVIBE_TLSN_PROVER_URL must use https:// or loopback http://");
     }
-    let endpoint = format!("{}/v1/prove", raw.trim_end_matches('/'));
+    Ok(parsed)
+}
+
+/// Calls an external TLSNotary prover (`QUANTVIBE_TLSN_PROVER_URL`) if configured.
+/// Returns `Ok(None)` when unset or blank; fails closed on invalid URL, HTTP errors, or malformed proofs.
+pub async fn request_tlsn_proof_if_configured(
+    prover_url: Option<&str>,
+    req: &TlsNotaryProofRequest,
+) -> Result<Option<TlsNotaryProof>> {
+    let Some(raw) = prover_url.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let parsed = validate_tlsn_prover_url(raw)?;
+    let endpoint = format!("{}/v1/prove", parsed.as_str().trim_end_matches('/'));
     let http = build_http_client(Duration::from_secs(30))?;
     let resp = http
         .post(&endpoint)
@@ -419,7 +493,12 @@ pub async fn request_tlsn_proof_if_configured(
         .await
         .map_err(|e| anyhow!("TLSNotary prover request failed: {}", e.without_url()))?;
     let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
+    let body = crate::quantvibe_client::read_response_text_bounded(
+        resp,
+        1024 * 1024,
+    )
+    .await
+    .map_err(|e| anyhow!("TLSNotary prover response read failed: {e}"))?;
     if !status.is_success() {
         bail!(
             "TLSNotary prover returned HTTP {}: {}",
@@ -438,6 +517,23 @@ pub async fn request_tlsn_proof_if_configured(
         || proof.notary_signature_b64.trim().is_empty()
     {
         bail!("TLSNotary prover returned incomplete proof fields");
+    }
+    if !proof
+        .provider_host
+        .trim()
+        .eq_ignore_ascii_case(req.provider_host.trim())
+        || proof.model_id.trim() != req.model_id.trim()
+        || !super::ct_eq_str(
+            &proof.prompt_digest_sha256.trim().to_ascii_lowercase(),
+            &req.prompt_digest_sha256.trim().to_ascii_lowercase(),
+        )
+        || !super::ct_eq_str(
+            &proof.response_sha256.trim().to_ascii_lowercase(),
+            &req.response_sha256.trim().to_ascii_lowercase(),
+        )
+        || !super::ct_eq_str(proof.nonce.trim(), req.nonce.trim())
+    {
+        bail!("TLSNotary proof fields do not match requested session binding");
     }
     Ok(Some(proof))
 }
@@ -535,6 +631,7 @@ pub(super) fn encode_path_segment(seg: &str) -> String {
 
 pub(crate) fn build_http_client(timeout: Duration) -> Result<Client> {
     Client::builder()
+        .no_proxy()
         .connect_timeout(Duration::from_secs(10))
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
@@ -573,7 +670,12 @@ pub(super) async fn send_api_raw<B: Serialize + ?Sized>(
         .await
         .map_err(|e| anyhow!("QuantVibe report API error: {}", e.without_url()))?;
     let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
+    let text = crate::quantvibe_client::read_response_text_bounded(
+        resp,
+        crate::quantvibe_client::MAX_HTTP_RESPONSE_BYTES,
+    )
+    .await
+    .map_err(|e| anyhow!("QuantVibe report API response read failed: {e}"))?;
     Ok((status, text))
 }
 

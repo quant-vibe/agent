@@ -669,7 +669,11 @@ async fn closed_session_llm_gate_skips_adapter_decide_and_completes_cycle() {
             dry_run: true,
             no_telemetry: true,
             allow_live: false,
-            now_override: None,
+            now_override: Some(
+                chrono::DateTime::parse_from_rfc3339("2026-06-06T12:00:00Z")
+                    .unwrap()
+                    .with_timezone(&Utc),
+            ),
         },
     )
     .await

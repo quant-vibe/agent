@@ -9,17 +9,21 @@ use crate::broker::LiveQuote;
 use crate::config::{RiskOverrides, UploadPolicy, DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENAI_MODEL};
 use crate::decimal::{DecimalValue, FixedDecimal};
 use crate::dexter::verify_execution_grounding;
+use crate::permission::{is_xnys_trading_day, xnys_early_close_time_et};
 use crate::quantvibe_client::{QuantVibeClient, QuantVibeClientError};
 use crate::regime_policy::{evaluate_regime_guidance, MarketCycleSnapshot};
 use crate::risk::{
     evaluate_for_mandate, AccountSnapshot, AssetType, OrderIntent, OrderSide,
-    PositionIntentKind, PositionSnapshot, RiskEvalContext, RiskPolicy,
+    PositionIntentKind, PositionSnapshot, RejectedOrder, RiskEvalContext, RiskPolicy,
 };
 use crate::symbols::canonicalize_symbol;
 use crate::templates::{get_bundled_template, parse_template_markdown, ParsedTemplate};
 use crate::wire::GroundTruthPackProto;
 use anyhow::{bail, Context, Result};
-use chrono::{Datelike, Duration as ChronoDuration, NaiveDate, TimeZone, Utc, Weekday};
+use chrono::{
+    DateTime, Duration as ChronoDuration, NaiveDate, NaiveTime, SecondsFormat, TimeZone, Utc,
+};
+use chrono_tz::America::New_York;
 use clap::Args;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -210,18 +214,30 @@ pub fn parse_replay_dates(raw: &str) -> Result<Vec<String>> {
             if end < start { bail!("date range `{token}` ends before it starts"); }
             let mut cur = start;
             while cur <= end {
-                if !matches!(cur.weekday(), Weekday::Sat | Weekday::Sun) {
+                if is_xnys_trading_day(cur) {
                     out.insert(cur.format("%Y-%m-%d").to_string());
                 }
                 cur += ChronoDuration::days(1);
             }
         } else {
             let d = NaiveDate::parse_from_str(token, "%Y-%m-%d").with_context(|| format!("invalid replay date `{token}`"))?;
-            out.insert(d.format("%Y-%m-%d").to_string());
+            if is_xnys_trading_day(d) {
+                out.insert(d.format("%Y-%m-%d").to_string());
+            }
         }
     }
-    if out.is_empty() { bail!("--dates must specify at least one YYYY-MM-DD date"); }
+    if out.is_empty() { bail!("--dates must specify at least one XNYS trading day (YYYY-MM-DD)"); }
     Ok(out.into_iter().collect())
+}
+
+fn ny_close_utc(date: NaiveDate) -> Result<DateTime<Utc>> {
+    let close_et = xnys_early_close_time_et(date)
+        .unwrap_or_else(|| NaiveTime::from_hms_opt(16, 0, 0).expect("valid close time"));
+    let local = New_York
+        .from_local_datetime(&date.and_time(close_et))
+        .earliest()
+        .with_context(|| format!("failed resolving NY close time for {date}"))?;
+    Ok(local.with_timezone(&Utc))
 }
 
 pub fn next_calendar_day(date_ymd: &str) -> Result<String> {
@@ -298,10 +314,17 @@ fn parse_num_or_dv(v: Option<&Value>) -> Option<f64> {
 
 fn parse_bar_date(b: &Value) -> Option<String> {
     if let Some(sd) = b.get("sessionDate").or_else(|| b.get("session_date")) {
-        return Some(format!("{:04}-{:02}-{:02}", sd.get("year")?.as_i64()?, sd.get("month")?.as_i64()?, sd.get("day")?.as_i64()?));
+        let year = i32::try_from(sd.get("year")?.as_i64()?).ok()?;
+        let month = u32::try_from(sd.get("month")?.as_i64()?).ok()?;
+        let day = u32::try_from(sd.get("day")?.as_i64()?).ok()?;
+        if !(1..=9999).contains(&year) {
+            return None;
+        }
+        let date = NaiveDate::from_ymd_opt(year, month, day)?;
+        return Some(date.format("%Y-%m-%d").to_string());
     }
     b.get("date").and_then(Value::as_str).map(|s| s.trim().chars().take(10).collect::<String>())
-        .filter(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok())
+        .filter(|s| s.len() == 10 && NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok())
 }
 
 pub fn parse_ohlcv_bars(payload: &Value, max_date_inclusive: Option<&str>) -> Vec<CausalBar> {
@@ -369,7 +392,9 @@ pub fn build_causal_ground_truth(sym: &str, date_t: &str, bars_le_t: &[CausalBar
         metrics.insert("is_inverse_etf".into(), if is_inv { 1.0 } else { 0.0 });
         if let Some(l) = lev { metrics.insert("signed_leverage".into(), l); }
     }
-    let as_of_utc = format!("{date_t}T20:00:00Z");
+    let nd = NaiveDate::parse_from_str(date_t, "%Y-%m-%d")
+        .with_context(|| format!("invalid replay date `{date_t}`"))?;
+    let as_of_utc = ny_close_utc(nd)?.to_rfc3339_opts(SecondsFormat::Secs, true);
     let mut card = Map::from_iter([
         ("symbol".into(), json!(sym)), ("as_of_date".into(), json!(last.date)),
         ("bars_count".into(), json!(n)), ("metrics".into(), json!(metrics)),
@@ -462,10 +487,22 @@ struct ReplayTradeLot {
     symbol: String,
     signed_qty: f64,
     entry_price: f64,
+    /// Causal price known on decision day T (limit price or T close spot) used to lock pending
+    /// notional before `fill_date` so future fill prices never leak into earlier sessions.
+    reserved_price: f64,
     fill_date: String,
     exit_date: String,
     exit_price: f64,
     pnl_usd: f64,
+}
+
+struct PortfolioNavSnapshot {
+    positions: Vec<PositionSnapshot>,
+    equity_nav: f64,
+    free_cash: f64,
+    unencumbered_cash: f64,
+    gross_exposure: f64,
+    unrealized_pnl: f64,
 }
 
 fn build_positions_and_nav(
@@ -473,18 +510,24 @@ fn build_positions_and_nav(
     pending_entries: &[ReplayTradeLot],
     cash: f64,
     spot_prices: &BTreeMap<String, FixedDecimal>,
-) -> Result<(Vec<PositionSnapshot>, f64, f64, f64, f64)> {
-    let mut agg: BTreeMap<String, (f64, f64)> = BTreeMap::new();
+) -> Result<PortfolioNavSnapshot> {
+    // Aggregate long and short lots separately per symbol so opposite-side open lots with
+    // distinct exit dates never negate signed cost basis or misreport unrealized PnL.
+    let mut agg: BTreeMap<(String, bool), (f64, f64)> = BTreeMap::new();
     for lot in open_positions {
-        let entry = agg.entry(lot.symbol.clone()).or_insert((0.0, 0.0));
-        entry.0 += lot.signed_qty;
-        entry.1 += lot.signed_qty * lot.entry_price;
+        let abs_qty = lot.signed_qty.abs();
+        if abs_qty <= 1e-9 { continue; }
+        let is_short = lot.signed_qty < 0.0;
+        let entry = agg.entry((lot.symbol.clone(), is_short)).or_insert((0.0, 0.0));
+        entry.0 += abs_qty;
+        entry.1 += abs_qty * lot.entry_price;
     }
     let mut positions = Vec::new();
     let (mut net_mv, mut gross_mv, mut total_unrl) = (0.0_f64, 0.0_f64, 0.0_f64);
-    for (sym, (qty, cost_basis)) in agg {
-        if qty.abs() <= 1e-9 { continue; }
-        let avg_cost = (cost_basis / qty).abs();
+    for ((sym, is_short), (abs_qty, abs_cost)) in agg {
+        if abs_qty <= 1e-9 { continue; }
+        let qty = if is_short { -abs_qty } else { abs_qty };
+        let avg_cost = abs_cost / abs_qty;
         let mark = spot_prices.get(&sym).map(|d| d.to_f64()).unwrap_or(avg_cost);
         let mv = qty * mark;
         let unrl = (mark - avg_cost) * qty;
@@ -503,8 +546,23 @@ fn build_positions_and_nav(
     }
     let equity_nav = (cash + net_mv).max(0.0);
     let free_cash = (equity_nav - gross_mv).max(0.0);
-    let pending_locked: f64 = pending_entries.iter().map(|t| t.signed_qty.abs() * t.entry_price).sum();
-    Ok((positions, equity_nav, free_cash, (free_cash - pending_locked).max(0.0), total_unrl))
+    let pending_locked: f64 = pending_entries.iter().map(|t| t.signed_qty.abs() * t.reserved_price).sum();
+    Ok(PortfolioNavSnapshot {
+        positions,
+        equity_nav,
+        free_cash,
+        unencumbered_cash: (free_cash - pending_locked).max(0.0),
+        gross_exposure: gross_mv + pending_locked,
+        unrealized_pnl: total_unrl,
+    })
+}
+
+fn remaining_buying_power(allow_margin: bool, equity_nav: f64, gross_exposure: f64, unencumbered_cash: f64) -> f64 {
+    if allow_margin {
+        (2.0 * equity_nav - gross_exposure).max(0.0)
+    } else {
+        unencumbered_cash
+    }
 }
 
 async fn replay_template(spec: &str, tpl: &ParsedTemplate, adapter: &dyn DecisionAdapter, cfg: &ReplayConfig, day_inputs: &[DayInputs<'_>], llm_requests: &mut usize) -> Result<TemplateReplaySummary> {
@@ -529,20 +587,22 @@ async fn replay_template(spec: &str, tpl: &ParsedTemplate, adapter: &dyn Decisio
         }
         open_positions = still_open;
 
-        let (positions_snap, equity_nav, free_cash, unencumbered_cash, unrl_pnl) = build_positions_and_nav(&open_positions, &pending_entries, cash, d.spot_prices)?;
+        let nav = build_positions_and_nav(&open_positions, &pending_entries, cash, d.spot_prices)?;
+        let (equity_nav, free_cash, unencumbered_cash, unrl_pnl) = (nav.equity_nav, nav.free_cash, nav.unencumbered_cash, nav.unrealized_pnl);
         peak = peak.max(equity_nav);
         if peak > 0.0 { max_dd = max_dd.max(((peak - equity_nav) / peak) * 100.0); }
-        let bp_val = if risk_policy.allow_margin { (unencumbered_cash + equity_nav).max(0.0) } else { unencumbered_cash };
+        let bp_val = remaining_buying_power(risk_policy.allow_margin, equity_nav, nav.gross_exposure, unencumbered_cash);
         let guidance = evaluate_regime_guidance(&risk_policy.regime_policy, d.market_cycle);
         let nd = NaiveDate::parse_from_str(d.date, "%Y-%m-%d")?;
-        let t_utc = Utc.from_utc_datetime(&nd.and_hms_opt(20, 0, 0).expect("valid eod"));
+        let t_utc = ny_close_utc(nd)?;
+        let as_of_utc = t_utc.to_rfc3339_opts(SecondsFormat::Secs, true);
         let account = AccountSnapshot {
-            as_of_utc: format!("{}T20:00:00Z", d.date), equity_nav: FixedDecimal::from_f64_checked(round4(equity_nav))?,
+            as_of_utc, equity_nav: FixedDecimal::from_f64_checked(round4(equity_nav))?,
             cash: FixedDecimal::from_f64_checked(round4(free_cash))?, buying_power: FixedDecimal::from_f64_checked(round4(bp_val))?,
             realized_pnl: FixedDecimal::from_f64_checked(round4(realized_pnl))?, unrealized_pnl: FixedDecimal::from_f64_checked(round4(unrl_pnl))?,
             last_equity: FixedDecimal::from_f64_checked(round4(prev_equity))?,
             non_marginable_buying_power: Some(FixedDecimal::from_f64_checked(round4(unencumbered_cash))?),
-            positions: positions_snap, ..Default::default()
+            positions: nav.positions, ..Default::default()
         };
         prev_equity = equity_nav;
         let ctx = CycleContext {
@@ -567,11 +627,31 @@ async fn replay_template(spec: &str, tpl: &ParsedTemplate, adapter: &dyn Decisio
             now_utc: t_utc, is_live: cfg.is_live, live_quotes: d.live_quotes, market_cycle: d.market_cycle,
             quotes: Some(d.quotes_map), ground_truth: Some(d.gt_map), instrument_inverse_flags: d.instrument_inverse_flags, ..Default::default()
         };
-        let traded: Vec<String> = decision.orders.iter().map(|o| canonicalize_symbol(&o.symbol)).collect::<BTreeSet<_>>().into_iter().collect();
-        let dexter = verify_execution_grounding(&decision.cited_metrics, d.gt_vec, &traded, &decision.run_analysis.reviewed_investments, t_utc);
-        if dexter.passed { ground_passes += 1; }
         let n_proposed = decision.orders.len();
-        let eval = evaluate_for_mandate(&risk_policy, &account, d.spot_prices, decision.orders, &eval_ctx, crate::mandate::Mandate::from_slug(&tpl.slug));
+        let mut eval = evaluate_for_mandate(&risk_policy, &account, d.spot_prices, decision.orders, &eval_ctx, crate::mandate::Mandate::from_slug(&tpl.slug));
+        let traded: Vec<String> = eval.approved.iter().map(|o| canonicalize_symbol(&o.symbol)).collect::<BTreeSet<_>>().into_iter().collect();
+        let dexter = verify_execution_grounding(&decision.cited_metrics, d.gt_vec, &traded, &decision.run_analysis.reviewed_investments, t_utc);
+        if dexter.passed {
+            ground_passes += 1;
+        } else if !eval.approved.is_empty() {
+            let detail = dexter
+                .mismatches
+                .first()
+                .map(|m| m.reason.clone())
+                .unwrap_or_else(|| {
+                    format!(
+                        "numerical grounding error {:.4}% exceeded 1.0% threshold",
+                        dexter.max_rel_error_pct
+                    )
+                });
+            for order in eval.approved.drain(..) {
+                eval.rejected.push(RejectedOrder {
+                    order,
+                    code: "DEXTER_GROUNDING_FAILED".to_string(),
+                    reason: detail.clone(),
+                });
+            }
+        }
         let phase_lbl = d.market_cycle.and_then(|mc| mc.phase).map(|p| p.as_str().to_string());
         *phase_orders.entry(phase_lbl.clone().unwrap_or_else(|| "UNKNOWN".into())).or_default() += eval.approved.len();
 
@@ -587,7 +667,13 @@ async fn replay_template(spec: &str, tpl: &ParsedTemplate, adapter: &dyn Decisio
                     filled_trades += 1;
                     if out.pnl_usd > 0.0 { wins += 1; }
                     let s_qty = if o.side == OrderSide::Buy { out.quantity } else { -out.quantity };
-                    pending_entries.push(ReplayTradeLot { symbol: sym, signed_qty: s_qty, entry_price: ep, fill_date: fill_d, exit_date: exit_d, exit_price: xp, pnl_usd: out.pnl_usd });
+                    let reserved_price = o
+                        .limit_price
+                        .map(|p| p.to_f64())
+                        .filter(|p| p.is_finite() && *p > 0.0)
+                        .or_else(|| d.spot_prices.get(&sym).map(|p| p.to_f64()).filter(|p| p.is_finite() && *p > 0.0))
+                        .unwrap_or(0.0);
+                    pending_entries.push(ReplayTradeLot { symbol: sym, signed_qty: s_qty, entry_price: ep, reserved_price, fill_date: fill_d, exit_date: exit_d, exit_price: xp, pnl_usd: out.pnl_usd });
                 }
             } else if out.status == "limit_miss" { limit_misses += 1; }
             order_outcomes.push(out);
@@ -620,6 +706,13 @@ async fn replay_template(spec: &str, tpl: &ParsedTemplate, adapter: &dyn Decisio
     })
 }
 
+fn response_has_more(raw: &Value) -> bool {
+    raw.get("hasMore")
+        .and_then(Value::as_bool)
+        .or_else(|| raw.get("has_more").and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
 async fn fetch_ohlcv_range(client: &QuantVibeClient, sym: &str, warmup_start: &str, scoring_cutoff: &str, platform_requests: &mut usize) -> Result<Vec<CausalBar>> {
     const PAGE_BARS: u32 = 500;
     const MAX_PAGES: usize = 40;
@@ -628,7 +721,7 @@ async fn fetch_ohlcv_range(client: &QuantVibeClient, sym: &str, warmup_start: &s
     for _ in 0..MAX_PAGES {
         let raw = client.get_ohlcv(sym, cursor.as_deref(), Some(PAGE_BARS)).await.with_context(|| format!("failed fetching OHLCV for {sym}"))?;
         *platform_requests += 1;
-        let has_more = raw.get("hasMore").and_then(Value::as_bool).unwrap_or(false);
+        let has_more = response_has_more(&raw);
         let bars = parse_ohlcv_bars(&raw, None);
         let Some(earliest) = bars.first().map(|b| b.date.clone()) else { break; };
         for b in bars {
@@ -640,9 +733,21 @@ async fn fetch_ohlcv_range(client: &QuantVibeClient, sym: &str, warmup_start: &s
     Ok(by_date.into_values().collect())
 }
 
-pub async fn run_replay(cfg: ReplayConfig) -> Result<ReplayReport> {
+pub async fn run_replay(mut cfg: ReplayConfig) -> Result<ReplayReport> {
     if cfg.horizon_days == 0 { bail!("--horizon-days must be >= 1"); }
     if cfg.symbols.is_empty() || cfg.dates.is_empty() { bail!("--symbols and --dates must both be non-empty"); }
+    let mut trading_dates = BTreeSet::new();
+    for raw_date in &cfg.dates {
+        let d = NaiveDate::parse_from_str(raw_date.trim(), "%Y-%m-%d")
+            .with_context(|| format!("invalid replay date `{raw_date}`"))?;
+        if is_xnys_trading_day(d) {
+            trading_dates.insert(d.format("%Y-%m-%d").to_string());
+        }
+    }
+    cfg.dates = trading_dates.into_iter().collect();
+    if cfg.dates.is_empty() {
+        bail!("--dates must specify at least one XNYS trading day (YYYY-MM-DD)");
+    }
     let cand_tpl = resolve_template_spec(&cfg.template_spec)?;
     let base_tpl = cfg.baseline_template_spec.as_deref().map(resolve_template_spec).transpose()?;
     let cand_policy = RiskPolicy::from_template_and_overrides_with_env(&cand_tpl.risk_profile, &RiskOverrides::default(), cfg.is_live)?;
@@ -788,4 +893,297 @@ pub async fn handle_replay(args: ReplayArgs) -> Result<()> {
     println!("{}", format_replay_markdown(&report));
     println!("{json_text}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http::{Request, Response, StatusCode};
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::{Bytes, Incoming};
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use std::convert::Infallible;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn parse_replay_dates_skips_xnys_holidays_and_ny_close_converts_dst_and_early_closes() {
+        // 2026-06-19 is Juneteenth (XNYS holiday); 2026-06-20/21 are weekend.
+        let dates = parse_replay_dates("2026-06-18..2026-06-22").unwrap();
+        assert_eq!(dates, vec!["2026-06-18", "2026-06-22"]);
+        // Explicit holiday list drops holidays and fails when no trading day remains.
+        assert_eq!(
+            parse_replay_dates("2026-01-01,2026-01-02").unwrap(),
+            vec!["2026-01-02"]
+        );
+        assert!(parse_replay_dates("2026-01-01").is_err());
+
+        // EDT 16:00 ET = 20:00Z; EST 16:00 ET = 21:00Z; early closes = 13:00 ET.
+        assert_eq!(
+            ny_close_utc(NaiveDate::from_ymd_opt(2026, 6, 1).unwrap())
+                .unwrap()
+                .to_rfc3339_opts(SecondsFormat::Secs, true),
+            "2026-06-01T20:00:00Z"
+        );
+        assert_eq!(
+            ny_close_utc(NaiveDate::from_ymd_opt(2026, 1, 5).unwrap())
+                .unwrap()
+                .to_rfc3339_opts(SecondsFormat::Secs, true),
+            "2026-01-05T21:00:00Z"
+        );
+        assert_eq!(
+            ny_close_utc(NaiveDate::from_ymd_opt(2026, 12, 24).unwrap())
+                .unwrap()
+                .to_rfc3339_opts(SecondsFormat::Secs, true),
+            "2026-12-24T18:00:00Z"
+        );
+        assert_eq!(
+            ny_close_utc(NaiveDate::from_ymd_opt(2025, 7, 3).unwrap())
+                .unwrap()
+                .to_rfc3339_opts(SecondsFormat::Secs, true),
+            "2025-07-03T17:00:00Z"
+        );
+
+        let bar = CausalBar {
+            date: "2026-01-05".into(),
+            open: 99.0,
+            high: 101.0,
+            low: 98.5,
+            close: 100.0,
+            volume: Some(1_000.0),
+        };
+        let (gt, _, lq) = build_causal_ground_truth("SPY", "2026-01-05", &[bar], None).unwrap();
+        assert_eq!(gt.as_of_utc, "2026-01-05T21:00:00Z");
+        assert_eq!(lq.timestamp_utc.as_deref(), Some("2026-01-05T21:00:00Z"));
+    }
+
+    #[test]
+    fn parse_bar_date_rejects_invalid_calendar_dates_and_response_has_more_checks_both_cases() {
+        for bad in [
+            json!({"sessionDate": {"year": 2026, "month": 2, "day": 30}}),
+            json!({"sessionDate": {"year": 2026, "month": 13, "day": 1}}),
+            json!({"sessionDate": {"year": 2026, "month": 1, "day": 0}}),
+            json!({"sessionDate": {"year": -1, "month": 1, "day": 1}}),
+            json!({"sessionDate": {"year": 10000, "month": 1, "day": 1}}),
+            json!({"date": "2026-02-30"}),
+        ] {
+            assert_eq!(parse_bar_date(&bad), None, "expected None for {bad}");
+        }
+        assert_eq!(
+            parse_bar_date(&json!({"sessionDate": {"year": 2026, "month": 6, "day": 1}})),
+            Some("2026-06-01".to_string())
+        );
+
+        assert!(response_has_more(&json!({"hasMore": true})));
+        assert!(response_has_more(&json!({"has_more": true})));
+        assert!(response_has_more(&json!({"hasMore": null, "has_more": true})));
+        assert!(!response_has_more(&json!({"hasMore": false})));
+        assert!(!response_has_more(&json!({"has_more": false})));
+        assert!(!response_has_more(&json!({})));
+    }
+
+    #[test]
+    fn mixed_long_short_lots_keep_positive_avg_cost_and_margin_bp_does_not_inflate() {
+        let mut spots = BTreeMap::new();
+        spots.insert("SPY".to_string(), FixedDecimal::from_str_exact("120").unwrap());
+        let open = vec![
+            ReplayTradeLot {
+                symbol: "SPY".into(),
+                signed_qty: 100.0,
+                entry_price: 100.0,
+                reserved_price: 100.0,
+                fill_date: "2026-06-01".into(),
+                exit_date: "2026-06-05".into(),
+                exit_price: 120.0,
+                pnl_usd: 2000.0,
+            },
+            ReplayTradeLot {
+                symbol: "SPY".into(),
+                signed_qty: -50.0,
+                entry_price: 220.0,
+                reserved_price: 220.0,
+                fill_date: "2026-06-02".into(),
+                exit_date: "2026-06-04".into(),
+                exit_price: 120.0,
+                pnl_usd: 5000.0,
+            },
+        ];
+        // Pending lot locks causal reserved_price=50 (NOT future entry_price=999!).
+        let pending = vec![ReplayTradeLot {
+            symbol: "QQQ".into(),
+            signed_qty: 10.0,
+            entry_price: 999.0,
+            reserved_price: 50.0,
+            fill_date: "2026-06-03".into(),
+            exit_date: "2026-06-05".into(),
+            exit_price: 1000.0,
+            pnl_usd: 10.0,
+        }];
+        let cash = 101_000.0; // start 100k - 10k + 11k
+        let nav = build_positions_and_nav(&open, &pending, cash, &spots).unwrap();
+        assert_eq!(nav.positions.len(), 2);
+        let long_pos = nav.positions.iter().find(|p| p.quantity.is_positive()).unwrap();
+        let short_pos = nav.positions.iter().find(|p| p.quantity.is_negative()).unwrap();
+        assert_eq!(long_pos.avg_cost.to_f64(), 100.0);
+        assert_eq!(short_pos.avg_cost.to_f64(), 220.0);
+        assert_eq!(long_pos.unrealized_pnl.to_f64(), 2000.0);
+        assert_eq!(short_pos.unrealized_pnl.to_f64(), 5000.0);
+        assert!((nav.unrealized_pnl - 7000.0).abs() < 1e-9);
+        assert!((nav.equity_nav - 107_000.0).abs() < 1e-9);
+        // gross_mv = 12k + 6k = 18k; pending_locked = 10 * 50 = 500 (not 9990).
+        assert!((nav.gross_exposure - 18_500.0).abs() < 1e-9);
+        assert!((nav.unencumbered_cash - (107_000.0 - 18_500.0)).abs() < 1e-9);
+
+        // Exact-offsetting open lots still report combined unrealized PnL accurately.
+        let equal_open = vec![
+            open[0].clone(),
+            ReplayTradeLot { signed_qty: -100.0, ..open[1].clone() },
+        ];
+        let eq_nav = build_positions_and_nav(&equal_open, &[], 112_000.0, &spots).unwrap();
+        assert_eq!(eq_nav.positions.len(), 2);
+        assert!((eq_nav.unrealized_pnl - 12_000.0).abs() < 1e-9);
+
+        // Margin buying power when gross_exposure exceeds equity_nav must NOT inflate!
+        assert_eq!(remaining_buying_power(true, 100_000.0, 150_000.0, 0.0), 50_000.0);
+        assert_eq!(remaining_buying_power(true, 100_000.0, 220_000.0, 0.0), 0.0);
+        assert_eq!(remaining_buying_power(false, 100_000.0, 60_000.0, 40_000.0), 40_000.0);
+    }
+
+    #[tokio::test]
+    async fn run_replay_rejects_ungrounded_orders_paginates_has_more_and_skips_direct_holidays() {
+        let seen_uris = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_uris_srv = Arc::clone(&seen_uris);
+        let plat_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let plat_addr = plat_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = plat_listener.accept().await else { break };
+                let uris = Arc::clone(&seen_uris_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let uris = Arc::clone(&uris);
+                        async move {
+                            let pq = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_default();
+                            uris.lock().unwrap().push(pq.clone());
+                            let body = if pq.starts_with("/api/v1/ohlcv/SPY") {
+                                if pq.contains("before=2026-06-18") {
+                                    json!({
+                                        "has_more": false,
+                                        "series": {"symbol": "SPY", "bars": [
+                                            {"date": "2026-06-17", "open": 99.0, "high": 100.0, "low": 98.0, "close": 99.5, "volume": 1000.0}
+                                        ]}
+                                    })
+                                } else {
+                                    json!({
+                                        "has_more": true,
+                                        "series": {"symbol": "SPY", "bars": [
+                                            {"date": "2026-06-18", "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 1000.0},
+                                            {"date": "2026-06-22", "open": 100.0, "high": 115.0, "low": 99.0, "close": 112.0, "volume": 1000.0}
+                                        ]}
+                                    })
+                                }
+                            } else if pq.starts_with("/api/v1/symbols/search") {
+                                json!({"query": "SPY", "count": 1, "results": [{"symbol": "SPY", "asset_class": "etf"}]})
+                            } else if pq.starts_with("/api/v1/market-cycle") {
+                                json!({
+                                    "available": true,
+                                    "as_of_date": "2026-06-18",
+                                    "conclusion": {"phase": "BEAR_TREND", "bear_continuation_prob_pct": 20.0, "vix_ratio": 0.95}
+                                })
+                            } else {
+                                json!({})
+                            };
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("Content-Type", "application/json")
+                                    .body(Full::new(Bytes::from(body.to_string())))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new().serve_connection(TokioIo::new(stream), svc).await;
+                });
+            }
+        });
+
+        let llm_hits = Arc::new(AtomicUsize::new(0));
+        let llm_hits_srv = Arc::clone(&llm_hits);
+        let llm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = llm_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = llm_listener.accept().await else { break };
+                let hits = Arc::clone(&llm_hits_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let hits = Arc::clone(&hits);
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            let _ = req.into_body().collect().await;
+                            let decision = json!({
+                                "orders": [{
+                                    "symbol": "SPY", "asset_type": "EQUITY", "side": "BUY",
+                                    "order_type": "LIMIT", "order_class": "bracket", "quantity": 10.0,
+                                    "limit_price": 100.5, "stop_loss_price": 95.0, "take_profit_price": 115.0,
+                                    "time_in_force": "gtc", "rationale": "Hallucinated spot test"
+                                }],
+                                "order_adjustments": [],
+                                "cited_metrics": {"SPY.spot_price": 180.0},
+                                "run_analysis": {
+                                    "summary": "test", "regime": "bear_trend", "market_outlook": "selective",
+                                    "reviewed_investments": [], "key_metrics": [], "thinking_process": []
+                                }
+                            });
+                            let resp = json!({
+                                "id": "chatcmpl-dexter",
+                                "object": "chat.completion",
+                                "choices": [{"index": 0, "message": {"role": "assistant", "content": decision.to_string()}, "finish_reason": "stop"}]
+                            });
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("Content-Type", "application/json")
+                                    .body(Full::new(Bytes::from(resp.to_string())))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new().serve_connection(TokioIo::new(stream), svc).await;
+                });
+            }
+        });
+
+        let report = run_replay(ReplayConfig {
+            api_base_url: format!("http://{plat_addr}"),
+            api_key: None,
+            dates: vec!["2026-06-18".into(), "2026-06-19".into()],
+            symbols: vec!["SPY".into()],
+            template_spec: "system-short-term-alpha".into(),
+            baseline_template_spec: None,
+            adapter: ReplayAdapterKind::OpenAiCompatible,
+            openai_base_url: Some(format!("http://{llm_addr}/v1")),
+            model: Some("gpt-4.1-mini".into()),
+            horizon_days: 3,
+            starting_cash_usd: FixedDecimal::from_str_exact("100000").unwrap(),
+            is_live: false,
+            inverse_etfs: BTreeSet::new(),
+            env_vars: vec![("OPENAI_API_KEY".into(), "sk-canary-replay-dexter".into())],
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(report.dates, vec!["2026-06-18"]);
+        assert_eq!(llm_hits.load(Ordering::SeqCst), 1);
+        let uris = seen_uris.lock().unwrap().clone();
+        assert!(uris.iter().any(|u| u.starts_with("/api/v1/ohlcv/SPY") && u.contains("before=2026-06-18")));
+        let cand = report.candidate.as_ref().unwrap();
+        assert_eq!(cand.accepted_orders, 0);
+        assert_eq!(cand.filled_trades, 0);
+        assert_eq!(cand.rejections_by_code.get("DEXTER_GROUNDING_FAILED").copied(), Some(1));
+        assert!(!cand.days[0].grounding_passed);
+    }
 }

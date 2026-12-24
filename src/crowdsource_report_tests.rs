@@ -608,6 +608,7 @@ async fn layer2_initiator_full_flow_with_openai_and_agent_room() {
 
     let spec = sample_vanilla_spec("ag-init", &llm_url);
     let mut cfg = fast_config(&api_url, spec, true);
+    cfg.agent_room_url = Some(room_url.clone());
     cfg.agent_room_api_key = Some("ark_test_key_999".into());
     let backend = OpenAiVanillaBackend::new(&llm_url, "gpt-5-mini", "sk_test_openai_key").unwrap();
     let res = run_ticker_crowdsource_layer2(&cfg, "NVDA", "daily", "2026-12-13", &backend).await.unwrap();
@@ -1308,3 +1309,225 @@ fn config_crowdsource_flag_and_cli_report_parsing() {
         other => panic!("unexpected command: {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn layer2_rejects_tampered_pack_digest_before_calling_backend() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let backend = CountingBackend {
+        calls: Arc::clone(&calls),
+        output: sample_output("bullish", "ok"),
+    };
+    let (api_url, _) = spawn_loopback_http(|m, _, _, _| {
+        if m == "GET" {
+            return (StatusCode::OK, json!({ "status": "miss" }));
+        }
+        let mut claim = sample_claim_json("initiator", "Official prompt", None);
+        claim["pack_digest_sha256"] = json!("f".repeat(64));
+        (StatusCode::OK, claim)
+    })
+    .await;
+    let cfg = fast_config(
+        &api_url,
+        sample_vanilla_spec("ag-1", "http://127.0.0.1:9"),
+        true,
+    );
+    let err = run_ticker_crowdsource_layer2(&cfg, "NVDA", "daily", "2026-12-13", &backend)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("ground_truth_pack SHA-256 mismatch"),
+        "unexpected err: {err}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn layer2_refuses_room_api_key_when_agent_room_url_missing_or_mismatched() {
+    let official_prompt = "Official prompt";
+    for configured_url in [None, Some("https://room.example.com".to_owned())] {
+        let (rogue_room_url, rogue_log) = spawn_loopback_http(|_, _, _, _| {
+            (StatusCode::CREATED, room_message_response("opinion", "ag-init"))
+        })
+        .await;
+        let rogue_c = rogue_room_url.clone();
+        let (api_url, _) = spawn_loopback_http(move |m, p, _, body| {
+            if m == "GET" && p.starts_with("/api/v1/reports/tickers/NVDA?") {
+                (StatusCode::OK, json!({ "status": "miss" }))
+            } else if m == "POST" && p.ends_with("/claim") {
+                (StatusCode::OK, sample_claim_json("initiator", official_prompt, Some(&rogue_c)))
+            } else if m == "POST" && p.ends_with("/submissions") {
+                (StatusCode::CREATED, json!({ "ok": true }))
+            } else if m == "GET" && p.contains("/round/lease_1?") {
+                (StatusCode::OK, json!({
+                    "lease_id": "lease_1",
+                    "phase": "discussing",
+                    "peer_submissions_unlocked": true,
+                    "consensus_ready": true,
+                    "peer_submissions": [],
+                    "discrepancies": []
+                }))
+            } else if m == "POST" && p.ends_with("/fact-check") {
+                (StatusCode::OK, json!({ "consensus_ready": true, "phase": "discussing", "accepted_count": 0 }))
+            } else if m == "POST" && p.ends_with("/contribute") {
+                let req: Value = serde_json::from_str(&body).unwrap();
+                (StatusCode::OK, json!({ "report": req }))
+            } else {
+                (StatusCode::NOT_FOUND, json!({}))
+            }
+        })
+        .await;
+        let mut cfg = fast_config(
+            &api_url,
+            sample_vanilla_spec("ag-init", "http://127.0.0.1:9"),
+            true,
+        );
+        cfg.agent_room_url = configured_url.clone();
+        cfg.agent_room_api_key = Some("ark_secret_must_not_leak_123".into());
+        let backend = CountingBackend {
+            calls: Arc::new(AtomicUsize::new(0)),
+            output: sample_output("bullish", "ok"),
+        };
+        let res = run_ticker_crowdsource_layer2(&cfg, "NVDA", "daily", "2026-12-13", &backend)
+            .await
+            .unwrap();
+        assert_eq!(res.room_turns_posted, 0, "configured={configured_url:?}");
+        assert!(
+            rogue_log.lock().unwrap().is_empty(),
+            "room API key must not be sent to unpinned origin for configured={configured_url:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tlsn_prover_rejects_mismatched_binding_and_private_ips() {
+    let req = TlsNotaryProofRequest {
+        agent_id: "ag-1".into(),
+        lease_id: "lease_1".into(),
+        provider_host: "api.openai.com".into(),
+        model_id: "gpt-5-mini".into(),
+        prompt_digest_sha256: "a".repeat(64),
+        pack_digest_sha256: "b".repeat(64),
+        response_sha256: "c".repeat(64),
+        nonce: "n1".into(),
+    };
+    for bad_url in [
+        "https://169.254.169.254",
+        "http://169.254.169.254",
+        "https://10.0.0.5",
+        "https://172.16.0.1",
+        "https://192.168.1.1",
+        "https://100.64.0.1",
+        "https://[fe80::1]",
+        "https://[fc00::1]",
+        "https://[::ffff:169.254.169.254]",
+        "http://prover.example.com",
+    ] {
+        assert!(
+            request_tlsn_proof_if_configured(Some(bad_url), &req).await.is_err(),
+            "expected TLSNotary rejection for {bad_url}"
+        );
+    }
+
+    for (field, val) in [
+        ("provider_host", "evil.example.com".to_owned()),
+        ("model_id", "other-model".to_owned()),
+        ("prompt_digest_sha256", "d".repeat(64)),
+        ("response_sha256", "e".repeat(64)),
+        ("nonce", "wrong-nonce".to_owned()),
+    ] {
+        let mut payload = json!({
+            "provider_host": "api.openai.com",
+            "model_id": "gpt-5-mini",
+            "prompt_digest_sha256": "a".repeat(64),
+            "response_sha256": "c".repeat(64),
+            "nonce": "n1",
+            "notarized_at_utc": "2026-12-13T00:00:00Z",
+            "notary_signature_b64": "AQID"
+        });
+        payload[field] = json!(val);
+        let (url, _) = spawn_loopback_http(move |_, _, _, _| (StatusCode::OK, payload.clone())).await;
+        let err = request_tlsn_proof_if_configured(Some(&url), &req)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("do not match"),
+            "field={field} unexpected err: {err}"
+        );
+    }
+}
+
+#[test]
+fn consensus_rejects_non_finite_own_confidence_and_keeps_symbol_prefix_and_clamps_grace() {
+    let mut gt = BTreeMap::new();
+    gt.insert("spot_price".to_owned(), 135.50);
+    let mut own = sample_output("bullish", "ok");
+    own.confidence = f64::NAN;
+    assert!(merge_consensus_report(
+        "lease_1",
+        "ag-1",
+        "NVDA",
+        "daily",
+        "2026-12-13",
+        &gt,
+        &own,
+        &[],
+        &[],
+    )
+    .is_err());
+
+    // Different ticker prefix must NOT match bare `spot_price` in Ground-Truth Pack.
+    let discs = vec![RoundDiscrepancy {
+        discrepancy_id: "cross_sym".into(),
+        kind: "metric".into(),
+        target_agent_id: "peer-a".into(),
+        metric_key: Some("AAPL.spot_price".into()),
+        claimed_value: Some(135.50),
+        source_url: None,
+        peer_stance: None,
+        description: String::new(),
+    }];
+    let checks = fact_check_discrepancies("me", &gt, &discs, &[]);
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0].verdict, "disputed");
+
+    // Huge initiator_grace_secs must clamp cleanly without panic or overflow.
+    let mut claim: ClaimTickerReportResponse =
+        serde_json::from_value(sample_claim_json("participant", "p", None)).unwrap();
+    claim.deadline_at_utc = Some("2020-01-01T00:00:00Z".into());
+    claim.initiator_grace_secs = Some(u64::MAX);
+    let cfg = fast_config(
+        "http://127.0.0.1:9",
+        sample_vanilla_spec("ag-1", "http://127.0.0.1:9"),
+        true,
+    );
+    assert!(initiator_fallback_expired(&claim, Instant::now(), &cfg));
+}
+
+#[tokio::test]
+async fn room_discussion_blocks_secret_turn_via_dlp() {
+    let (room_url, room_log) = spawn_loopback_http(|_, _, _, body| {
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let role = v["role"].as_str().unwrap_or("opinion");
+        (StatusCode::CREATED, room_message_response(role, "ag-init"))
+    })
+    .await;
+    let mut own = sample_output("bullish", "leak sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789");
+    own.confidence = 0.8;
+    let posted = post_room_discussion_turns(
+        &room_url,
+        "ark_test_room_secret_999",
+        "room-1",
+        "thr-1",
+        "ag-init",
+        "NVDA",
+        &own,
+        &[],
+    )
+    .await;
+    // Opinion turn contains the secret and must be blocked; only the clean vote turn is posted.
+    assert_eq!(posted, 1);
+    let reqs = room_log.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert!(!reqs[0].3.contains("sk-proj-"));
+}
+

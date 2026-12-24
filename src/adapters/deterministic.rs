@@ -45,6 +45,9 @@ struct ParsedDeskCard {
 }
 
 fn unwrap_desk_card<'a>(card: &'a Value, default_model: &str) -> &'a Value {
+    if string_field(card, &["action", "decision", "verdict", "signal"]).is_some() {
+        return card;
+    }
     let model_keys: &[&str] = if default_model.eq_ignore_ascii_case("TOS-1") {
         &["tos1", "tos_1", "tactical", "tos_card"]
     } else {
@@ -54,9 +57,6 @@ fn unwrap_desk_card<'a>(card: &'a Value, default_model: &str) -> &'a Value {
         if let Some(sub) = card.get(k).filter(|v| v.is_object()) {
             return sub;
         }
-    }
-    if string_field(card, &["action", "decision", "verdict", "signal"]).is_some() {
-        return card;
     }
     for &wrap in &["decision_card", "card", "data", "result"] {
         if let Some(sub) = card.get(wrap).filter(|v| v.is_object()) {
@@ -76,8 +76,9 @@ fn parse_card(raw_card: &Value, default_model: &str) -> ParsedDeskCard {
         .to_ascii_uppercase();
 
     let plan_obj = card.get("plan").filter(|v| v.is_object());
-    // P1-6: Disambiguate `*_pct` percentage keys (`1.0` == 1% == `0.01`, `15.0` == 15% == `0.15`,
-    // while sub-1 decimals like `0.06` remain 6% fractional weights) vs `target_weight` fraction (`0.0..=1.0`).
+    // `*_pct` keys are strictly percentage points (`0.0..=100.0`, e.g. `1.0` == 1% == `0.01`,
+    // `0.5` == 0.5% == `0.005`, `15.0` == 15% == `0.15`), while `target_weight` is strictly
+    // a fractional weight (`0.0..=1.0`, rejecting `> 1.0`).
     let target_weight_ratio = parse_target_weight_ratio(card)
         .or_else(|| plan_obj.and_then(parse_target_weight_ratio));
 
@@ -153,21 +154,17 @@ fn parse_target_weight_ratio(card: &Value) -> Option<FixedDecimal> {
         "position_weight_pct",
     ] {
         if let Some(raw) = f64_field(card, &[key]) {
-            if !raw.is_finite() || raw < 0.0 {
+            if !raw.is_finite() || !(0.0..=100.0).contains(&raw) {
                 return None;
             }
-            // For `*_pct` keys: values >= 1.0 (including `1.0` = 1%!) are percentage points -> divide by 100.
-            // Values in (0.0, 1.0) are already fractional weights (e.g. 0.06 -> 6%).
-            let ratio = if raw >= 1.0 { raw / 100.0 } else { raw };
-            return FixedDecimal::from_f64_checked(ratio.min(1.0)).ok();
+            return FixedDecimal::from_f64_checked(raw / 100.0).ok();
         }
     }
     if let Some(raw) = f64_field(card, &["target_weight"]) {
-        if !raw.is_finite() || raw < 0.0 {
+        if !raw.is_finite() || !(0.0..=1.0).contains(&raw) {
             return None;
         }
-        let ratio = if raw > 1.0 { raw / 100.0 } else { raw };
-        return FixedDecimal::from_f64_checked(ratio.min(1.0)).ok();
+        return FixedDecimal::from_f64_checked(raw).ok();
     }
     None
 }
@@ -191,17 +188,34 @@ fn string_field(v: &Value, keys: &[&str]) -> Option<String> {
 fn f64_field(v: &Value, keys: &[&str]) -> Option<f64> {
     for &k in keys {
         if let Some(val) = v.get(k) {
-            if let Some(n) = val.as_f64() {
+            if let Some(n) = val.as_f64().filter(|x| x.is_finite()) {
                 return Some(n);
             }
             if let Some(s) = val.as_str() {
                 if let Ok(n) = s.trim().parse::<f64>() {
-                    return Some(n);
+                    if n.is_finite() {
+                        return Some(n);
+                    }
                 }
             }
         }
     }
     None
+}
+
+fn is_sell_action(action: &str) -> bool {
+    matches!(action, "SELL" | "TRIM" | "EXIT" | "REDUCE")
+}
+
+fn is_buy_action(action: &str) -> bool {
+    matches!(action, "BUY" | "ADD" | "ENTER" | "LONG" | "CORE")
+}
+
+fn is_active_open_order_status(status: &str) -> bool {
+    !matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "filled" | "canceled" | "cancelled" | "expired" | "rejected" | "replaced" | "done_for_day"
+    )
 }
 
 #[async_trait]
@@ -228,6 +242,25 @@ impl DecisionAdapter for DeterministicAdapter {
             }
         }
 
+        let mut pending_buy_qty_by_symbol: BTreeMap<String, FixedDecimal> = BTreeMap::new();
+        for o in &ctx.open_orders {
+            if o.side != OrderSide::Buy
+                || o.asset_type == AssetType::Option
+                || !o.remaining_quantity.is_positive()
+                || !is_active_open_order_status(&o.status)
+            {
+                continue;
+            }
+            let sym = canonicalize_symbol(&o.symbol);
+            let cur = pending_buy_qty_by_symbol
+                .get(&sym)
+                .copied()
+                .unwrap_or(FixedDecimal::ZERO);
+            if let Ok(sum) = cur.checked_add(o.remaining_quantity) {
+                pending_buy_qty_by_symbol.insert(sym, sum);
+            }
+        }
+
         let equity_nav = ctx.account.equity_nav;
         let mut remaining_cash = ctx
             .effective_buy_funds_summary()
@@ -247,6 +280,81 @@ impl DecisionAdapter for DeterministicAdapter {
             }
         }
 
+        let mut prepared: Vec<(String, Option<String>, Option<ParsedDeskCard>)> = symbols_to_review
+            .into_iter()
+            .map(|sym| {
+                let dash_alias = to_dash_alias(&sym);
+                let gt_pack = ctx.ground_truth.get(&sym).or_else(|| {
+                    dash_alias
+                        .as_deref()
+                        .and_then(|d| ctx.ground_truth.get(d))
+                });
+                let raw_card = ctx
+                    .desk_cards
+                    .get(&sym)
+                    .or_else(|| {
+                        dash_alias
+                            .as_deref()
+                            .and_then(|d| ctx.desk_cards.get(d))
+                    })
+                    .cloned()
+                    .or_else(|| {
+                        gt_pack
+                            .filter(|p| !p.decision_card_json.trim().is_empty())
+                            .and_then(|p| serde_json::from_str::<Value>(&p.decision_card_json).ok())
+                    });
+                let scoped_card = match crate::mandate::Mandate::from_slug(&ctx.template.slug) {
+                    Some(m) => raw_card.and_then(|raw| {
+                        let dedicated = ctx.desk_cards.contains_key(&sym)
+                            || dash_alias
+                                .as_ref()
+                                .is_some_and(|s| ctx.desk_cards.contains_key(s));
+                        m.project(&raw, &sym, dedicated)
+                    }),
+                    None => raw_card,
+                };
+                let parsed = scoped_card.as_ref().map(|v| parse_card(v, default_model));
+                (sym, dash_alias, parsed)
+            })
+            .collect();
+
+        // Deterministic ordering: SELL/TRIM/EXIT/REDUCE first, then BUY ranked by conviction &
+        // target weight (descending) rather than raw alphabetical order, then HOLD / missing cards.
+        prepared.sort_by(|(sym_a, _, card_a), (sym_b, _, card_b)| {
+            let tier = |c: &Option<ParsedDeskCard>| -> u8 {
+                match c.as_ref().map(|p| p.action.as_str()) {
+                    Some(a) if is_sell_action(a) => 0,
+                    Some(a) if is_buy_action(a) => 1,
+                    _ => 2,
+                }
+            };
+            let ta = tier(card_a);
+            let tb = tier(card_b);
+            ta.cmp(&tb)
+                .then_with(|| {
+                    if ta == 1 {
+                        let conv_a = card_a
+                            .as_ref()
+                            .map_or(0, |c| parse_conviction_label(&c.conviction));
+                        let conv_b = card_b
+                            .as_ref()
+                            .map_or(0, |c| parse_conviction_label(&c.conviction));
+                        let w_a = card_a
+                            .as_ref()
+                            .and_then(|c| c.target_weight_ratio)
+                            .unwrap_or(FixedDecimal::ZERO);
+                        let w_b = card_b
+                            .as_ref()
+                            .and_then(|c| c.target_weight_ratio)
+                            .unwrap_or(FixedDecimal::ZERO);
+                        conv_b.cmp(&conv_a).then_with(|| w_b.cmp(&w_a))
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+                .then_with(|| sym_a.cmp(sym_b))
+        });
+
         let mut orders = Vec::new();
         let mut reviewed_investments = Vec::new();
         let mut cited_metrics: BTreeMap<String, f64> = BTreeMap::new();
@@ -262,36 +370,12 @@ impl DecisionAdapter for DeterministicAdapter {
             && ctx.risk_policy.allow_extended_hours;
         let is_overnight = active_session == Some(MarketSession::Overnight);
 
-        for sym in &symbols_to_review {
-            let dash_alias = to_dash_alias(sym);
-            let gt_pack = ctx.ground_truth.get(sym).or_else(|| {
+        for (sym, dash_alias, card_opt) in prepared {
+            let gt_pack = ctx.ground_truth.get(&sym).or_else(|| {
                 dash_alias
                     .as_deref()
                     .and_then(|d| ctx.ground_truth.get(d))
             });
-            let card_val = ctx
-                .desk_cards
-                .get(sym)
-                .or_else(|| {
-                    dash_alias
-                        .as_deref()
-                        .and_then(|d| ctx.desk_cards.get(d))
-                })
-                .cloned()
-                .or_else(|| {
-                    gt_pack
-                        .filter(|p| !p.decision_card_json.trim().is_empty())
-                        .and_then(|p| serde_json::from_str::<Value>(&p.decision_card_json).ok())
-                });
-
-            let card_val = match crate::mandate::Mandate::from_slug(&ctx.template.slug) {
-                Some(m) => card_val.and_then(|raw| {
-                    let dedicated = ctx.desk_cards.contains_key(sym)
-                        || dash_alias.as_ref().is_some_and(|s| ctx.desk_cards.contains_key(s));
-                    m.project(&raw, sym, dedicated)
-                }),
-                None => card_val,
-            };
 
             // Cite ground-truth metrics verbatim (0.0% Dexter grounding error)
             let mut key_metrics = Vec::new();
@@ -323,7 +407,7 @@ impl DecisionAdapter for DeterministicAdapter {
                 }
             }
             if ctx.risk_policy.allow_options {
-                if let Some(chain) = ctx.option_chains.get(sym) {
+                if let Some(chain) = ctx.option_chains.get(&sym) {
                     if !chain.is_empty() {
                         let count = chain.calls.len() + chain.puts.len();
                         key_metrics.push(AutoTradeInvestmentMetricProto {
@@ -366,13 +450,17 @@ impl DecisionAdapter for DeterministicAdapter {
                 }
             }
 
-            let spot_opt = spots.get(sym).copied();
+            let spot_opt = spots.get(&sym).copied();
             let held_qty = held_qty_by_symbol
-                .get(sym)
+                .get(&sym)
+                .copied()
+                .unwrap_or(FixedDecimal::ZERO);
+            let pending_buy_qty = pending_buy_qty_by_symbol
+                .get(&sym)
                 .copied()
                 .unwrap_or(FixedDecimal::ZERO);
 
-            let Some(raw_card) = card_val else {
+            let Some(card) = card_opt else {
                 reviewed_investments.push(AutoTradeReviewedInvestmentProto {
                     symbol: sym.clone(),
                     asset_type: "equity".to_string(),
@@ -393,7 +481,6 @@ impl DecisionAdapter for DeterministicAdapter {
                 continue;
             };
 
-            let card = parse_card(&raw_card, default_model);
             for em in card.extra_metrics {
                 if !key_metrics.iter().any(|m| m.label == em.label) {
                     key_metrics.push(em);
@@ -414,7 +501,7 @@ impl DecisionAdapter for DeterministicAdapter {
                     .as_ref()
                     .and_then(|m| {
                         m.overnight_tradable_by_symbol
-                            .get(sym)
+                            .get(&sym)
                             .or_else(|| {
                                 dash_alias
                                     .as_deref()
@@ -437,173 +524,227 @@ impl DecisionAdapter for DeterministicAdapter {
             } else {
                 match card.action.as_str() {
                     "BUY" | "ADD" | "ENTER" | "LONG" | "CORE" => {
-                        if ctx.risk_policy.require_bracket_on_entry && use_extended_hours {
-                            decision_reason = format!(
-                                "Extended-hours opening equity entries are blocked while require_bracket_on_entry=true (native brackets require Regular hours); standing pat on {sym}."
-                            );
-                        } else {
-                            // P1-9: passively round the limit to a valid tick (BUY rounds down).
-                            let buy_px = limit_price.filter(|p| p.is_positive()).and_then(|p| {
-                                round_limit_price_passive(AssetType::Equity, sym, OrderSide::Buy, p)
-                                    .ok()
-                                    .filter(|r| r.is_positive())
-                            });
+                        // P1-9: passively round the limit to a valid tick (BUY rounds down).
+                        let buy_px = limit_price.filter(|p| p.is_positive()).and_then(|p| {
+                            round_limit_price_passive(AssetType::Equity, &sym, OrderSide::Buy, p)
+                                .ok()
+                                .filter(|r| r.is_positive())
+                        });
+
+                        if held_qty.is_negative() {
+                            // Cover existing short position first (BuyToClose capped at |held_qty|
+                            // minus already-resting open buys) without crossing zero in one order.
                             if let Some(px) = buy_px {
-                                // Derive broker-native bracket TP/SL legs from verified desk card prices.
-                                let bracket_legs = if ctx.risk_policy.require_bracket_on_entry {
-                                    let tp_opt = (card.target_price.is_finite()
-                                        && card.target_price > 0.0)
-                                        .then(|| {
-                                            FixedDecimal::from_f64_checked(card.target_price).ok()
-                                        })
-                                        .flatten()
-                                        .and_then(|d| {
-                                            round_limit_price_passive(
-                                                AssetType::Equity,
-                                                sym,
-                                                OrderSide::Sell,
-                                                d,
-                                            )
-                                            .ok()
-                                        });
-                                    let sl_opt = (card.stop_price.is_finite()
-                                        && card.stop_price > 0.0)
-                                        .then(|| {
-                                            FixedDecimal::from_f64_checked(card.stop_price).ok()
-                                        })
-                                        .flatten()
-                                        .and_then(|d| {
-                                            round_limit_price_passive(
-                                                AssetType::Equity,
-                                                sym,
-                                                OrderSide::Buy,
-                                                d,
-                                            )
-                                            .ok()
-                                        });
-                                    match (tp_opt, sl_opt) {
-                                        (Some(tp), Some(sl)) if sl < px && px < tp => {
-                                            Some((tp, sl))
-                                        }
-                                        _ => None,
-                                    }
-                                } else {
-                                    None
-                                };
-
-                                if ctx.risk_policy.require_bracket_on_entry
-                                    && bracket_legs.is_none()
-                                {
-                                    decision_reason = format!(
-                                        "Desk card for {sym} lacks valid target_price ({:.2}) / stop_price ({:.2}) around entry {px} required for mandatory broker-native bracket; standing pat.",
-                                        card.target_price, card.stop_price
-                                    );
-                                } else {
-                                    let desired_ratio = card
-                                        .target_weight_ratio
-                                        .unwrap_or(ctx.risk_policy.max_single_position_pct)
-                                        .min(ctx.risk_policy.max_single_position_pct);
-
-                                    let target_value = equity_nav
-                                        .checked_mul(desired_ratio)
-                                        .unwrap_or(FixedDecimal::ZERO);
-                                    let current_value = held_qty
-                                        .checked_mul(spot_opt.unwrap_or(px))
-                                        .unwrap_or(FixedDecimal::ZERO);
-                                    let delta_value = target_value
-                                        .checked_sub(current_value)
-                                        .unwrap_or(FixedDecimal::ZERO)
-                                        .min(remaining_cash);
-
-                                    if delta_value >= min_trade_notional {
-                                        let raw_shares = delta_value
-                                            .checked_div(px)
-                                            .unwrap_or(FixedDecimal::ZERO);
-                                        let shares = raw_shares
-                                            .floor_units_non_negative()
-                                            .unwrap_or(FixedDecimal::ZERO);
-
-                                        if shares >= FixedDecimal::ONE {
-                                            let est_notional =
-                                                shares.checked_mul(px).unwrap_or(delta_value);
-                                            remaining_cash = remaining_cash
-                                                .checked_sub(est_notional)
-                                                .unwrap_or(FixedDecimal::ZERO);
-                                            outcome = "ORDER_PROPOSED".to_string();
-                                            let (order_class, tp_px, sl_px, tif, tag) =
-                                                if let Some((tp, sl)) = bracket_legs {
-                                                    (
-                                                        Some(OrderClass::Bracket),
-                                                        Some(tp),
-                                                        Some(sl),
-                                                        Some("gtc".to_string()),
-                                                        format!(
-                                                            " [BRACKET GTC TP={tp} SL={sl}]"
-                                                        ),
-                                                    )
-                                                } else if use_extended_hours {
-                                                    (
-                                                        None,
-                                                        None,
-                                                        None,
-                                                        Some("day".to_string()),
-                                                        " [EXTENDED_HOURS DAY]".to_string(),
-                                                    )
-                                                } else {
-                                                    (None, None, None, None, String::new())
-                                                };
-                                            decision_reason = format!(
-                                                "{} BUY {} share(s) of {} @ limit {}{} (target weight {}). {}",
-                                                card.model,
-                                                shares,
-                                                sym,
-                                                px,
-                                                tag,
-                                                desired_ratio,
-                                                card.rationale
-                                            );
-                                            orders.push(OrderIntent {
-                                                client_order_id: String::new(),
-                                                symbol: sym.clone(),
-                                                asset_type: AssetType::Equity,
-                                                side: OrderSide::Buy,
-                                                order_type: OrderType::Limit,
-                                                quantity: shares,
-                                                limit_price: Some(px),
-                                                stop_price: None,
-                                                option_type: None,
-                                                strike: None,
-                                                expiration: None,
-                                                position_intent: Some(
-                                                    PositionIntentKind::BuyToOpen,
-                                                ),
-                                                extended_hours: use_extended_hours
-                                                    && bracket_legs.is_none(),
-                                                time_in_force: tif,
-                                                order_class,
-                                                take_profit_price: tp_px,
-                                                stop_loss_price: sl_px,
-                                                stop_loss_limit_price: None,
-                                                invalidation_reason: None,
-                                                reduce_only: false,
-                                                rationale: decision_reason.clone(),
-                                            });
-                                        } else {
-                                            decision_reason = format!(
-                                                "Target delta {delta_value} below 1 share at limit {px}; standing pat."
-                                            );
-                                        }
+                                let short_abs = held_qty.abs().unwrap_or(FixedDecimal::ZERO);
+                                let uncovered_short = short_abs
+                                    .checked_sub(pending_buy_qty)
+                                    .unwrap_or(FixedDecimal::ZERO);
+                                let cover_shares = uncovered_short
+                                    .floor_units_non_negative()
+                                    .unwrap_or(FixedDecimal::ZERO);
+                                if cover_shares >= FixedDecimal::ONE {
+                                    outcome = "ORDER_PROPOSED".to_string();
+                                    let ext_tag = if use_extended_hours {
+                                        " [EXTENDED_HOURS DAY]"
                                     } else {
-                                        decision_reason = format!(
-                                            "Position already at/above target weight {desired_ratio} or insufficient cash; standing pat."
-                                        );
-                                    }
+                                        ""
+                                    };
+                                    decision_reason = format!(
+                                        "{} BUY_TO_CLOSE {} share(s) of {} @ limit {}{} to cover existing short. {}",
+                                        card.model, cover_shares, sym, px, ext_tag, card.rationale
+                                    );
+                                    orders.push(OrderIntent {
+                                        client_order_id: String::new(),
+                                        symbol: sym.clone(),
+                                        asset_type: AssetType::Equity,
+                                        side: OrderSide::Buy,
+                                        order_type: OrderType::Limit,
+                                        quantity: cover_shares,
+                                        limit_price: Some(px),
+                                        stop_price: None,
+                                        option_type: None,
+                                        strike: None,
+                                        expiration: None,
+                                        position_intent: Some(PositionIntentKind::BuyToClose),
+                                        extended_hours: use_extended_hours,
+                                        time_in_force: use_extended_hours
+                                            .then(|| "day".to_string()),
+                                        order_class: None,
+                                        take_profit_price: None,
+                                        stop_loss_price: None,
+                                        stop_loss_limit_price: None,
+                                        invalidation_reason: None,
+                                        reduce_only: true,
+                                        rationale: decision_reason.clone(),
+                                    });
+                                } else {
+                                    decision_reason = format!(
+                                        "Existing short on {sym} already covered by resting open BUY orders; standing pat."
+                                    );
                                 }
                             } else {
                                 decision_reason =
                                     "No valid positive spot/limit price available; standing pat."
                                         .to_string();
                             }
+                        } else if ctx.risk_policy.require_bracket_on_entry && use_extended_hours {
+                            decision_reason = format!(
+                                "Extended-hours opening equity entries are blocked while require_bracket_on_entry=true (native brackets require Regular hours); standing pat on {sym}."
+                            );
+                        } else if let Some(px) = buy_px {
+                            // Always derive TP/SL legs from verified desk card prices so exit
+                            // targets are preserved even when `require_bracket_on_entry=false`.
+                            let tp_opt = (card.target_price.is_finite() && card.target_price > 0.0)
+                                .then(|| FixedDecimal::from_f64_checked(card.target_price).ok())
+                                .flatten()
+                                .and_then(|d| {
+                                    round_limit_price_passive(
+                                        AssetType::Equity,
+                                        &sym,
+                                        OrderSide::Sell,
+                                        d,
+                                    )
+                                    .ok()
+                                    .filter(|r| r.is_positive() && *r > px)
+                                });
+                            let sl_opt = (card.stop_price.is_finite() && card.stop_price > 0.0)
+                                .then(|| FixedDecimal::from_f64_checked(card.stop_price).ok())
+                                .flatten()
+                                .and_then(|d| {
+                                    round_limit_price_passive(
+                                        AssetType::Equity,
+                                        &sym,
+                                        OrderSide::Sell,
+                                        d,
+                                    )
+                                    .ok()
+                                    .filter(|r| r.is_positive() && *r < px)
+                                });
+                            let valid_bracket_legs = match (tp_opt, sl_opt) {
+                                (Some(tp), Some(sl)) if sl.is_positive() && sl < px && px < tp => {
+                                    Some((tp, sl))
+                                }
+                                _ => None,
+                            };
+
+                            if ctx.risk_policy.require_bracket_on_entry
+                                && valid_bracket_legs.is_none()
+                            {
+                                decision_reason = format!(
+                                    "Desk card for {sym} lacks valid target_price ({:.2}) / stop_price ({:.2}) around entry {px} required for mandatory broker-native bracket; standing pat.",
+                                    card.target_price, card.stop_price
+                                );
+                            } else if let Some(raw_ratio) = card.target_weight_ratio {
+                                let desired_ratio =
+                                    raw_ratio.min(ctx.risk_policy.max_single_position_pct);
+
+                                let target_value = equity_nav
+                                    .checked_mul(desired_ratio)
+                                    .unwrap_or(FixedDecimal::ZERO);
+                                let effective_held_qty = held_qty
+                                    .checked_add(pending_buy_qty)
+                                    .unwrap_or(held_qty);
+                                let current_value = effective_held_qty
+                                    .checked_mul(spot_opt.unwrap_or(px))
+                                    .unwrap_or(FixedDecimal::ZERO);
+                                let delta_value = target_value
+                                    .checked_sub(current_value)
+                                    .unwrap_or(FixedDecimal::ZERO)
+                                    .min(remaining_cash);
+
+                                if delta_value >= min_trade_notional {
+                                    let raw_shares = delta_value
+                                        .checked_div(px)
+                                        .unwrap_or(FixedDecimal::ZERO);
+                                    let shares = raw_shares
+                                        .floor_units_non_negative()
+                                        .unwrap_or(FixedDecimal::ZERO);
+
+                                    if shares >= FixedDecimal::ONE {
+                                        let est_notional =
+                                            shares.checked_mul(px).unwrap_or(delta_value);
+                                        remaining_cash = remaining_cash
+                                            .checked_sub(est_notional)
+                                            .unwrap_or(FixedDecimal::ZERO);
+                                        outcome = "ORDER_PROPOSED".to_string();
+                                        let attach_native_bracket =
+                                            ctx.risk_policy.require_bracket_on_entry
+                                                && !use_extended_hours
+                                                && valid_bracket_legs.is_some();
+                                        let (order_class, tp_px, sl_px, tif, tag) =
+                                            if attach_native_bracket {
+                                                let (tp, sl) = valid_bracket_legs.unwrap();
+                                                (
+                                                    Some(OrderClass::Bracket),
+                                                    Some(tp),
+                                                    Some(sl),
+                                                    Some("gtc".to_string()),
+                                                    format!(" [BRACKET GTC TP={tp} SL={sl}]"),
+                                                )
+                                            } else if use_extended_hours {
+                                                (
+                                                    None,
+                                                    tp_opt,
+                                                    sl_opt,
+                                                    Some("day".to_string()),
+                                                    " [EXTENDED_HOURS DAY]".to_string(),
+                                                )
+                                            } else {
+                                                (None, tp_opt, sl_opt, None, String::new())
+                                            };
+                                        decision_reason = format!(
+                                            "{} BUY {} share(s) of {} @ limit {}{} (target weight {}). {}",
+                                            card.model,
+                                            shares,
+                                            sym,
+                                            px,
+                                            tag,
+                                            desired_ratio,
+                                            card.rationale
+                                        );
+                                        orders.push(OrderIntent {
+                                            client_order_id: String::new(),
+                                            symbol: sym.clone(),
+                                            asset_type: AssetType::Equity,
+                                            side: OrderSide::Buy,
+                                            order_type: OrderType::Limit,
+                                            quantity: shares,
+                                            limit_price: Some(px),
+                                            stop_price: None,
+                                            option_type: None,
+                                            strike: None,
+                                            expiration: None,
+                                            position_intent: Some(PositionIntentKind::BuyToOpen),
+                                            extended_hours: use_extended_hours
+                                                && !attach_native_bracket,
+                                            time_in_force: tif,
+                                            order_class,
+                                            take_profit_price: tp_px,
+                                            stop_loss_price: sl_px,
+                                            stop_loss_limit_price: None,
+                                            invalidation_reason: None,
+                                            reduce_only: false,
+                                            rationale: decision_reason.clone(),
+                                        });
+                                    } else {
+                                        decision_reason = format!(
+                                            "Target delta {delta_value} below 1 share at limit {px}; standing pat."
+                                        );
+                                    }
+                                } else {
+                                    decision_reason = format!(
+                                        "Position already at/above target weight {desired_ratio} or insufficient cash; standing pat."
+                                    );
+                                }
+                            } else {
+                                decision_reason = format!(
+                                    "Desk card for {sym} omits a valid target_weight / target_weight_pct; standing pat instead of sizing to max_single_position_pct."
+                                );
+                            }
+                        } else {
+                            decision_reason =
+                                "No valid positive spot/limit price available; standing pat."
+                                    .to_string();
                         }
                     }
                     "SELL" | "TRIM" | "EXIT" | "REDUCE" => {
@@ -612,7 +753,7 @@ impl DecisionAdapter for DeterministicAdapter {
                             let sell_px = limit_price.filter(|p| p.is_positive()).and_then(|p| {
                                 round_limit_price_passive(
                                     AssetType::Equity,
-                                    sym,
+                                    &sym,
                                     OrderSide::Sell,
                                     p,
                                 )
@@ -679,7 +820,7 @@ impl DecisionAdapter for DeterministicAdapter {
                                         stop_loss_price: None,
                                         stop_loss_limit_price: None,
                                         invalidation_reason: None,
-                                        reduce_only: false,
+                                        reduce_only: true,
                                         rationale: decision_reason.clone(),
                                     });
                                 } else {
@@ -890,7 +1031,7 @@ mod tests {
         let card = json!({
             "model": "VOS-1",
             "action": "BUY",
-            "target_weight_pct": 0.06,
+            "target_weight_pct": 6.0,
             "limit_price": 100.0,
             "target_price": 145.0,
             "stop_price": 88.0,
@@ -979,7 +1120,7 @@ mod tests {
         let buy_card = json!({
             "model": "VOS-1",
             "action": "BUY",
-            "target_weight_pct": 0.10,
+            "target_weight_pct": 10.0,
             "target_price": 150.4567,
             "stop_price": 112.1234,
             "rationale": "Raw float spot test."
@@ -1002,6 +1143,7 @@ mod tests {
         let d_buy = DeterministicAdapter::new().decide(&ctx).await.unwrap();
         assert_eq!(d_buy.orders.len(), 1);
         assert_eq!(d_buy.orders[0].limit_price, Some(fd("125.45")));
+        assert_eq!(d_buy.orders[0].stop_loss_price, Some(fd("112.13")));
         assert!(d_buy.orders[0].limit_price.unwrap().is_tick_aligned(fd("0.01")));
 
         // Verify Stage A accepts it (never INVALID_PRICE_TICK!)
@@ -1039,6 +1181,7 @@ mod tests {
         let d_sell = DeterministicAdapter::new().decide(&ctx).await.unwrap();
         assert_eq!(d_sell.orders.len(), 1);
         assert_eq!(d_sell.orders[0].limit_price, Some(fd("125.46")));
+        assert!(d_sell.orders[0].reduce_only);
     }
 
     #[tokio::test]
@@ -1046,7 +1189,7 @@ mod tests {
         let buy_card = json!({
             "model": "VOS-1",
             "action": "BUY",
-            "target_weight_pct": 0.10,
+            "target_weight_pct": 10.0,
             "limit_price": 100.0,
             "rationale": "Strong compounder setup."
         });

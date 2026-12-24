@@ -3,6 +3,8 @@
 //! This process has no access to a broker, model, deployment or approval mechanism.
 mod baseline;
 mod baseline_ops;
+#[path = "../shared/fingerprint.rs"]
+mod fingerprint;
 mod metrics;
 mod observations;
 mod report;
@@ -437,7 +439,14 @@ fn run_verify_baseline(path: &Path, opt: &Options) -> Result<()> {
         OutputFormat::Text => {
             let align_suffix = summary["repo_alignment"]["status"]
                 .as_str()
-                .map(|s| format!(" repo_alignment={s}"))
+                .map(|s| {
+                    let fp_match = match &summary["repo_alignment"]["matches_strategy_fingerprint"]
+                    {
+                        Value::Bool(b) => b.to_string(),
+                        _ => "unavailable".to_owned(),
+                    };
+                    format!(" repo_alignment={s} matches_strategy_fingerprint={fp_match}")
+                })
                 .unwrap_or_default();
             let line = format!(
                 "baseline_valid id={} sha256={} incumbent_fingerprint={} as_of={} intervals={} approval=unproven eligible_for_promotion=false{align_suffix}\n",

@@ -980,15 +980,15 @@ pub fn format_occ_option_symbol(
         return None;
     }
     let exp_clean = expiration_yyyy_mm_dd.trim();
-    if exp_clean.len() < 10 {
+    let date_part = exp_clean.get(..10)?;
+    if !date_part.is_ascii() {
         return None;
     }
-    let date_part = &exp_clean[..10];
     let parts: Vec<&str> = date_part.split('-').collect();
     if parts.len() != 3 || parts[0].len() != 4 || parts[1].len() != 2 || parts[2].len() != 2 {
         return None;
     }
-    let yy = &parts[0][2..4];
+    let yy = parts[0].get(2..4)?;
     let mm = parts[1];
     let dd = parts[2];
     let cp = match option_type.trim().to_ascii_uppercase().as_str() {

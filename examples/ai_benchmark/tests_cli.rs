@@ -421,7 +421,121 @@ async fn cli_validation_run_paired_baseline_and_wrapper_script_guards() {
     .unwrap();
     assert!(run_cli(bad_src_vs_baseline).await.is_err());
 
-    // 3. End-to-end run-paired via run_cli with matching frozen baseline fingerprint + agreeing trials.
+    // 3. End-to-end run-paired via run_cli_with_repo_root against a real temporary git repo:
+    // verifies --baseline-file requirement, real --after-source git fingerprint check, dirty-tree
+    // fail-closed, --trials 1 bundle withholding, --trials 2 bundle emission, and full command flags.
+    let cand_repo = TempDir::new().unwrap();
+    fs::create_dir_all(cand_repo.path().join("src")).unwrap();
+    fs::create_dir_all(cand_repo.path().join("templates")).unwrap();
+    fs::create_dir_all(cand_repo.path().join("proto")).unwrap();
+    fs::write(cand_repo.path().join("Cargo.toml"), b"[package]\nname = \"c\"\n").unwrap();
+    fs::write(cand_repo.path().join("Cargo.lock"), b"# lock\n").unwrap();
+    fs::write(cand_repo.path().join("src/lib.rs"), b"pub fn v() -> u8 { 1 }\n").unwrap();
+    fs::write(cand_repo.path().join("templates/a.md"), b"# tpl\n").unwrap();
+    fs::write(cand_repo.path().join("proto/README"), b"proto\n").unwrap();
+    fs::write(cand_repo.path().join("agent_config.example.txtpb"), b"# cfg\n").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.name", "QuantVibe Test"][..],
+        &["config", "user.email", "test@example.com"][..],
+        &["add", "-A"][..],
+        &["commit", "-q", "-m", "init"][..],
+    ] {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(cand_repo.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?} failed");
+    }
+    let after_src = crate::fingerprint::strategy_fingerprint_in(cand_repo.path(), None).unwrap();
+    let before_src = "698382d30c264c6d6ef5a342f206ff9a0297f78f531d468622f76e31a6a88f01";
+    assert_ne!(after_src, before_src);
+
+    // 3a. Omitting --baseline-file with --before-source/--after-source fails closed.
+    let no_baseline = Cli::try_parse_from([
+        "ai_benchmark",
+        "run-paired",
+        "--dataset",
+        ds,
+        "--desk",
+        "short-term-alpha",
+        "--after-template",
+        "system-short-term-alpha",
+        "--before-source",
+        before_src,
+        "--after-source",
+        &after_src,
+        "--out-dir",
+        out_parent.path().join("no-bl-err").to_str().unwrap(),
+        "--api-key-env",
+        "QV_TEST_MISSING_KEY_999",
+    ])
+    .unwrap();
+    let err = crate::run_cli_with_repo_root(no_baseline, Some(cand_repo.path()))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("--baseline-file"), "unexpected err: {err}");
+
+    // 3b. Arbitrary wrong --after-source fails closed against computed strategy fingerprint.
+    let bad_after = Cli::try_parse_from([
+        "ai_benchmark",
+        "run-paired",
+        "--dataset",
+        ds,
+        "--desk",
+        "short-term-alpha",
+        "--after-template",
+        "system-short-term-alpha",
+        "--baseline-file",
+        "docs/studies/baselines/baseline-2026-12-23.json",
+        "--before-source",
+        before_src,
+        "--after-source",
+        &"a".repeat(64),
+        "--out-dir",
+        out_parent.path().join("bad-after-err").to_str().unwrap(),
+        "--api-key-env",
+        "QV_TEST_MISSING_KEY_999",
+    ])
+    .unwrap();
+    let err = crate::run_cli_with_repo_root(bad_after, Some(cand_repo.path()))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("--after-source"), "unexpected err: {err}");
+
+    // 3c. Dirty unstaged edit in strategy SOURCES fails closed.
+    fs::write(cand_repo.path().join("src/lib.rs"), b"pub fn v() -> u8 { 2 }\n").unwrap();
+    let dirty_cli = Cli::try_parse_from([
+        "ai_benchmark",
+        "run-paired",
+        "--dataset",
+        ds,
+        "--desk",
+        "short-term-alpha",
+        "--after-template",
+        "system-short-term-alpha",
+        "--baseline-file",
+        "docs/studies/baselines/baseline-2026-12-23.json",
+        "--before-source",
+        before_src,
+        "--after-source",
+        &after_src,
+        "--out-dir",
+        out_parent.path().join("dirty-err").to_str().unwrap(),
+        "--api-key-env",
+        "QV_TEST_MISSING_KEY_999",
+    ])
+    .unwrap();
+    assert!(crate::run_cli_with_repo_root(dirty_cli, Some(cand_repo.path()))
+        .await
+        .is_err());
+    fs::write(cand_repo.path().join("src/lib.rs"), b"pub fn v() -> u8 { 1 }\n").unwrap();
+
+    // 3d. Default --trials for run-paired is 2; --trials 2 emits bundle with all CLI flags recorded.
     let srv = LoopbackOpenAiServer::start(
         "canary-cli-paired",
         Arc::new(|req, _idx| {
@@ -445,7 +559,6 @@ async fn cli_validation_run_paired_baseline_and_wrapper_script_guards() {
     let env_name = "QV_TEST_BENCH_CLI_KEY_PAIRED";
     std::env::set_var(env_name, "canary-cli-paired");
     let paired_out = out_parent.path().join("cli-paired-ok");
-    let after_src = "a".repeat(64);
     let ok_paired = Cli::try_parse_from([
         "ai_benchmark",
         "run-paired",
@@ -458,7 +571,7 @@ async fn cli_validation_run_paired_baseline_and_wrapper_script_guards() {
         "--baseline-file",
         "docs/studies/baselines/baseline-2026-12-23.json",
         "--before-source",
-        "698382d30c264c6d6ef5a342f206ff9a0297f78f531d468622f76e31a6a88f01",
+        before_src,
         "--after-source",
         &after_src,
         "--run-id",
@@ -471,19 +584,77 @@ async fn cli_validation_run_paired_baseline_and_wrapper_script_guards() {
         &srv.base_url,
         "--api-key-env",
         env_name,
-        "--trials",
-        "2",
+        "--max-tool-rounds",
+        "7",
+        "--timeout-secs",
+        "45",
         "--out-dir",
         paired_out.to_str().unwrap(),
         "--json",
     ])
     .unwrap();
-    run_cli(ok_paired).await.unwrap();
-    std::env::remove_var(env_name);
-    srv.shutdown().await;
+    crate::run_cli_with_repo_root(ok_paired, Some(cand_repo.path()))
+        .await
+        .unwrap();
 
     assert!(paired_out.join("study.json").is_file());
     assert!(paired_out.join("execution.json").is_file());
+    let exec_doc: Value =
+        serde_json::from_slice(&fs::read(paired_out.join("execution.json")).unwrap()).unwrap();
+    let cmd = exec_doc["command"].as_str().unwrap();
+    for expected_flag in [
+        "--dataset ",
+        "--openai-base-url ",
+        "--max-tool-rounds 7",
+        "--timeout-secs 45",
+        "--baseline-file docs/studies/baselines/baseline-2026-12-23.json",
+        "--api-key-env QV_TEST_BENCH_CLI_KEY_PAIRED",
+        "--trials 2",
+    ] {
+        assert!(cmd.contains(expected_flag), "missing `{expected_flag}` in command: {cmd}");
+    }
+    assert!(!cmd.contains("canary-cli-paired"));
+
+    // 3e. Explicit --trials 1 withholds study.json / execution.json.
+    let single_out = out_parent.path().join("cli-paired-t1");
+    let single_paired = Cli::try_parse_from([
+        "ai_benchmark",
+        "run-paired",
+        "--dataset",
+        ds,
+        "--desk",
+        "short-term-alpha",
+        "--after-template",
+        "system-short-term-alpha",
+        "--baseline-file",
+        "docs/studies/baselines/baseline-2026-12-23.json",
+        "--before-source",
+        before_src,
+        "--after-source",
+        &after_src,
+        "--openai-base-url",
+        &srv.base_url,
+        "--api-key-env",
+        env_name,
+        "--trials",
+        "1",
+        "--out-dir",
+        single_out.to_str().unwrap(),
+        "--json",
+    ])
+    .unwrap();
+    crate::run_cli_with_repo_root(single_paired, Some(cand_repo.path()))
+        .await
+        .unwrap();
+    std::env::remove_var(env_name);
+    srv.shutdown().await;
+
+    assert!(!single_out.join("study.json").exists());
+    assert!(!single_out.join("execution.json").exists());
+    let single_summary: Value =
+        serde_json::from_slice(&fs::read(single_out.join("summary.json")).unwrap()).unwrap();
+    assert_eq!(single_summary["trader_evidence_bundle_emitted"], json!(false));
+
     let replay_cli = Cli::try_parse_from([
         "ai_benchmark",
         "replay-transcript",
@@ -579,4 +750,162 @@ async fn cli_validation_run_paired_baseline_and_wrapper_script_guards() {
             "expected `{expected_err}` in stderr for {args:?}, got: {stderr}"
         );
     }
+}
+
+#[tokio::test]
+async fn dataset_holidays_epochs_preclose_trace_cap_and_http_timeout() {
+    use crate::mcp_http::start_loopback_http_server_with_limits;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    // 1. XNYS holiday rejected by parse_weekday_date and DatasetPack::load.
+    assert!(parse_weekday_date("2026-01-01", "holiday").is_err()); // New Year's Day
+    assert!(parse_weekday_date("2026-06-19", "holiday").is_err()); // Juneteenth
+    assert!(parse_weekday_date("2026-01-02", "trading").is_ok());
+
+    // 2. Expanded timestamp keys and integer epoch seconds/millis + string epochs rejected when future.
+    // Snapshot 2026-01-05T21:00:00Z = epoch 1_767_646_800 s.
+    let future_cases: Vec<(&str, Value)> = vec![
+        ("updated_at", json!("2026-01-05T21:00:01Z")),
+        ("created_at", json!("2026-01-06T00:00:00Z")),
+        ("timestamp", json!("2026-01-05T21:00:01Z")),
+        ("event_time", json!("2026-01-05T22:00:00Z")),
+        ("ts", json!(1_767_646_801_i64)),
+        ("ts", json!(1_767_646_800_001_i64)),
+        ("ts", json!("1767646801")),
+        ("datetime", json!(1_767_646_801_000_i64)),
+        ("period_end", json!("2026-01-06")),
+        ("period_end", json!("2026-01-05T21:00:01Z")),
+    ];
+    for (key, val) in future_cases {
+        let d = TempDir::new().unwrap();
+        write_real_frozen_dataset(d.path(), false);
+        mutate_json_file(d.path(), "snapshots/2026-01-05.json", |v| {
+            v["desk_cards"]["AAPL"][key] = val.clone();
+        });
+        let err = DatasetPack::load(d.path())
+            .expect_err(&format!("expected failure for {key}={val}"))
+            .to_string();
+        assert!(err.contains("causal violation"), "{key}={val}: {err}");
+    }
+
+    // Past epoch seconds/millis and period_end pass cleanly.
+    let d_ok = TempDir::new().unwrap();
+    write_real_frozen_dataset(d_ok.path(), false);
+    mutate_json_file(d_ok.path(), "snapshots/2026-01-05.json", |v| {
+        v["desk_cards"]["AAPL"]["ts"] = json!(1_767_646_800_i64);
+        v["desk_cards"]["AAPL"]["timestamp"] = json!(1_767_646_800_000_i64);
+        v["desk_cards"]["AAPL"]["updated_at"] = json!("2026-01-05T21:00:00Z");
+        v["desk_cards"]["AAPL"]["period_end"] = json!("2025-12-31");
+    });
+    assert!(DatasetPack::load(d_ok.path()).is_ok());
+
+    // 3. Intraday snapshot (before 16:00 ET close) withholds same-day full-day OHLCV bar in
+    //    quantvibe_get_candlestick and withholds bar fallback in quantvibe_get_quotes.
+    let d_intra = TempDir::new().unwrap();
+    write_real_frozen_dataset(d_intra.path(), false);
+    mutate_json_file(d_intra.path(), "snapshots/2026-01-05.json", |v| {
+        v["as_of_utc"] = json!("2026-01-05T19:00:00Z"); // 14:00 ET (before 16:00 ET close)
+        v["quotes"].as_object_mut().unwrap().remove("AAPL");
+        v["quotes"]["MSFT"]["as_of_utc"] = json!("2026-01-05T19:00:00Z");
+        v["ground_truth"]["AAPL"]["as_of_utc"] = json!("2026-01-05T19:00:00Z");
+        v["ground_truth"]["MSFT"]["as_of_utc"] = json!("2026-01-05T19:00:00Z");
+    });
+    let intra_pack = Arc::new(DatasetPack::load(d_intra.path()).unwrap());
+    let st_tpl = resolve_template("system-short-term-alpha").unwrap();
+    let d05 = parse_weekday_date("2026-01-05", "d").unwrap();
+    let intra_mcp = ControlledMcpServer::new(
+        Arc::clone(&intra_pack),
+        Mandate::ShortTerm,
+        st_tpl.clone(),
+        "intra",
+        d05,
+    )
+    .unwrap();
+    let candle = intra_mcp.dispatch_tool_call("quantvibe_get_candlestick", json!({"symbol": "AAPL"}));
+    assert!(!candle.is_error);
+    let candle_val: Value = serde_json::from_str(&candle.content_text).unwrap();
+    assert_eq!(candle_val["bars_count"], json!(1));
+    assert_eq!(candle_val["latest_close"], json!(99.0));
+    let recent = candle_val["recent_bars"].as_array().unwrap();
+    assert_eq!(recent.len(), 1);
+    assert_eq!(recent[0]["date"], json!("2026-01-02"));
+    assert!(
+        !recent.iter().any(|b| b["date"] == json!("2026-01-05")),
+        "pre-close candlestick must not expose 2026-01-05 full-day bar: {candle_val}"
+    );
+    let q_res = intra_mcp.dispatch_tool_call("quantvibe_get_quotes", json!({"symbols": ["AAPL"]}));
+    let q_val: Value = serde_json::from_str(&q_res.content_text).unwrap();
+    assert!(
+        q_val["quotes"].get("AAPL").is_none(),
+        "pre-close quote lookup must not fall back to full-day bar: {q_val}"
+    );
+    // Early close check: 2026-12-24 closes at 13:00 ET (18:00 UTC).
+    let xmas_eve = parse_weekday_date("2026-12-24", "xmas_eve").unwrap();
+    assert_eq!(
+        crate::dataset::session_close_utc(xmas_eve).unwrap().to_rfc3339(),
+        "2026-12-24T18:00:00+00:00"
+    );
+
+    // 4. Bounded trace retention in HTTP mode (including denied calls) + read timeout on slow body.
+    let d_http = TempDir::new().unwrap();
+    write_real_frozen_dataset(d_http.path(), false);
+    let http_pack = Arc::new(DatasetPack::load(d_http.path()).unwrap());
+    let capped_mcp = Arc::new(
+        ControlledMcpServer::new(http_pack, Mandate::ShortTerm, st_tpl, "cap", d05)
+            .unwrap()
+            .with_max_trace_entries(4),
+    );
+    let handle = start_loopback_http_server_with_limits(
+        Arc::clone(&capped_mcp),
+        default_loopback_ip(),
+        0,
+        "tok-cap".to_owned(),
+        2,
+        Duration::from_millis(250),
+    )
+    .await
+    .unwrap();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    for i in 0..10 {
+        let name = if i % 2 == 0 {
+            "quantvibe_get_agent_focus"
+        } else {
+            "quantvibe_get_desk_card" // denied for ShortTerm
+        };
+        let _ = http
+            .post(&handle.mcp_url)
+            .bearer_auth("tok-cap")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": i,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": {}}
+            }))
+            .send()
+            .await
+            .unwrap();
+    }
+    let trace = capped_mcp.snapshot_trace();
+    assert_eq!(trace.len(), 4);
+    assert_eq!(trace.first().unwrap().seq, 6);
+    assert_eq!(trace.last().unwrap().seq, 9);
+
+    // Stalled body hits 408 Request Timeout rather than hanging forever.
+    let mut stream = TcpStream::connect(handle.bind_addr).await.unwrap();
+    stream
+        .write_all(
+            b"POST /api/v1/platform/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok-cap\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{",
+        )
+        .await
+        .unwrap();
+    let mut buf = vec![0u8; 512];
+    let n = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut buf))
+        .await
+        .expect("timed out waiting for server 408")
+        .unwrap();
+    let resp_head = String::from_utf8_lossy(&buf[..n]);
+    assert!(resp_head.contains("408"), "expected 408, got: {resp_head}");
+    handle.shutdown().await;
 }

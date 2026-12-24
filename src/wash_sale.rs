@@ -5,14 +5,14 @@ use crate::broker::alpaca::parse_occ_option_symbol_full;
 use crate::broker::{BrokerFill, OpenOrder};
 use crate::decimal::FixedDecimal;
 use crate::risk::{AssetType, OrderIntent, OrderSide, OrderType};
-use crate::symbols::{canonicalize_symbol, symbols_equal};
+use crate::symbols::{canonicalize_occ_underlying_root, canonicalize_symbol, same_underlying, symbols_equal};
 use chrono::{DateTime, Days, NaiveDate, Utc};
 use chrono_tz::America::New_York;
 use serde::{Deserialize, Serialize, Serializer};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-/// IRS Section 1091 wash-sale window in calendar days after the losing closing sale date.
-/// Day 0 = loss sale date; Days 1..=30 = wash-sale window; Day 31 = first safe re-entry date.
+/// IRS Section 1091 wash-sale window in calendar days before and after the losing closing sale date.
+/// (61-day window: 30 days preceding, sale day 0, and 30 days following; Day 31 = first safe re-entry date.)
 pub const IRS_WASH_SALE_WINDOW_DAYS: i64 = 30;
 
 /// Configurable IRS 30-day wash-sale advisory mode.
@@ -133,7 +133,7 @@ pub struct WashSaleCooldown {
 fn classify_symbol(raw_symbol: &str, asset_type_hint: Option<AssetType>) -> (String, String, bool, bool) {
     let canonical = canonicalize_symbol(raw_symbol);
     if let Some((root, opt_type, _, _)) = parse_occ_option_symbol_full(&canonical) {
-        let underlying = canonicalize_symbol(&root);
+        let underlying = canonicalize_occ_underlying_root(&root);
         let is_call = opt_type.eq_ignore_ascii_case("CALL");
         let is_put = opt_type.eq_ignore_ascii_case("PUT");
         return (canonical, underlying, is_call, is_put);
@@ -141,40 +141,69 @@ fn classify_symbol(raw_symbol: &str, asset_type_hint: Option<AssetType>) -> (Str
     if asset_type_hint == Some(AssetType::Option) {
         return (canonical.clone(), canonical, false, false);
     }
-    (canonical.clone(), canonical, false, false)
+    let underlying = canonicalize_occ_underlying_root(&canonical);
+    (canonical, underlying, false, false)
 }
 
-fn parse_utc_timestamp(raw: &str) -> Option<DateTime<Utc>> {
+fn parse_utc_timestamp_with_kind(raw: &str) -> Option<(DateTime<Utc>, Option<NaiveDate>)> {
     let clean = raw.trim();
     if clean.is_empty() {
         return None;
     }
     if let Ok(dt) = DateTime::parse_from_rfc3339(clean) {
-        return Some(dt.with_timezone(&Utc));
+        return Some((dt.with_timezone(&Utc), None));
     }
     if let Ok(d) = NaiveDate::parse_from_str(clean, "%Y-%m-%d") {
-        return d
+        // Anchor to 16:00 UTC (midday ET in both EST and EDT) so UTC->ET conversion
+        // always stays on calendar date `d`; date-only callers compare against `d`
+        // directly so same-day timestamps before 16:00 UTC are not dropped as future.
+        let dt = d
             .and_hms_opt(16, 0, 0)
-            .map(|ndt| DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc));
+            .map(|ndt| DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc))?;
+        return Some((dt, Some(d)));
     }
     None
 }
 
-/// Reconstruct realized-loss closing sells from chronological [`BrokerFill`] history via FIFO lot
-/// matching (falling back to explicit negative `fill.realized_pnl` when the opening buy lot fell
-/// outside the fetched broker fill window).
-pub fn extract_realized_loss_records_from_fills(fills: &[BrokerFill]) -> Vec<WashSaleLossRecord> {
+#[derive(Clone, Copy)]
+struct OpenLot {
+    qty: FixedDecimal,
+    price: FixedDecimal,
+    acquired_date_et: NaiveDate,
+}
+
+#[derive(Default)]
+struct FifoReplayState {
+    long_lots: BTreeMap<String, VecDeque<OpenLot>>,
+    short_lots: BTreeMap<String, VecDeque<OpenLot>>,
+    losses: Vec<WashSaleLossRecord>,
+}
+
+fn replay_fills_fifo(fills: &[BrokerFill], max_date_et: Option<NaiveDate>) -> FifoReplayState {
     #[derive(Clone)]
     struct TimedFill<'a> {
+        date_et: NaiveDate,
+        is_exact: bool,
         ts: DateTime<Utc>,
         side_rank: u8,
         fill: &'a BrokerFill,
     }
 
+    let mut seen_fill_ids: BTreeSet<&str> = BTreeSet::new();
     let mut ordered: Vec<TimedFill<'_>> = fills
         .iter()
         .filter_map(|f| {
-            let ts = parse_utc_timestamp(&f.executed_at_utc)?;
+            let cid = f.client_fill_id.trim();
+            if !cid.is_empty() && !seen_fill_ids.insert(cid) {
+                return None;
+            }
+            let (ts, date_only) = parse_utc_timestamp_with_kind(&f.executed_at_utc)?;
+            let date_et = date_only.unwrap_or_else(|| ts.with_timezone(&New_York).date_naive());
+            if let Some(cutoff) = max_date_et {
+                if date_et > cutoff {
+                    return None;
+                }
+            }
             if !f.quantity.is_positive() || f.fill_price.is_negative() {
                 return None;
             }
@@ -183,6 +212,8 @@ pub fn extract_realized_loss_records_from_fills(fills: &[BrokerFill]) -> Vec<Was
                 OrderSide::Sell => 1,
             };
             Some(TimedFill {
+                date_et,
+                is_exact: date_only.is_none(),
                 ts,
                 side_rank,
                 fill: f,
@@ -191,13 +222,15 @@ pub fn extract_realized_loss_records_from_fills(fills: &[BrokerFill]) -> Vec<Was
         .collect();
 
     ordered.sort_by(|a, b| {
-        a.ts.cmp(&b.ts)
+        a.date_et
+            .cmp(&b.date_et)
+            .then_with(|| a.is_exact.cmp(&b.is_exact))
+            .then_with(|| a.ts.cmp(&b.ts))
             .then_with(|| a.side_rank.cmp(&b.side_rank))
             .then_with(|| a.fill.client_fill_id.cmp(&b.fill.client_fill_id))
     });
 
-    let mut long_lots: BTreeMap<String, VecDeque<(FixedDecimal, FixedDecimal)>> = BTreeMap::new();
-    let mut losses = Vec::new();
+    let mut state = FifoReplayState::default();
 
     for item in ordered {
         let f = item.fill;
@@ -210,28 +243,83 @@ pub fn extract_realized_loss_records_from_fills(fills: &[BrokerFill]) -> Vec<Was
         } else {
             FixedDecimal::ONE
         };
+        let fill_id = if f.client_fill_id.trim().is_empty() {
+            f.broker_order_ref.clone()
+        } else {
+            f.client_fill_id.clone()
+        };
+        let loss_ts_str = if item.is_exact {
+            item.ts.to_rfc3339()
+        } else {
+            item.date_et.format("%Y-%m-%d").to_string()
+        };
 
         match f.side {
             OrderSide::Buy => {
-                long_lots
-                    .entry(canonical.clone())
-                    .or_default()
-                    .push_back((f.quantity, f.fill_price));
-                // IRC §1091(e): capture broker-reported realized losses on closing short-sale buys.
-                if f.realized_pnl.is_negative() {
-                    losses.push(WashSaleLossRecord {
-                        symbol: canonical,
+                // First cover any open short lots FIFO (IRC §1091(e)) so short-cover buys
+                // never leak into `long_lots` and fabricate phantom losses on later sells.
+                let mut matched_any = false;
+                let mut rem = f.quantity;
+                let mut realized = FixedDecimal::ZERO;
+
+                if let Some(queue) = state.short_lots.get_mut(&canonical) {
+                    while rem.is_positive() {
+                        let Some(mut lot) = queue.pop_front() else {
+                            break;
+                        };
+                        let matched = rem.min(lot.qty);
+                        matched_any = true;
+                        if let Ok(diff) = lot.price.checked_sub(f.fill_price) {
+                            if let Ok(pnl_unit) = diff.checked_mul(matched) {
+                                if let Ok(pnl_usd) = pnl_unit.checked_mul(mult) {
+                                    realized = realized.saturating_add(pnl_usd);
+                                }
+                            }
+                        }
+                        rem = rem.checked_sub(matched).unwrap_or(FixedDecimal::ZERO);
+                        lot.qty = lot.qty.checked_sub(matched).unwrap_or(FixedDecimal::ZERO);
+                        if lot.qty.is_positive() {
+                            queue.push_front(lot);
+                        }
+                    }
+                }
+
+                let effective_pnl = if matched_any && rem.is_zero() {
+                    realized
+                } else if matched_any {
+                    if f.realized_pnl.is_negative() {
+                        f.realized_pnl.min(realized)
+                    } else {
+                        realized
+                    }
+                } else {
+                    f.realized_pnl
+                };
+                if effective_pnl.is_negative() {
+                    state.losses.push(WashSaleLossRecord {
+                        symbol: canonical.clone(),
                         underlying,
                         is_call_option: is_call,
                         is_put_option: is_put,
-                        fill_id: if f.client_fill_id.trim().is_empty() {
-                            f.broker_order_ref.clone()
-                        } else {
-                            f.client_fill_id.clone()
-                        },
-                        loss_executed_at_utc: item.ts.to_rfc3339(),
-                        realized_pnl: f.realized_pnl,
+                        fill_id,
+                        loss_executed_at_utc: loss_ts_str,
+                        realized_pnl: effective_pnl,
                     });
+                }
+
+                // Only treat remaining shares as a new long lot when the fill did not report
+                // a closing broker `realized_pnl` (otherwise a pre-window short cover would
+                // pollute `long_lots`).
+                if rem.is_positive() && f.realized_pnl.is_zero() {
+                    state
+                        .long_lots
+                        .entry(canonical)
+                        .or_default()
+                        .push_back(OpenLot {
+                            qty: rem,
+                            price: f.fill_price,
+                            acquired_date_et: item.date_et,
+                        });
                 }
             }
             OrderSide::Sell => {
@@ -239,24 +327,24 @@ pub fn extract_realized_loss_records_from_fills(fills: &[BrokerFill]) -> Vec<Was
                 let mut rem = f.quantity;
                 let mut realized = FixedDecimal::ZERO;
 
-                if let Some(queue) = long_lots.get_mut(&canonical) {
+                if let Some(queue) = state.long_lots.get_mut(&canonical) {
                     while rem.is_positive() {
-                        let Some((mut lot_qty, lot_px)) = queue.pop_front() else {
+                        let Some(mut lot) = queue.pop_front() else {
                             break;
                         };
-                        let matched = rem.min(lot_qty);
+                        let matched = rem.min(lot.qty);
                         matched_any = true;
-                        if let Ok(diff) = f.fill_price.checked_sub(lot_px) {
+                        if let Ok(diff) = f.fill_price.checked_sub(lot.price) {
                             if let Ok(pnl_unit) = diff.checked_mul(matched) {
                                 if let Ok(pnl_usd) = pnl_unit.checked_mul(mult) {
-                                    realized = realized.checked_add(pnl_usd).unwrap_or(realized);
+                                    realized = realized.saturating_add(pnl_usd);
                                 }
                             }
                         }
                         rem = rem.checked_sub(matched).unwrap_or(FixedDecimal::ZERO);
-                        lot_qty = lot_qty.checked_sub(matched).unwrap_or(FixedDecimal::ZERO);
-                        if lot_qty.is_positive() {
-                            queue.push_front((lot_qty, lot_px));
+                        lot.qty = lot.qty.checked_sub(matched).unwrap_or(FixedDecimal::ZERO);
+                        if lot.qty.is_positive() {
+                            queue.push_front(lot);
                         }
                     }
                 }
@@ -275,25 +363,166 @@ pub fn extract_realized_loss_records_from_fills(fills: &[BrokerFill]) -> Vec<Was
                     f.realized_pnl
                 };
                 if effective_pnl.is_negative() {
-                    losses.push(WashSaleLossRecord {
-                        symbol: canonical,
+                    state.losses.push(WashSaleLossRecord {
+                        symbol: canonical.clone(),
                         underlying,
                         is_call_option: is_call,
                         is_put_option: is_put,
-                        fill_id: if f.client_fill_id.trim().is_empty() {
-                            f.broker_order_ref.clone()
-                        } else {
-                            f.client_fill_id.clone()
-                        },
-                        loss_executed_at_utc: item.ts.to_rfc3339(),
+                        fill_id,
+                        loss_executed_at_utc: loss_ts_str,
                         realized_pnl: effective_pnl,
                     });
+                }
+
+                // Track remaining shares as an open short lot only when broker `realized_pnl`
+                // is zero (an explicit non-zero `realized_pnl` signals a pre-window long close).
+                if rem.is_positive() && f.realized_pnl.is_zero() {
+                    state
+                        .short_lots
+                        .entry(canonical)
+                        .or_default()
+                        .push_back(OpenLot {
+                            qty: rem,
+                            price: f.fill_price,
+                            acquired_date_et: item.date_et,
+                        });
                 }
             }
         }
     }
 
-    losses
+    state
+}
+
+fn symbols_substantially_identical(
+    a_sym: &str,
+    a_asset_type: Option<AssetType>,
+    a_underlying_override: Option<&str>,
+    a_call_override: Option<bool>,
+    a_put_override: Option<bool>,
+    b_sym: &str,
+    b_asset_type: Option<AssetType>,
+) -> bool {
+    if symbols_equal(a_sym, b_sym) {
+        return true;
+    }
+    let (_, a_und_parsed, a_call_parsed, a_put_parsed) = classify_symbol(a_sym, a_asset_type);
+    let a_und = a_underlying_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(canonicalize_occ_underlying_root)
+        .unwrap_or(a_und_parsed);
+    let a_call = a_call_override.unwrap_or(a_call_parsed);
+    let a_put = a_put_override.unwrap_or(a_put_parsed);
+    let a_is_equity = a_asset_type != Some(AssetType::Option) && !a_call && !a_put;
+
+    let (_, b_und, b_call, b_put) = classify_symbol(b_sym, b_asset_type);
+    let b_is_equity = b_asset_type != Some(AssetType::Option) && !b_call && !b_put;
+
+    if (a_is_equity || a_call) && (b_is_equity || b_call) {
+        return same_underlying(&a_und, &b_und);
+    }
+    false
+}
+
+/// A remaining open replacement lot acquired within the preceding 30 calendar days
+/// (`[loss_date_et - 30, loss_date_et]`) under IRC §1091(a).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrecedingWashSaleLot {
+    pub symbol: String,
+    pub quantity: FixedDecimal,
+    pub acquired_date_et: NaiveDate,
+}
+
+/// Finds unconsumed replacement lots acquired in the preceding 30-day IRC §1091(a) window
+/// (`[loss_date_et - 30, loss_date_et]`) for a losing sale of `(loss_symbol, loss_asset_type)`.
+/// Pass `pending_close_qty > 0` when evaluating a proposed sale not yet present in `fills` so
+/// FIFO-closed shares are excluded before checking remaining replacement lots; pass `ZERO` when
+/// the losing sale fill is already recorded in `fills`.
+pub fn find_preceding_30d_replacement_lots(
+    fills: &[BrokerFill],
+    loss_symbol: &str,
+    loss_asset_type: AssetType,
+    loss_date_et: NaiveDate,
+    pending_close_qty: FixedDecimal,
+) -> Vec<PrecedingWashSaleLot> {
+    let mut state = replay_fills_fifo(fills, Some(loss_date_et));
+    let loss_canon = canonicalize_symbol(loss_symbol);
+    if pending_close_qty.is_positive() {
+        let mut rem = pending_close_qty;
+        if let Some(queue) = state.long_lots.get_mut(&loss_canon) {
+            while rem.is_positive() {
+                let Some(mut lot) = queue.pop_front() else {
+                    break;
+                };
+                let matched = rem.min(lot.qty);
+                rem = rem.checked_sub(matched).unwrap_or(FixedDecimal::ZERO);
+                lot.qty = lot.qty.checked_sub(matched).unwrap_or(FixedDecimal::ZERO);
+                if lot.qty.is_positive() {
+                    queue.push_front(lot);
+                }
+            }
+        }
+    }
+
+    let mut matches = Vec::new();
+    for (lot_sym, queue) in state.long_lots {
+        let lot_asset_hint = if parse_occ_option_symbol_full(&lot_sym).is_some() {
+            Some(AssetType::Option)
+        } else {
+            None
+        };
+        if !symbols_substantially_identical(
+            loss_symbol,
+            Some(loss_asset_type),
+            None,
+            None,
+            None,
+            &lot_sym,
+            lot_asset_hint,
+        ) {
+            continue;
+        }
+        for lot in queue {
+            if !lot.qty.is_positive() {
+                continue;
+            }
+            let days_before = (loss_date_et - lot.acquired_date_et).num_days();
+            if (0..=IRS_WASH_SALE_WINDOW_DAYS).contains(&days_before) {
+                matches.push(PrecedingWashSaleLot {
+                    symbol: lot_sym.clone(),
+                    quantity: lot.qty,
+                    acquired_date_et: lot.acquired_date_et,
+                });
+            }
+        }
+    }
+    matches
+}
+
+/// Returns `true` when `fills` leaves an unconsumed substantially identical replacement lot
+/// acquired within the 30 calendar days preceding `loss_date_et` (IRC §1091(a)).
+pub fn has_preceding_30d_replacement_lot(
+    fills: &[BrokerFill],
+    loss_symbol: &str,
+    loss_asset_type: AssetType,
+    loss_date_et: NaiveDate,
+) -> bool {
+    !find_preceding_30d_replacement_lots(
+        fills,
+        loss_symbol,
+        loss_asset_type,
+        loss_date_et,
+        FixedDecimal::ZERO,
+    )
+    .is_empty()
+}
+
+/// Reconstruct realized-loss closing trades from chronological [`BrokerFill`] history via separate
+/// long and short FIFO lot matching (deduplicated by `client_fill_id`, falling back to explicit
+/// negative `fill.realized_pnl` when the opening lot fell outside the fetched broker fill window).
+pub fn extract_realized_loss_records_from_fills(fills: &[BrokerFill]) -> Vec<WashSaleLossRecord> {
+    replay_fills_fifo(fills, None).losses
 }
 
 /// Reconstruct active IRS 30-day wash-sale cooldowns from live broker fill history + local ledger
@@ -307,21 +536,32 @@ pub fn reconstruct_wash_sale_cooldowns(
     combined.extend(persisted_losses.iter().cloned());
 
     type CooldownKey = (String, String, bool, bool);
+    type SortStamp = (NaiveDate, bool, DateTime<Utc>);
     let today_et = now_utc.with_timezone(&New_York).date_naive();
-    let mut latest_by_key: BTreeMap<CooldownKey, (DateTime<Utc>, WashSaleCooldown)> =
-        BTreeMap::new();
+    let mut latest_by_key: BTreeMap<CooldownKey, (SortStamp, WashSaleCooldown)> = BTreeMap::new();
 
     for ev in combined {
         if !ev.realized_pnl.is_negative() {
             continue;
         }
-        let Some(loss_dt) = parse_utc_timestamp(&ev.loss_executed_at_utc) else {
+        let Some((loss_dt, date_only)) = parse_utc_timestamp_with_kind(&ev.loss_executed_at_utc)
+        else {
             continue;
         };
-        if loss_dt > now_utc {
-            continue;
-        }
-        let sale_date_et = loss_dt.with_timezone(&New_York).date_naive();
+        let sale_date_et = match date_only {
+            Some(d) => {
+                if d > today_et {
+                    continue;
+                }
+                d
+            }
+            None => {
+                if loss_dt > now_utc {
+                    continue;
+                }
+                loss_dt.with_timezone(&New_York).date_naive()
+            }
+        };
         let days_elapsed = (today_et - sale_date_et).num_days();
         if !(0..=IRS_WASH_SALE_WINDOW_DAYS).contains(&days_elapsed) {
             continue;
@@ -330,11 +570,38 @@ pub fn reconstruct_wash_sale_cooldowns(
             .checked_add_days(Days::new((IRS_WASH_SALE_WINDOW_DAYS + 1) as u64))
             .unwrap_or(sale_date_et);
 
-        let (sym, underlying, is_call, is_put) = classify_symbol(&ev.symbol, None);
+        let (sym, parsed_underlying, parsed_call, parsed_put) = classify_symbol(&ev.symbol, None);
         if sym.is_empty() {
             continue;
         }
+        let underlying_trimmed = ev.underlying.trim();
+        let underlying = if !underlying_trimmed.is_empty() {
+            canonicalize_occ_underlying_root(underlying_trimmed)
+        } else {
+            parsed_underlying
+        };
+        let (is_call, is_put) = if ev.is_call_option || ev.is_put_option {
+            (ev.is_call_option, ev.is_put_option)
+        } else {
+            (parsed_call, parsed_put)
+        };
+        let loss_asset_type = if is_call || is_put {
+            AssetType::Option
+        } else {
+            AssetType::Equity
+        };
+        if !fills.is_empty()
+            && has_preceding_30d_replacement_lot(fills, &sym, loss_asset_type, sale_date_et)
+        {
+            tracing::warn!(
+                symbol = %sym,
+                loss_date_et = %sale_date_et,
+                realized_loss = %ev.realized_pnl,
+                "advisory IRC §1091(a): unconsumed replacement lot acquired within preceding 30 days of realized loss"
+            );
+        }
         let key = (sym.clone(), underlying.clone(), is_call, is_put);
+        let stamp: SortStamp = (sale_date_et, date_only.is_none(), loss_dt);
         let cooldown = WashSaleCooldown {
             symbol: sym,
             underlying,
@@ -346,9 +613,9 @@ pub fn reconstruct_wash_sale_cooldowns(
             realized_loss: ev.realized_pnl,
         };
         match latest_by_key.get(&key) {
-            Some((prev_dt, _)) if *prev_dt >= loss_dt => {}
+            Some((prev_stamp, _)) if *prev_stamp >= stamp => {}
             _ => {
-                latest_by_key.insert(key, (loss_dt, cooldown));
+                latest_by_key.insert(key, (stamp, cooldown));
             }
         }
     }
@@ -363,28 +630,20 @@ pub fn wash_sale_matches_order(
     order_asset_type: AssetType,
     cooldown: &WashSaleCooldown,
 ) -> bool {
-    if symbols_equal(order_symbol, &cooldown.symbol) {
-        return true;
-    }
-
-    let (_, ord_underlying, ord_is_call, ord_is_put) =
-        classify_symbol(order_symbol, Some(order_asset_type));
-    let order_is_equity = order_asset_type != AssetType::Option && !ord_is_call && !ord_is_put;
-    let loss_is_equity = !cooldown.is_call_option && !cooldown.is_put_option;
-
-    if (order_is_equity || ord_is_call) && (loss_is_equity || cooldown.is_call_option) {
-        if symbols_equal(&ord_underlying, &cooldown.underlying) {
-            return true;
-        }
-        // Handle compact OCC share-class roots like `BRKB` vs `BRK-B`
-        let compact_ord = ord_underlying.replace(['-', '.'], "");
-        let compact_loss = cooldown.underlying.replace(['-', '.'], "");
-        if !compact_ord.is_empty() && compact_ord.eq_ignore_ascii_case(&compact_loss) {
-            return true;
-        }
-    }
-
-    false
+    let cd_asset_hint = if cooldown.is_call_option || cooldown.is_put_option {
+        Some(AssetType::Option)
+    } else {
+        Some(AssetType::Equity)
+    };
+    symbols_substantially_identical(
+        &cooldown.symbol,
+        cd_asset_hint,
+        Some(&cooldown.underlying),
+        Some(cooldown.is_call_option),
+        Some(cooldown.is_put_option),
+        order_symbol,
+        Some(order_asset_type),
+    )
 }
 
 /// Always-ON opposite-side wash-trade cross guard.

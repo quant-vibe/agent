@@ -4,14 +4,15 @@
 //! returned by `verify_and_read_sha256_manifest_dir` (zero verify-then-re-read TOCTOU).
 
 use crate::fs_safe::{is_clean_opaque_id, verify_and_read_sha256_manifest_dir};
-use anyhow::{ensure, Context, Result};
-use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, TimeZone, Utc, Weekday};
+use anyhow::{bail, ensure, Context, Result};
+use chrono::{DateTime, NaiveDate, NaiveTime, TimeZone, Utc};
 use chrono_tz::America::New_York;
 use quant_agent::benchmark::{
     BenchmarkReturnBasis, EvaluationMode, SpySession, MAX_SESSION_GAP_CALENDAR_DAYS,
     MAX_SPY_DAILY_RETURN, MIN_SPY_DAILY_RETURN,
 };
 use quant_agent::config::DEFAULT_BENCHMARK_SYMBOL;
+use quant_agent::permission::{is_xnys_trading_day, xnys_early_close_time_et};
 use quant_agent::risk::is_valid_symbol_charset;
 use quant_agent::symbols::canonicalize_symbol;
 use quant_agent::wire::GroundTruthPackProto;
@@ -76,6 +77,8 @@ pub struct DatasetManifest {
     #[serde(default = "default_cutoff_et")]
     pub as_of_cutoff_et: String,
     pub universe: Vec<String>,
+    #[serde(default)]
+    pub inverse_etfs: Vec<String>,
     pub anchor_session: String,
     pub sessions: Vec<String>,
 }
@@ -201,8 +204,8 @@ pub fn parse_strict_date(raw: &str, label: &str) -> Result<NaiveDate> {
 pub fn parse_weekday_date(raw: &str, label: &str) -> Result<NaiveDate> {
     let d = parse_strict_date(raw, label)?;
     ensure!(
-        !matches!(d.weekday(), Weekday::Sat | Weekday::Sun),
-        "{label} must be a weekday trading session (got weekend `{d}`)"
+        is_xnys_trading_day(d),
+        "{label} must be an XNYS trading session (got weekend or holiday `{d}`)"
     );
     Ok(d)
 }
@@ -222,6 +225,18 @@ pub fn session_cutoff_utc(session: NaiveDate, cutoff_et: NaiveTime) -> Result<Da
         .earliest()
         .with_context(|| format!("failed resolving ET cutoff for {session} {cutoff_et}"))?;
     Ok(local.with_timezone(&Utc))
+}
+
+pub fn session_close_utc(session: NaiveDate) -> Result<DateTime<Utc>> {
+    let close_et = xnys_early_close_time_et(session)
+        .unwrap_or_else(|| NaiveTime::from_hms_opt(16, 0, 0).expect("valid close time"));
+    session_cutoff_utc(session, close_et)
+}
+
+pub fn snapshot_is_at_or_after_close(snap: &SessionSnapshot, session: NaiveDate) -> Result<bool> {
+    let snap_utc = parse_rfc3339_utc(&snap.as_of_utc, "snapshot.as_of_utc")?;
+    let close_utc = session_close_utc(session)?;
+    Ok(snap_utc >= close_utc)
 }
 
 impl DatasetPack {
@@ -505,6 +520,26 @@ fn validate_manifest(m: &DatasetManifest) -> Result<()> {
         }
         prev_sym = Some(sym.as_str());
     }
+    let universe_set: BTreeSet<&str> = m.universe.iter().map(String::as_str).collect();
+    let mut prev_inv: Option<&str> = None;
+    for sym in &m.inverse_etfs {
+        let canon = canonicalize_symbol(sym);
+        ensure!(
+            canon == *sym && is_valid_symbol_charset(&canon),
+            "manifest.inverse_etfs symbol `{sym}` must be canonical uppercase ticker"
+        );
+        ensure!(
+            universe_set.contains(sym.as_str()),
+            "manifest.inverse_etfs symbol `{sym}` must appear in manifest.universe"
+        );
+        if let Some(p) = prev_inv {
+            ensure!(
+                sym.as_str() > p,
+                "manifest.inverse_etfs must be strictly sorted and deduplicated (`{sym}` after `{p}`)"
+            );
+        }
+        prev_inv = Some(sym.as_str());
+    }
     ensure!(
         !m.sessions.is_empty(),
         "manifest.sessions must contain at least one trading session"
@@ -733,6 +768,75 @@ fn validate_snapshot_causality(
     Ok(())
 }
 
+fn is_timestamp_key(lower: &str) -> bool {
+    lower != "expires_at_utc"
+        && (lower.ends_with("_at_utc")
+            || matches!(
+                lower,
+                "as_of_utc"
+                    | "timestamp_utc"
+                    | "published_at"
+                    | "available_at"
+                    | "decided_at"
+                    | "updated_at"
+                    | "created_at"
+                    | "timestamp"
+                    | "event_time"
+                    | "ts"
+                    | "datetime"
+            ))
+}
+
+fn parse_epoch_i64_utc(raw: i64, label: &str) -> Result<DateTime<Utc>> {
+    // Magnitudes >= 1e11 represent epoch milliseconds (from 1973-03-03 onward);
+    // smaller magnitudes represent epoch seconds (covering through year 5138).
+    const MILLIS_THRESHOLD: i64 = 100_000_000_000;
+    let dt = if raw >= MILLIS_THRESHOLD || raw <= -MILLIS_THRESHOLD {
+        DateTime::<Utc>::from_timestamp_millis(raw)
+    } else {
+        DateTime::<Utc>::from_timestamp(raw, 0)
+    };
+    dt.with_context(|| format!("out-of-range epoch timestamp for `{label}`: {raw}"))
+}
+
+fn parse_timestamp_str_utc(raw: &str, label: &str) -> Result<DateTime<Utc>> {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let epoch: i64 = trimmed
+            .parse()
+            .with_context(|| format!("out-of-range epoch timestamp for `{label}`: `{raw}`"))?;
+        return parse_epoch_i64_utc(epoch, label);
+    }
+    parse_rfc3339_utc(raw, label)
+}
+
+fn check_numeric_timestamp(
+    key: &str,
+    lower: &str,
+    v: &Value,
+    snap_utc: DateTime<Utc>,
+) -> Result<()> {
+    let dt = if let Some(i) = v.as_i64() {
+        parse_epoch_i64_utc(i, lower)?
+    } else if let Some(u) = v.as_u64() {
+        bail!("causal violation: embedded `{key}`={u} exceeds supported epoch range");
+    } else if let Some(f) = v.as_f64() {
+        ensure!(
+            f.is_finite() && f >= (i64::MIN as f64) && f <= (i64::MAX as f64),
+            "causal violation: embedded `{key}`={f} is non-finite or out of range"
+        );
+        // Round upward so fractional seconds/millis strictly after snap_utc cannot pass.
+        parse_epoch_i64_utc(f.ceil() as i64, lower)?
+    } else {
+        return Ok(());
+    };
+    ensure!(
+        dt <= snap_utc,
+        "causal violation: embedded `{key}`=`{dt}` > snapshot `{snap_utc}`"
+    );
+    Ok(())
+}
+
 /// Recursively inspects JSON timestamp/date fields inside frozen cards/opportunities/chains so no
 /// post-cutoff timestamp or date can silently slip into a point-in-time snapshot.
 fn ensure_no_future_timestamps_in_json(
@@ -750,22 +854,26 @@ fn ensure_no_future_timestamps_in_json(
             for (k, v) in map {
                 let lower = k.to_ascii_lowercase();
                 if let Some(s) = v.as_str() {
-                    if lower != "expires_at_utc"
-                        && (lower.ends_with("_at_utc")
-                            || matches!(
-                                lower.as_str(),
-                                "as_of_utc"
-                                    | "timestamp_utc"
-                                    | "published_at"
-                                    | "available_at"
-                                    | "decided_at"
-                            ))
-                    {
-                        let dt = parse_rfc3339_utc(s, &lower)?;
+                    if is_timestamp_key(&lower) {
+                        let dt = parse_timestamp_str_utc(s, &lower)?;
                         ensure!(
                             dt <= snap_utc,
                             "causal violation: embedded `{k}`=`{dt}` > snapshot `{snap_utc}`"
                         );
+                    } else if lower == "period_end" {
+                        if s.trim().len() == 10 {
+                            let d = parse_strict_date(s, &lower)?;
+                            ensure!(
+                                d <= snap_date,
+                                "causal violation: embedded `{k}`=`{d}` > snapshot `{snap_date}`"
+                            );
+                        } else {
+                            let dt = parse_timestamp_str_utc(s, &lower)?;
+                            ensure!(
+                                dt <= snap_utc,
+                                "causal violation: embedded `{k}`=`{dt}` > snapshot `{snap_utc}`"
+                            );
+                        }
                     } else if matches!(
                         lower.as_str(),
                         "as_of_date"
@@ -781,6 +889,8 @@ fn ensure_no_future_timestamps_in_json(
                             "causal violation: embedded `{k}`=`{d}` > snapshot `{snap_date}`"
                         );
                     }
+                } else if v.is_number() && (is_timestamp_key(&lower) || lower == "period_end") {
+                    check_numeric_timestamp(k, &lower, v, snap_utc)?;
                 } else {
                     ensure_no_future_timestamps_in_json(v, snap_utc, snap_date)?;
                 }

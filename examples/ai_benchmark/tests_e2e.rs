@@ -621,10 +621,12 @@ async fn e2e_multi_trial_dispersion_and_paired_trader_evidence_bundle() {
     };
     // Divergent multi-trial runs (exact_match_rate = 0.5 < 1.0) MUST retain all trials
     // and withhold study.json/execution.json/before.json/after.json (zero Trial-1 cherry-picking).
+    let mut t2_trial1 = t2.clone();
+    t2_trial1.trial_index = 1;
     let summary = write_paired_run_artifacts(
         &out_dir,
         &pack,
-        &[t2.clone()],
+        &[t2_trial1.clone(), t2.clone()],
         &[t1.clone(), t2.clone()],
         None,
         Some(&provenance),
@@ -641,6 +643,7 @@ async fn e2e_multi_trial_dispersion_and_paired_trader_evidence_bundle() {
     let (_manifest_hash, div_files) = verify_sha256_manifest_dir(&out_dir, "run.sha256").unwrap();
     for expected_file in [
         "summary.json",
+        "transcript-before-trial-1.json",
         "transcript-before-trial-2.json",
         "transcript-after-trial-1.json",
         "transcript-after-trial-2.json",
@@ -652,15 +655,52 @@ async fn e2e_multi_trial_dispersion_and_paired_trader_evidence_bundle() {
     assert!(!div_files.contains_key("before.json"));
     assert!(!div_files.contains_key("after.json"));
 
-    // Agreeing multi-trial runs (exact_match_rate == 1.0) emit the full trader_evidence bundle!
+    // Single-trial before arm (or after arm) MUST withhold the trader_evidence bundle (trials >= 2 required).
     let mut t1_copy = t1.clone();
     t1_copy.trial_index = 2;
+    for (label, b_arm, a_arm) in [
+        ("single-before", vec![t2.clone()], vec![t1.clone(), t1_copy.clone()]),
+        ("single-after", vec![t2_trial1.clone(), t2.clone()], vec![t1.clone()]),
+        ("single-both", vec![t2_trial1.clone()], vec![t1.clone()]),
+    ] {
+        let single_dir = out_parent.path().join(label);
+        let single = write_paired_run_artifacts(
+            &single_dir,
+            &pack,
+            &b_arm,
+            &a_arm,
+            None,
+            Some(&provenance),
+        )
+        .unwrap();
+        assert!(!single.trader_evidence_bundle_emitted, "{label} must not emit bundle");
+        assert!(single.caveat.contains("trials >= 2"), "{label} caveat: {}", single.caveat);
+        assert!(!single_dir.join("study.json").exists());
+        assert!(!single_dir.join("execution.json").exists());
+    }
+
+    // Divergent single-arm run retains all transcripts but withholds canonical benchmark-input.json / trace.json.
+    let div_arm_dir = out_parent.path().join("single-arm-div");
+    let div_arm = crate::artifacts::write_arm_run_artifacts(
+        &div_arm_dir,
+        &pack,
+        &[t1.clone(), t2.clone()],
+        None,
+    )
+    .unwrap();
+    assert!(div_arm.caveat.contains("decision_trace_exact_match_rate"));
+    assert!(!div_arm_dir.join("benchmark-input.json").exists());
+    assert!(!div_arm_dir.join("trace.json").exists());
+    assert!(div_arm_dir.join("transcript-trial-1.json").is_file());
+    assert!(div_arm_dir.join("transcript-trial-2.json").is_file());
+
+    // Agreeing multi-trial runs (>= 2 trials per arm, exact_match_rate == 1.0) emit the full trader_evidence bundle!
     let agreed_dir = out_parent.path().join("paired-run-agreed");
     let agreed = write_paired_run_artifacts(
         &agreed_dir,
         &pack,
-        &[t2.clone()],
-        &[t1.clone(), t1_copy],
+        &[t2_trial1.clone(), t2.clone()],
+        &[t1.clone(), t1_copy.clone()],
         None,
         Some(&provenance),
     )
@@ -675,6 +715,7 @@ async fn e2e_multi_trial_dispersion_and_paired_trader_evidence_bundle() {
         "study.json",
         "execution.json",
         "summary.json",
+        "transcript-before-trial-1.json",
         "transcript-before-trial-2.json",
         "transcript-after-trial-1.json",
         "transcript-after-trial-2.json",
@@ -698,8 +739,8 @@ async fn e2e_multi_trial_dispersion_and_paired_trader_evidence_bundle() {
     assert!(write_paired_run_artifacts(
         &agreed_dir,
         &pack,
-        &[t2.clone()],
-        &[t1.clone()],
+        &[t2_trial1, t2],
+        &[t1, t1_copy],
         None,
         Some(&provenance),
     )
@@ -774,4 +815,132 @@ async fn e2e_short_term_spread_payoff_veto() {
         "TACTICAL_NET_PAYOFF"
     );
     srv_payoff.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_paired_study_populates_news_and_vetoes_with_incumbent_bp() {
+    let dir = TempDir::new().unwrap();
+    write_real_frozen_dataset(dir.path(), false);
+    let pack = Arc::new(DatasetPack::load(dir.path()).unwrap());
+    let tpl = resolve_template("system-short-term-alpha").unwrap();
+
+    // Incumbent buys 100 AAPL on decision_session 2026-01-06 (inside session_dates),
+    // fills at 2026-01-07 open = $104, closes at $108 (+$400 gross - 10bps*$10,400=$10.40 = $389.60 = 38.96 bp).
+    // Candidate queries quantvibe_get_ground_truth("AAPL") on 2026-01-06 (observing `news-2026-01-06-future`)
+    // and submits a tight-target AAPL order rejected by TACTICAL_NET_PAYOFF, plus an unqueried MSFT order
+    // (not taken by incumbent -> 0.0 bp).
+    let srv = LoopbackOpenAiServer::start(
+        "canary-attr",
+        Arc::new(|req, _idx| {
+            let messages = req["messages"].as_array().unwrap();
+            let user_msg: Value =
+                serde_json::from_str(messages[1]["content"].as_str().unwrap()).unwrap();
+            let as_of = user_msg["as_of_session"].as_str().unwrap();
+            let is_after = req["seed"] == json!(200);
+            if as_of != "2026-01-06" {
+                return chat_final_json_reply(hold_decision());
+            }
+            let has_tool = messages.iter().any(|m| m["role"] == "tool");
+            if !has_tool {
+                let tool_name = if is_after {
+                    "quantvibe_get_ground_truth"
+                } else {
+                    "quantvibe_get_quotes"
+                };
+                let args = if is_after {
+                    "{\"symbol\":\"AAPL\"}"
+                } else {
+                    "{\"symbols\":[\"AAPL\"]}"
+                };
+                return chat_tool_calls_reply(json!([{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": { "name": tool_name, "arguments": args }
+                }]));
+            }
+            if is_after {
+                chat_final_json_reply(json!({
+                    "orders": [
+                        {
+                            "symbol": "AAPL", "asset_type": "EQUITY", "side": "BUY",
+                            "order_type": "LIMIT", "order_class": "bracket", "time_in_force": "gtc",
+                            "quantity": "100", "limit_price": "104.00", "stop_loss_price": "103.80", "take_profit_price": "104.31"
+                        },
+                        {
+                            "symbol": "MSFT", "asset_type": "EQUITY", "side": "BUY",
+                            "order_type": "LIMIT", "order_class": "bracket", "time_in_force": "gtc",
+                            "quantity": "5", "limit_price": "402.00", "stop_loss_price": "390.00", "take_profit_price": "430.00"
+                        }
+                    ],
+                    "cited_metrics": { "AAPL.spot_price": 104.0 },
+                    "reviewed_investments": [],
+                    "thinking_process": ["Candidate vetoed orders after observing ground truth news."]
+                }))
+            } else {
+                chat_final_json_reply(json!({
+                    "orders": [{
+                        "symbol": "AAPL", "asset_type": "EQUITY", "side": "BUY",
+                        "order_type": "LIMIT", "order_class": "bracket", "time_in_force": "gtc",
+                        "quantity": "100", "limit_price": "104.50", "stop_loss_price": "98.00", "take_profit_price": "120.00"
+                    }],
+                    "cited_metrics": { "AAPL.spot_price": 104.0 },
+                    "reviewed_investments": [],
+                    "thinking_process": ["Incumbent enters AAPL."]
+                }))
+            }
+        }),
+    )
+    .await;
+
+    let before_cfg = AiClientConfig {
+        base_url: srv.base_url.clone(),
+        model: "gpt-4.1-mini".to_owned(),
+        api_key: "canary-attr".to_owned(),
+        temperature: Some(0.0),
+        seed: Some(100),
+        max_tool_rounds: 4,
+        timeout_secs: 30,
+    };
+    let mut after_cfg = before_cfg.clone();
+    after_cfg.seed = Some(200);
+    let (client, ep) = build_hardened_openai_client(&before_cfg).await.unwrap();
+    let b1 = run_arm_trial(&client, &ep, &before_cfg, Arc::clone(&pack), Mandate::ShortTerm, &tpl, 100_000.0, 1).await.unwrap();
+    let mut b2 = b1.clone();
+    b2.trial_index = 2;
+    let a1 = run_arm_trial(&client, &ep, &after_cfg, Arc::clone(&pack), Mandate::ShortTerm, &tpl, 100_000.0, 1).await.unwrap();
+    let mut a2 = a1.clone();
+    a2.trial_index = 2;
+    srv.shutdown().await;
+
+    let out_parent = TempDir::new().unwrap();
+    let out_dir = out_parent.path().join("paired-attr");
+    let provenance = PairedProvenanceMeta {
+        before_source: "1".repeat(64),
+        after_source: "2".repeat(64),
+        attempted_variants: 1,
+        run_id: "run-attr-1".to_owned(),
+        verifier_id: "verifier-1".to_owned(),
+        workspace_id: "ws-1".to_owned(),
+        toolchain: "quantvibe-agent/0.1.0".to_owned(),
+        command: "ai_benchmark run-paired --desk short-term-alpha".to_owned(),
+    };
+    let summary = write_paired_run_artifacts(&out_dir, &pack, &[b1, b2], &[a1, a2], None, Some(&provenance)).unwrap();
+    assert!(summary.trader_evidence_bundle_emitted);
+
+    let study: Value = serde_json::from_slice(&fs::read(out_dir.join("study.json")).unwrap()).unwrap();
+    let news = study["news"].as_array().unwrap();
+    assert_eq!(news.len(), 1);
+    assert_eq!(news[0]["source_ref"], json!("news-2026-01-06-future"));
+    assert_eq!(news[0]["rule"], json!("mcp_ground_truth:AAPL"));
+    assert!(news[0].as_object().unwrap().len() == 4);
+
+    let vetoes = study["vetoes"].as_array().unwrap();
+    assert_eq!(vetoes.len(), 2);
+    let aapl_veto = vetoes.iter().find(|v| v["observation_id"].as_str().unwrap().contains("aapl")).unwrap();
+    assert_eq!(aapl_veto["decision_session"], json!("2026-01-06"));
+    assert_eq!(aapl_veto["exit_session"], json!("2026-01-07"));
+    // (108 - 104) * 100 - 10.40 = 389.60 USD on 100,000 USD = 38.96 bp.
+    assert!((aapl_veto["incumbent_net_bp"].as_f64().unwrap() - 38.96).abs() < 1e-9);
+    let msft_veto = vetoes.iter().find(|v| v["observation_id"].as_str().unwrap().contains("msft")).unwrap();
+    assert_eq!(msft_veto["incumbent_net_bp"].as_f64().unwrap(), 0.0);
 }

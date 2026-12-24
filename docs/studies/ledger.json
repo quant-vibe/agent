@@ -206,5 +206,57 @@
     "news_to_rule": "Observe supplier and customer reports using the same issuer universe and decision rules.",
     "trap_and_tradeoff": "The added round trips can delay the last names. Direct news polling and final risk checks remain independent.",
     "regression": "news_review::relationships::tests::ownership_batches_preserve_coverage_without_querying_disabled_scopes"
+  },
+  {
+    "id": "tactical-009",
+    "mandate": "short_term",
+    "before_source": "698382d30c264c6d6ef5a342f206ff9a0297f78f531d468622f76e31a6a88f01",
+    "after_source": "20889325b11c1debc614039cd62a2fd28951f45fa53f1085e207745d738899ef",
+    "theory": "Routine commentary and unaffordable option contracts add review churn without actionable edge.",
+    "algorithm": "Gate news wakes by configurable score, market-cap tier, and broad-ETF thresholds; filter hydrated option chains against per-order capital and notional budgets.",
+    "before": "News wakes used fixed thresholds regardless of broad-ETF status and option hydration could fill prompt slots with unaffordable contracts.",
+    "after": "Configurable thresholds filter routine headlines while preserving catalyst recall in replay tests. Unproven / research only; no economic improvement has been established.",
+    "news_to_rule": "Observed high-frequency paper news wakes and small-account option rejections motivated configurable thresholds.",
+    "trap_and_tradeoff": "Stricter score or market-cap gates can skip early developing catalysts, and budget filtering can miss contracts if account buying power changes intra-cycle.",
+    "regression": "news_review::tests::replay_news_traffic_proves_churn_reduction_with_100pct_catalyst_recall"
+  },
+  {
+    "id": "ownership-009",
+    "mandate": "long_term",
+    "before_source": "698382d30c264c6d6ef5a342f206ff9a0297f78f531d468622f76e31a6a88f01",
+    "after_source": "20889325b11c1debc614039cd62a2fd28951f45fa53f1085e207745d738899ef",
+    "theory": "Bounded option curation and configurable news thresholds should preserve grounding and ownership discipline.",
+    "algorithm": "Apply the same configurable news-review gates and budget-aware option filtering while keeping long-term mandate exclusions and grounding checks independent.",
+    "before": "Small accounts could receive unaffordable option contracts in hydrated chains without budget-aware selection.",
+    "after": "Budget-aware curation surfaces executable contracts within account limits while keeping full grounding metadata in the regression case. Unproven / research only; no paired performance evidence is available.",
+    "news_to_rule": "Configurable thresholds govern early wakes without altering ownership valuation or desk-card vetoes.",
+    "trap_and_tradeoff": "Budget filtering relies on point-in-time quote and buying-power snapshots, and higher news thresholds can delay secondary thesis reviews.",
+    "regression": "engine::tests::affordable_option_curation_surfaces_executable_contracts_for_small_accounts_without_grounding_loss"
+  },
+  {
+    "id": "tactical-010",
+    "mandate": "short_term",
+    "before_source": "20889325b11c1debc614039cd62a2fd28951f45fa53f1085e207745d738899ef",
+    "after_source": "a1e5856b7f60e109feb449e7621145b4dfef3a446a7a223ff93525c2e229419d",
+    "theory": "Fail-closed risk accounting, strict exit ownership, and fresh two-sided quotes prevent duplicate exits, over-leverage, and stale fills.",
+    "algorithm": "Deduct resting same-side exits and short collateral in Stage A/B, isolate agent exit_ag_ orders from gateway exit_tp_/exit_sl_, enforce Cedar and write-ahead state durability, and validate post-RPC quote freshness with bounded skew.",
+    "before": "Stale or future-skewed quotes, contingent bracket legs, unowned exit prefixes, and missing regime snapshots could miscompute buying power, block exits, or bypass fail-closed gates.",
+    "after": "Crossed or stale quotes, excessive future skew, and unbacked short/regime states fail closed while bounded RPC skew and agent exit_ag_ protection pass in regressions. Unproven / research only; no economic improvement has been established.",
+    "news_to_rule": "A cross-repository security and correctness audit motivated these runtime, risk, and quote-freshness controls; news catalyst selection remains unchanged.",
+    "trap_and_tradeoff": "Fail-closed clock, quote, and regime checks can stand pat during transient feed delays or broker skew exceeding five seconds, potentially missing valid entries.",
+    "regression": "engine::tests::quote_freshness_backfill_crossed_and_future_skew_guards"
+  },
+  {
+    "id": "ownership-010",
+    "mandate": "long_term",
+    "before_source": "20889325b11c1debc614039cd62a2fd28951f45fa53f1085e207745d738899ef",
+    "after_source": "a1e5856b7f60e109feb449e7621145b4dfef3a446a7a223ff93525c2e229419d",
+    "theory": "Long-term ownership entries must fail closed on stale value cards, missing margin of safety, disallowed shorting, or ungrounded metrics across both paper and live runs.",
+    "algorithm": "Enforce 120-day value-card freshness, block long-term short entries and expanded adverse verdicts, require positive margin of safety and multi-quarter option expiry in paper and live modes, and harden Dexter grounding and state durability.",
+    "before": "Paper long-term entries could bypass margin-of-safety or expiry vetoes, CORE labels could skip margin checks, stale cards had no age cap, and missing regime snapshots did not fail closed.",
+    "after": "Adverse verdicts, stale cards, short entries, and missing positive margin of safety are vetoed consistently across paper and live checks in regressions. Unproven / research only; no paired performance evidence is available.",
+    "news_to_rule": "Cross-repository audit findings motivated uniform paper and live mandate enforcement; issuer disclosure rules are unchanged.",
+    "trap_and_tradeoff": "Enforcing card freshness and strict margin-of-safety gates can block timely buys when desk cards are delayed or during sharp market dislocations.",
+    "regression": "mandate::audit_tests::mandate_project_and_entry_veto_hardening"
   }
 ]

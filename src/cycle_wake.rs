@@ -15,6 +15,13 @@ pub(crate) fn enabled(cfg: &AgentConfig, store: &UiOverridesStore, revision: &st
     Watcher::enabled(store, revision) && !is_kill_switch_active(cfg)
 }
 
+pub(crate) enum WaitOutcome {
+    Shutdown,
+    ConfigChanged,
+    Ready(Events),
+}
+
+#[cfg(test)]
 pub(crate) async fn wait(
     schedule: Duration,
     manual: &Notify,
@@ -22,16 +29,52 @@ pub(crate) async fn wait(
     news: impl Future<Output = Vec<Headline>>,
     prices: impl Future<Output = Vec<Hit>>,
 ) -> Option<Events> {
+    let never_priority = Notify::new();
+    let never_config = Notify::new();
+    match wait_with_config_notify(
+        schedule,
+        manual,
+        &never_priority,
+        &never_config,
+        shutdown,
+        news,
+        prices,
+    )
+    .await
+    {
+        WaitOutcome::Ready(events) => Some(events),
+        WaitOutcome::Shutdown | WaitOutcome::ConfigChanged => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn wait_with_config_notify(
+    schedule: Duration,
+    manual: &Notify,
+    priority: &Notify,
+    config_changed: &Notify,
+    shutdown: &mut watch::Receiver<bool>,
+    news: impl Future<Output = Vec<Headline>>,
+    prices: impl Future<Output = Vec<Hit>>,
+) -> WaitOutcome {
     if *shutdown.borrow() {
-        return None;
+        return WaitOutcome::Shutdown;
     }
     tokio::select! {
         biased;
-        _ = shutdown.changed() => None,
-        _ = manual.notified() => Some(Events { wake:Wake::Manual, ..Default::default() }),
-        hits = prices => Some(Events { wake:Wake::Price, prices:hits, ..Default::default() }),
-        items = news => Some(Events { wake:Wake::News, news_review:items, ..Default::default() }),
-        _ = tokio::time::sleep(schedule) => Some(Events { wake:Wake::Timer, ..Default::default() }),
+        res = shutdown.changed() => {
+            if res.is_err() || *shutdown.borrow() {
+                WaitOutcome::Shutdown
+            } else {
+                WaitOutcome::ConfigChanged
+            }
+        }
+        _ = config_changed.notified() => WaitOutcome::ConfigChanged,
+        _ = manual.notified() => WaitOutcome::Ready(Events { wake: Wake::Manual, ..Default::default() }),
+        _ = priority.notified() => WaitOutcome::Ready(Events { wake: Wake::Manual, ..Default::default() }),
+        hits = prices => WaitOutcome::Ready(Events { wake: Wake::Price, prices: hits, ..Default::default() }),
+        items = news => WaitOutcome::Ready(Events { wake: Wake::News, news_review: items, ..Default::default() }),
+        _ = tokio::time::sleep(schedule) => WaitOutcome::Ready(Events { wake: Wake::Timer, ..Default::default() }),
     }
 }
 
@@ -110,5 +153,39 @@ mod tests {
         assert!(enabled(&cfg, &store, &store.load().unwrap().updated_at_utc));
         std::fs::write(store.path(), b"{").unwrap();
         assert!(!enabled(&cfg, &store, ""));
+    }
+
+    #[tokio::test]
+    async fn wait_with_config_notify_handles_config_change_and_dropped_shutdown_sender() {
+        let manual = Notify::new();
+        let priority = Notify::new();
+        let config_changed = Notify::new();
+        let (tx, mut rx) = watch::channel(false);
+
+        config_changed.notify_one();
+        let outcome = wait_with_config_notify(
+            Duration::from_secs(30),
+            &manual,
+            &priority,
+            &config_changed,
+            &mut rx,
+            std::future::pending(),
+            std::future::pending(),
+        )
+        .await;
+        assert!(matches!(outcome, WaitOutcome::ConfigChanged));
+
+        drop(tx);
+        let outcome = wait_with_config_notify(
+            Duration::from_secs(30),
+            &manual,
+            &priority,
+            &config_changed,
+            &mut rx,
+            std::future::pending(),
+            std::future::pending(),
+        )
+        .await;
+        assert!(matches!(outcome, WaitOutcome::Shutdown));
     }
 }

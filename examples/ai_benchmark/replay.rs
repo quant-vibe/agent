@@ -132,6 +132,15 @@ pub fn replay_arm_transcript(
         template.version,
         template.content_sha256
     );
+    if let Some(tpl_mandate) = Mandate::from_slug(&template.slug) {
+        ensure!(
+            transcript.mandate == tpl_mandate,
+            "transcript mandate `{}` does not match template `{}` mandate `{}`",
+            transcript.mandate.canonical_slug(),
+            template.slug,
+            tpl_mandate.canonical_slug()
+        );
+    }
     ensure!(
         (transcript.one_side_friction_bps - dataset.manifest.cost_schedule.total_one_side_bps())
             .abs()

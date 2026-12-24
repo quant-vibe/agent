@@ -11,7 +11,7 @@
 
 use crate::config::{AgentConfig, ExecutionEnv};
 use crate::decimal::{FixedDecimal, NANOS_PER_UNIT};
-use crate::risk::{AssetType, OrderIntent};
+use crate::risk::{AssetType, OrderIntent, PositionIntentKind};
 use crate::symbols::canonicalize_symbol;
 use omni_policy::packs::agent::{
     AgentActionContext, AgentPolicyEngine, AgentPrincipal, AgentTool, AgentWorkspace,
@@ -170,6 +170,92 @@ pub fn authorize_upload_egress(
     }
 }
 
+fn resolve_max_order_notional_usd(
+    config: &AgentConfig,
+    is_live: bool,
+) -> Result<Option<f64>, String> {
+    let mut resolved = config.risk_overrides.max_order_notional_usd;
+    if resolved.is_none() {
+        let tpl = if let Some(ref path) = config.strategy_file {
+            let raw = std::fs::read_to_string(path).map_err(|e| {
+                format!("failed to read strategy_file `{path}` for notional cap resolution: {e}")
+            })?;
+            Some(crate::templates::parse_template_markdown(&raw).map_err(|e| {
+                format!("failed to parse strategy_file `{path}` for notional cap resolution: {e}")
+            })?)
+        } else {
+            crate::templates::get_bundled_template(&config.normalized_template_slug())
+        };
+        if let Some(tpl) = tpl {
+            let rp = crate::risk::RiskPolicy::from_template_and_overrides_with_env(
+                &tpl.risk_profile,
+                &config.risk_overrides,
+                is_live,
+            )
+            .map_err(|e| format!("failed to resolve template risk policy for notional cap: {e}"))?;
+            resolved = rp.max_order_notional_usd.map(|d| d.to_f64());
+        }
+    }
+    if let Some(daily) = config.risk_overrides.max_daily_gross_notional_usd {
+        if daily.is_finite() && daily > 0.0 {
+            resolved = Some(match resolved {
+                Some(cur) if cur.is_finite() && cur > 0.0 => cur.min(daily),
+                Some(cur) => cur,
+                None => daily,
+            });
+        } else {
+            resolved = Some(0.0);
+        }
+    }
+    Ok(resolved)
+}
+
+fn compute_order_notional_cents(
+    order: &OrderIntent,
+    price: Option<FixedDecimal>,
+    fail_closed_when_missing: bool,
+) -> i64 {
+    let multiplier: i128 = match order.asset_type {
+        AssetType::Option => 100,
+        _ => 1,
+    };
+    match price {
+        Some(p) if p.scaled_nanos() > 0 && order.quantity.scaled_nanos() > 0 => {
+            let num = order
+                .quantity
+                .scaled_nanos()
+                .saturating_mul(p.scaled_nanos())
+                .saturating_mul(multiplier)
+                .saturating_mul(CENTS_PER_UNIT);
+            let denom = NANOS_PER_UNIT.saturating_mul(NANOS_PER_UNIT);
+            i64::try_from(num.saturating_add(denom - 1) / denom).unwrap_or(i64::MAX)
+        }
+        _ if order.quantity.scaled_nanos() > 0 => {
+            if fail_closed_when_missing {
+                i64::MAX
+            } else {
+                1
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn compute_order_qty_micros(order: &OrderIntent) -> i64 {
+    if order.quantity.scaled_nanos() > 0 {
+        i64::try_from(
+            order
+                .quantity
+                .scaled_nanos()
+                .saturating_add(NANOS_PER_MICRO - 1)
+                / NANOS_PER_MICRO,
+        )
+        .unwrap_or(i64::MAX)
+    } else {
+        0
+    }
+}
+
 /// Authorizes a broker order submission immediately prior to `broker.submit_order()` via
 /// `omni-policy` `TradingPolicyEngine` (fail-closed kill switch, paper fence, notional/qty caps,
 /// configured-symbol allowlist, and optional human approval threshold).
@@ -199,34 +285,19 @@ pub fn authorize_broker_order(
             .unwrap_or(false);
     let live_enabled = is_live && !paper_only && live_confirmed;
 
-    let price = order.limit_price.or(spot);
-    let multiplier: i128 = match order.asset_type {
-        AssetType::Option => 100,
-        _ => 1,
+    let resolved_cap_usd = if risk_reducing {
+        None
+    } else {
+        resolve_max_order_notional_usd(config, is_live)
+            .map_err(|e| format!("order denied by omni-policy ({e})"))?
     };
-    let notional_cents = match price {
-        Some(p) if p.scaled_nanos() > 0 && order.quantity.scaled_nanos() > 0 => {
-            let num = order
-                .quantity
-                .scaled_nanos()
-                .saturating_mul(p.scaled_nanos())
-                .saturating_mul(multiplier)
-                .saturating_mul(CENTS_PER_UNIT);
-            let denom = NANOS_PER_UNIT.saturating_mul(NANOS_PER_UNIT);
-            i64::try_from(num.saturating_add(denom - 1) / denom).unwrap_or(i64::MAX)
-        }
-        _ if order.quantity.scaled_nanos() > 0 => {
-            if !risk_reducing && config.risk_overrides.max_order_notional_usd.is_some() {
-                i64::MAX
-            } else {
-                1
-            }
-        }
-        _ => 0,
-    };
+
+    let price = order.limit_price.or(order.stop_price).or(spot);
+    let notional_cents =
+        compute_order_notional_cents(order, price, !risk_reducing && resolved_cap_usd.is_some());
     let max_notional_cents = if risk_reducing {
         i64::MAX
-    } else if let Some(cap) = config.risk_overrides.max_order_notional_usd {
+    } else if let Some(cap) = resolved_cap_usd {
         if cap.is_finite() && cap > 0.0 {
             (cap * 100.0).floor() as i64
         } else {
@@ -235,27 +306,27 @@ pub fn authorize_broker_order(
     } else {
         i64::MAX
     };
-    let qty_micros = if order.quantity.scaled_nanos() > 0 {
-        i64::try_from(
-            order
-                .quantity
-                .scaled_nanos()
-                .saturating_add(NANOS_PER_MICRO - 1)
-                / NANOS_PER_MICRO,
-        )
-        .unwrap_or(i64::MAX)
-    } else {
-        0
-    };
+    let qty_micros = compute_order_qty_micros(order);
 
     let sym = canonicalize_symbol(&order.symbol);
     let mut account = TradingAccount::new(account_id, DEFAULT_TENANT)
         .map_err(|e| format!("invalid trading account: {e}"))?
         .with_live_mode(is_live, live_enabled, paper_only)
         .with_risk_caps(max_notional_cents, i64::MAX, i64::MAX, i64::MAX);
-    if !risk_reducing && config.manage_only_configured_symbols && !config.symbols.is_empty() {
-        account =
-            account.with_allowed_symbols(config.symbols.iter().map(|s| canonicalize_symbol(s)));
+    if !risk_reducing && config.manage_only_configured_symbols {
+        let allowed: Vec<String> = config
+            .symbols
+            .iter()
+            .map(|s| canonicalize_symbol(s))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if allowed.is_empty() {
+            return Err(
+                "order denied by omni-policy (omni_policy_builtin_trading_symbol_allowlist: manage_only_configured_symbols=true with empty symbols)"
+                    .to_string(),
+            );
+        }
+        account = account.with_allowed_symbols(allowed);
     }
     let strategy = TradingStrategy::new(non_empty_or(&config.template_slug, "default"), account_id)
         .map_err(|e| format!("invalid strategy: {e}"))?
@@ -302,6 +373,95 @@ pub fn authorize_broker_order(
     } else {
         Err(format!(
             "order denied by omni-policy ({})",
+            format_denial(&decision)
+        ))
+    }
+}
+
+/// Authorizes a protective exit order submission (TP/SL/OCO) fail-closed via `omni-policy`
+/// `TradingPolicyEngine` for callers without a full [`AgentConfig`] (`exit_manager` /
+/// `exit_oco_upgrade`). Enforces live/paper environment parity, rejects explicit opening
+/// `position_intent`s, validates canonical symbol & identifier hygiene, and requires strictly
+/// positive quantity.
+pub fn authorize_protective_exit(
+    is_live: bool,
+    broker_is_live: bool,
+    order: &crate::risk::OrderIntent,
+    spot: Option<crate::decimal::FixedDecimal>,
+) -> Result<(), String> {
+    if is_live != broker_is_live {
+        return Err(format!(
+            "protective exit denied by omni-policy (environment mismatch: is_live={is_live}, broker_is_live={broker_is_live})"
+        ));
+    }
+    if matches!(
+        order.position_intent,
+        Some(PositionIntentKind::BuyToOpen | PositionIntentKind::SellToOpen)
+    ) {
+        return Err(format!(
+            "protective exit denied by omni-policy (opening position_intent {:?} is forbidden on protective exits)",
+            order.position_intent
+        ));
+    }
+    let engine = trading_engine()?;
+    let account_id = "protective-exit";
+    let broker_id = if broker_is_live { "live" } else { "paper" };
+    let paper_only = !is_live;
+    let live_enabled = is_live && broker_is_live;
+    let price = order.limit_price.or(order.stop_price).or(spot);
+    let notional_cents = compute_order_notional_cents(order, price, false);
+    let qty_micros = compute_order_qty_micros(order);
+
+    let sym = canonicalize_symbol(&order.symbol);
+    let account = TradingAccount::new(account_id, DEFAULT_TENANT)
+        .map_err(|e| format!("invalid trading account: {e}"))?
+        .with_live_mode(is_live, live_enabled, paper_only)
+        .with_risk_caps(i64::MAX, i64::MAX, i64::MAX, i64::MAX);
+    let strategy = TradingStrategy::new("protective-exit", account_id)
+        .map_err(|e| format!("invalid strategy: {e}"))?
+        .with_caps(i64::MAX, i64::MAX)
+        .with_live_mode(paper_only, live_enabled);
+    let broker = TradingBroker::new(broker_id, account_id)
+        .map_err(|e| format!("invalid broker: {e}"))?
+        .with_live_mode(broker_is_live, live_enabled);
+    let agent = TradingAgent::new("exit-manager", DEFAULT_TENANT, account_id)
+        .map_err(|e| format!("invalid trading agent: {e}"))?
+        .with_live_allowed(live_enabled);
+    let symbol = TradingSymbol::new(&sym).map_err(|e| format!("invalid symbol `{sym}`: {e}"))?;
+    let cedar_order = TradingOrder::new(
+        non_empty_or(&order.client_order_id, "exit-order"),
+        account_id,
+        "protective-exit",
+        broker_id,
+        &sym,
+        is_live,
+        notional_cents,
+        qty_micros,
+        0,
+    )
+    .map_err(|e| format!("invalid protective exit order: {e}"))?;
+
+    let decision = engine
+        .authorize_submit_order(
+            &agent,
+            &cedar_order,
+            &account,
+            &strategy,
+            &broker,
+            &symbol,
+            true,
+        )
+        .map_err(|e| format!("omni-policy protective exit check failed: {e}"))?;
+    if decision.is_allowed() {
+        Ok(())
+    } else if decision.require_approval {
+        Err(format!(
+            "protective exit requires human approval: {}",
+            decision.approval_reasons.join("; ")
+        ))
+    } else {
+        Err(format!(
+            "protective exit denied by omni-policy ({})",
             format_denial(&decision)
         ))
     }

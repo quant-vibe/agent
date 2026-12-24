@@ -504,9 +504,7 @@ async fn handle_doctor(args: DoctorArgs) -> Result<()> {
             bail!("doctor failed on configuration check");
         }
     };
-    if let Ok(ov) = UiOverridesStore::from_config(&cfg).load() {
-        apply_ui_overrides(&mut cfg, &ov);
-    }
+    load_and_apply_ui_overrides(&mut cfg);
 
     // 2. Adapter readiness (Zero-LLM deterministic mode passes cleanly with no OpenAI vars)
     match cfg.adapter {
@@ -791,11 +789,253 @@ async fn handle_doctor(args: DoctorArgs) -> Result<()> {
     Ok(())
 }
 
+fn load_and_apply_ui_overrides(cfg: &mut AgentConfig) {
+    let store = UiOverridesStore::from_config(cfg);
+    match store.load() {
+        Ok(ov) => apply_ui_overrides(cfg, &ov),
+        Err(err) => {
+            tracing::warn!(
+                path = %store.path().display(),
+                error = %err,
+                "failed to load ui_overrides.json; continuing with base configuration"
+            );
+        }
+    }
+}
+
+fn cycle_sleep_with_error_backoff(base: Duration, consecutive_errors: u32) -> Duration {
+    if consecutive_errors == 0 {
+        return base;
+    }
+    let shift = (consecutive_errors - 1).min(5);
+    let backoff = Duration::from_secs(10u64.saturating_mul(1u64 << shift))
+        .min(Duration::from_secs(300));
+    base.max(backoff)
+}
+
+fn background_tasks_fingerprint(
+    cfg: &AgentConfig,
+    overrides_updated_at: &str,
+    ui_active: bool,
+    secret_store: &crate::secrets::SecretStore,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    let cfg_json = serde_json::json!({
+        "agent_id": cfg.agent_id,
+        "broker": cfg.broker,
+        "execution_env": cfg.execution_env,
+        "alpaca_paper": cfg.alpaca_paper,
+        "trade_gateway_url": cfg.trade_gateway_url,
+        "template_slug": cfg.template_slug,
+        "risk_overrides": cfg.risk_overrides,
+        "callback_bind": cfg.callback_bind,
+        "fill_callback_url": cfg.fill_callback_url,
+        "exit_monitor_interval_secs": cfg.exit_monitor_interval_secs,
+        "ui_active": ui_active,
+        "overrides_updated_at": overrides_updated_at,
+    })
+    .to_string();
+    hasher.update(cfg_json.as_bytes());
+    hasher.update(b"\0");
+    let mut secrets = secret_store.stored_values_for_redaction();
+    secrets.sort();
+    for s in secrets {
+        hasher.update((s.len() as u64).to_be_bytes());
+        hasher.update(s.as_bytes());
+    }
+    hex::encode(hasher.finalize())
+}
+
+async fn join_with_timeout(label: &str, handle: tokio::task::JoinHandle<()>, timeout: Duration) {
+    let abort = handle.abort_handle();
+    if tokio::time::timeout(timeout, handle).await.is_err() {
+        tracing::warn!(task = label, timeout_secs = timeout.as_secs(), "timed out waiting for background task shutdown; aborting");
+        abort.abort();
+    }
+}
+
+struct BackgroundExitTasks {
+    fingerprint: String,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    callback_handle: Option<tokio::task::JoinHandle<()>>,
+    exit_monitor_handle: Option<tokio::task::JoinHandle<()>>,
+    reg_handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl BackgroundExitTasks {
+    async fn shutdown(self, timeout: Duration) {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(h) = self.callback_handle {
+            join_with_timeout("callback_listener", h, timeout).await;
+        }
+        if let Some(h) = self.exit_monitor_handle {
+            join_with_timeout("exit_monitor", h, timeout).await;
+        }
+        if let Some(h) = self.reg_handle {
+            join_with_timeout("callback_registration", h, timeout).await;
+        }
+    }
+
+    async fn try_start(
+        cfg: &AgentConfig,
+        fingerprint: String,
+        opts: CycleOptions,
+        control: &Arc<UiControlState>,
+        ui_active: bool,
+        priority_review_notify: &Arc<tokio::sync::Notify>,
+    ) -> Option<Self> {
+        let bg_broker_box =
+            match build_broker_from_config_with_secrets(cfg, opts, &control.secret_store) {
+                Ok(b) => b,
+                Err(err) => {
+                    let stored = control.secret_store.stored_values_for_redaction();
+                    let refs: Vec<&str> = stored.iter().map(String::as_str).collect();
+                    let scrubbed = redact_secrets(&err.to_string(), &refs);
+                    tracing::debug!(
+                        error = %scrubbed,
+                        "background exit monitor/callback listener deferred until broker config/secrets are valid"
+                    );
+                    return None;
+                }
+            };
+        let bg_broker: Arc<dyn Broker> = Arc::from(bg_broker_box);
+        let tpl_profile = get_bundled_template(&cfg.normalized_template_slug())
+            .map(|t| t.risk_profile)
+            .unwrap_or_default();
+        let is_live = bg_broker.is_live() || cfg.execution_env == ExecutionEnv::Live;
+        let bg_policy = RiskPolicy::from_template_and_overrides_with_env(
+            &tpl_profile,
+            &cfg.risk_overrides,
+            is_live,
+        )
+        .unwrap_or_default();
+        let bg_state_store = RuntimeStateStore::from_config(cfg);
+        let (bg_shutdown_tx, bg_shutdown_rx) = tokio::sync::watch::channel(false);
+
+        let mut callback_handle = None;
+        if !ui_active {
+            if let Some(ref cb_bind) = cfg.callback_bind {
+                let handler_ctx = Arc::new(FillCallbackHandlerContext {
+                    broker: Arc::clone(&bg_broker),
+                    state_store: bg_state_store.clone(),
+                    policy: bg_policy.clone(),
+                    secret_store: control.secret_store.clone(),
+                    priority_review_notify: Some(Arc::clone(priority_review_notify)),
+                });
+                match spawn_callback_listener(cb_bind, handler_ctx, bg_shutdown_rx.clone()).await {
+                    Ok((addr, h)) => {
+                        tracing::info!(
+                            addr = %addr,
+                            "headless HMAC-signed order-fill callback listener started"
+                        );
+                        callback_handle = Some(h);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            callback_bind = %cb_bind,
+                            error = %err,
+                            "failed starting headless fill callback listener; background fill monitor remains active"
+                        );
+                    }
+                }
+            }
+        }
+
+        let reg_handle = cfg.fill_callback_url.as_ref().map(|cb_url| {
+            let reg_broker = Arc::clone(&bg_broker);
+            let reg_url = cb_url.clone();
+            let mut reg_shutdown = bg_shutdown_rx.clone();
+            tokio::spawn(async move {
+                let mut backoff_secs = 2u64;
+                for attempt in 1..=10u32 {
+                    match reg_broker.register_fill_callback(&reg_url).await {
+                        Ok(()) => {
+                            tracing::info!(
+                                callback_url = %reg_url,
+                                attempt,
+                                "registered programmatic order-fill callback URL with trade-gateway"
+                            );
+                            return;
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                callback_url = %reg_url,
+                                attempt,
+                                next_retry_secs = backoff_secs,
+                                error = %err,
+                                "trade-gateway fill callback registration attempt failed; retrying with bounded backoff"
+                            );
+                            tokio::select! {
+                                res = reg_shutdown.changed() => {
+                                    if res.is_err() || *reg_shutdown.borrow() {
+                                        return;
+                                    }
+                                }
+                                _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                            }
+                            backoff_secs = (backoff_secs.saturating_mul(2)).min(30);
+                        }
+                    }
+                }
+                tracing::warn!(
+                    callback_url = %reg_url,
+                    "trade-gateway fill callback registration exhausted retries (static QUANT_GATEWAY_FILL_CALLBACK_URL and background fill monitor remain active)"
+                );
+            })
+        });
+
+        let exit_monitor_handle = if bg_policy.auto_place_exit_orders {
+            let interval_secs = cfg.exit_monitor_interval_secs.max(5);
+            tracing::info!(
+                exit_monitor_interval_secs = interval_secs,
+                "starting independent high-frequency post-order fill monitor"
+            );
+            Some(spawn_exit_monitor_task(
+                bg_broker,
+                bg_state_store,
+                bg_policy,
+                interval_secs,
+                Some(Arc::clone(priority_review_notify)),
+                bg_shutdown_rx,
+            ))
+        } else {
+            None
+        };
+
+        Some(Self {
+            fingerprint,
+            shutdown_tx: bg_shutdown_tx,
+            callback_handle,
+            exit_monitor_handle,
+            reg_handle,
+        })
+    }
+}
+
+async fn sync_background_exit_tasks(
+    slot: &mut Option<BackgroundExitTasks>,
+    cfg: &AgentConfig,
+    overrides_updated_at: &str,
+    opts: CycleOptions,
+    control: &Arc<UiControlState>,
+    ui_active: bool,
+    priority_review_notify: &Arc<tokio::sync::Notify>,
+) {
+    let fp = background_tasks_fingerprint(cfg, overrides_updated_at, ui_active, &control.secret_store);
+    if slot.as_ref().is_some_and(|cur| cur.fingerprint == fp) {
+        return;
+    }
+    if let Some(old) = slot.take() {
+        tracing::info!("configuration or secrets changed; rebuilding background exit monitor and callback listener");
+        old.shutdown(Duration::from_secs(5)).await;
+    }
+    *slot = BackgroundExitTasks::try_start(cfg, fp, opts, control, ui_active, priority_review_notify).await;
+}
+
 async fn handle_run(args: RunArgs) -> Result<()> {
     let (mut cfg, _resolved) = load_effective_config(args.config.as_deref())?;
-    if let Ok(ov) = UiOverridesStore::from_config(&cfg).load() {
-        apply_ui_overrides(&mut cfg, &ov);
-    }
+    load_and_apply_ui_overrides(&mut cfg);
     let qv_key = resolve_secret_or_env(SecretKeyName::QuantvibeApiKey);
     let opts = CycleOptions {
         dry_run: args.dry_run,
@@ -808,6 +1048,18 @@ async fn handle_run(args: RunArgs) -> Result<()> {
     let broker = build_broker_from_config(&cfg, opts)?;
     let adapter = build_adapter_from_config(&cfg)?;
     tracing::debug!(once = args.once, dry_run = args.dry_run, "executing single quant-agent cycle");
+
+    let _cycle_lock = if !opts.dry_run {
+        match RuntimeStateStore::from_config(&cfg).try_acquire_cycle_lock()? {
+            Some(lock) => Some(lock),
+            None => bail!(
+                "another quant-agent cycle is already running for state path {}",
+                RuntimeStateStore::from_config(&cfg).path().display()
+            ),
+        }
+    } else {
+        None
+    };
 
     let summary = run_once_cycle(&cfg, &client, broker.as_ref(), adapter.as_ref(), opts).await?;
     if !opts.dry_run
@@ -847,6 +1099,7 @@ async fn handle_daemon(args: DaemonArgs) -> Result<()> {
     if let Some(secs) = args.exit_monitor_interval_secs {
         base_cfg.exit_monitor_interval_secs = secs.max(5);
     }
+    base_cfg.validate()?;
     let wait_for_setup = env_flag_is_truthy("QUANTVIBE_UI_WAIT_FOR_SETUP");
     let explicit_ui_bind = args.ui_bind.is_some();
     let ui_bind = if args.no_ui {
@@ -991,6 +1244,7 @@ async fn run_daemon_loop(
             }
         }
     }
+    let ui_active = ui_handle.is_some();
 
     // Push initial non-secret local config snapshot to Cloud UI on startup (non-blocking, best-effort)
     // so Cloud UI displays live local config immediately even before the first cycle completes.
@@ -1011,113 +1265,20 @@ async fn run_daemon_loop(
         });
     }
 
-    // Start standalone HMAC-authenticated fill callback listener when `--no-ui` is used with `--callback-bind`,
-    // register `fill_callback_url` with `trade-gateway`, and launch the independent 60s background fill monitor!
-    let mut callback_handle: Option<tokio::task::JoinHandle<()>> = None;
-    let mut exit_monitor_handle: Option<tokio::task::JoinHandle<()>> = None;
-    if let Ok(bg_broker_box) =
-        build_broker_from_config_with_secrets(&initial_cfg, opts, &control.secret_store)
-    {
-        let bg_broker: Arc<dyn Broker> = Arc::from(bg_broker_box);
-        let tpl_profile = get_bundled_template(&initial_cfg.normalized_template_slug())
-            .map(|t| t.risk_profile)
-            .unwrap_or_default();
-        let is_live = bg_broker.is_live() || initial_cfg.execution_env == ExecutionEnv::Live;
-        let bg_policy = RiskPolicy::from_template_and_overrides_with_env(
-            &tpl_profile,
-            &initial_cfg.risk_overrides,
-            is_live,
-        )
-        .unwrap_or_default();
-        let bg_state_store = RuntimeStateStore::from_config(&initial_cfg);
-
-        if ui_bind.is_none() {
-            if let Some(ref cb_bind) = initial_cfg.callback_bind {
-                let handler_ctx = Arc::new(FillCallbackHandlerContext {
-                    broker: Arc::clone(&bg_broker),
-                    state_store: bg_state_store.clone(),
-                    policy: bg_policy.clone(),
-                    secret_store: control.secret_store.clone(),
-                    priority_review_notify: Some(Arc::clone(&control.run_now_notify)),
-                });
-                match spawn_callback_listener(cb_bind, handler_ctx, shutdown_rx.clone()).await {
-                    Ok((addr, h)) => {
-                        tracing::info!(
-                            addr = %addr,
-                            "headless HMAC-signed order-fill callback listener started"
-                        );
-                        callback_handle = Some(h);
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            callback_bind = %cb_bind,
-                            error = %err,
-                            "failed starting headless fill callback listener; 60s background fill monitor remains active"
-                        );
-                    }
-                }
-            }
-        }
-
-        if let Some(ref cb_url) = initial_cfg.fill_callback_url {
-            let reg_broker = Arc::clone(&bg_broker);
-            let reg_url = cb_url.clone();
-            let mut reg_shutdown = shutdown_rx.clone();
-            tokio::spawn(async move {
-                let mut backoff_secs = 2u64;
-                for attempt in 1..=10u32 {
-                    match reg_broker.register_fill_callback(&reg_url).await {
-                        Ok(()) => {
-                            tracing::info!(
-                                callback_url = %reg_url,
-                                attempt,
-                                "registered programmatic order-fill callback URL with trade-gateway"
-                            );
-                            return;
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                callback_url = %reg_url,
-                                attempt,
-                                next_retry_secs = backoff_secs,
-                                error = %err,
-                                "trade-gateway fill callback registration attempt failed; retrying with bounded backoff"
-                            );
-                            tokio::select! {
-                                _ = reg_shutdown.changed() => {
-                                    if *reg_shutdown.borrow() {
-                                        return;
-                                    }
-                                }
-                                _ = tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)) => {}
-                            }
-                            backoff_secs = (backoff_secs.saturating_mul(2)).min(30);
-                        }
-                    }
-                }
-                tracing::warn!(
-                    callback_url = %reg_url,
-                    "trade-gateway fill callback registration exhausted retries (static QUANT_GATEWAY_FILL_CALLBACK_URL and 60s fill monitor remain active)"
-                );
-            });
-        }
-
-        if bg_policy.auto_place_exit_orders {
-            let interval_secs = initial_cfg.exit_monitor_interval_secs.max(5);
-            tracing::info!(
-                exit_monitor_interval_secs = interval_secs,
-                "starting independent high-frequency post-order fill monitor"
-            );
-            exit_monitor_handle = Some(spawn_exit_monitor_task(
-                bg_broker,
-                bg_state_store,
-                bg_policy,
-                interval_secs,
-                Some(Arc::clone(&control.run_now_notify)),
-                shutdown_rx.clone(),
-            ));
-        }
-    }
+    // Separate priority-review wake from manual run-now so background fill callbacks / exit
+    // monitors never override an explicit operator pause.
+    let priority_review_notify = Arc::new(tokio::sync::Notify::new());
+    let mut bg_tasks: Option<BackgroundExitTasks> = None;
+    sync_background_exit_tasks(
+        &mut bg_tasks,
+        &initial_cfg,
+        &initial_ov.updated_at_utc,
+        opts,
+        &control,
+        ui_active,
+        &priority_review_notify,
+    )
+    .await;
 
     if initial_ov.paused {
         let mut rt = control.runtime_status.write().await;
@@ -1127,17 +1288,37 @@ async fn run_daemon_loop(
         rt.state = "idle".to_string();
     }
 
-    // If `--no-scheduler`, stay alive serving Web UI until shutdown signal.
+    // If `--no-scheduler`, stay alive serving Web UI (and rebuilding background exit tasks on
+    // config/secret edits) until shutdown signal.
     if !scheduler_enabled {
-        let _ = shutdown_rx.changed().await;
+        loop {
+            tokio::select! {
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = control.config_changed_notify.notified() => {
+                    let (cfg, ov) = control.effective_config_and_overrides();
+                    sync_background_exit_tasks(
+                        &mut bg_tasks,
+                        &cfg,
+                        &ov.updated_at_utc,
+                        opts,
+                        &control,
+                        ui_active,
+                        &priority_review_notify,
+                    )
+                    .await;
+                }
+            }
+        }
+        let shutdown_timeout = Duration::from_secs(10);
         if let Some(handle) = ui_handle {
-            let _ = handle.join_handle.await;
+            join_with_timeout("ui_server", handle.join_handle, shutdown_timeout).await;
         }
-        if let Some(h) = callback_handle {
-            let _ = h.await;
-        }
-        if let Some(h) = exit_monitor_handle {
-            let _ = h.await;
+        if let Some(bg) = bg_tasks {
+            bg.shutdown(shutdown_timeout).await;
         }
         return Ok(());
     }
@@ -1146,6 +1327,7 @@ async fn run_daemon_loop(
     let mut news = crate::news_review::Watcher::default();
     let mut price_watcher = crate::price_review::Watcher::default();
     let mut pending = crate::price_review::Events::default();
+    let mut consecutive_cycle_errors: u32 = 0;
 
     loop {
         if *shutdown_rx.borrow() {
@@ -1154,6 +1336,16 @@ async fn run_daemon_loop(
         }
 
         let (cfg, overrides) = control.effective_config_and_overrides();
+        sync_background_exit_tasks(
+            &mut bg_tasks,
+            &cfg,
+            &overrides.updated_at_utc,
+            opts,
+            &control,
+            ui_active,
+            &priority_review_notify,
+        )
+        .await;
 
         if overrides.paused {
             pending = Default::default();
@@ -1163,12 +1355,17 @@ async fn run_daemon_loop(
             }
             tokio::select! {
                 _ = control.run_now_notify.notified() => {}
+                _ = priority_review_notify.notified() => {
+                    tracing::debug!("ignoring background priority review wake while daemon is paused");
+                    continue;
+                }
                 _ = control.config_changed_notify.notified() => continue,
                 _ = tokio::time::sleep(Duration::from_secs(5)) => continue,
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
+                    continue;
                 }
             }
         }
@@ -1198,21 +1395,41 @@ async fn run_daemon_loop(
             .then(|| crate::review_log::Review::start(&events));
         match ready {
             Ok((client, broker, adapter)) => {
+                let cycle_lock = match RuntimeStateStore::from_config(&cfg).try_acquire_cycle_lock()
                 {
-                    let mut rt = control.runtime_status.write().await;
-                    rt.state = "running_cycle".to_string();
-                }
-                match crate::engine::run_cycle_with_events(
-                    &cfg,
-                    &client,
-                    broker.as_ref(),
-                    adapter.as_ref(),
-                    opts,
-                    events,
-                )
-                .await
-                {
+                    Ok(Some(lock)) => Some(lock),
+                    Ok(None) => {
+                        tracing::warn!(
+                            path = %RuntimeStateStore::from_config(&cfg).path().display(),
+                            "skipping daemon cycle: another quant-agent cycle holds the cycle lock"
+                        );
+                        None
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            error = %err,
+                            "failed to acquire daemon cycle lock; deferring cycle"
+                        );
+                        None
+                    }
+                };
+                if let Some(_cycle_lock) = cycle_lock {
+                    {
+                        let mut rt = control.runtime_status.write().await;
+                        rt.state = "running_cycle".to_string();
+                    }
+                    match crate::engine::run_cycle_with_events(
+                        &cfg,
+                        &client,
+                        broker.as_ref(),
+                        adapter.as_ref(),
+                        opts,
+                        events,
+                    )
+                    .await
+                    {
                     Ok(summary) => {
+                        consecutive_cycle_errors = 0;
                         if let Some(audit) = &review {
                             audit.finish("completed", Some(&summary.run_id));
                         }
@@ -1288,18 +1505,26 @@ async fn run_daemon_loop(
                         }
                     }
                     Err(err) => {
+                        consecutive_cycle_errors = consecutive_cycle_errors.saturating_add(1);
                         let stored = control.secret_store.stored_values_for_redaction();
                         let refs: Vec<&str> = stored.iter().map(String::as_str).collect();
                         let scrubbed = redact_secrets(&format!("{err:#}"), &refs);
                         if let Some(audit) = &review {
                             audit.finish("cycle_failed", None);
                         }
-                        tracing::error!(error = %scrubbed, "daemon cycle failed; will retry after interval");
+                        tracing::error!(
+                            error = %scrubbed,
+                            consecutive_cycle_errors,
+                            "daemon cycle failed; will retry after backoff/interval"
+                        );
                         crate::notify::notify_cycle_failure(&cfg, &scrubbed).await;
                         let mut rt = control.runtime_status.write().await;
                         rt.state = "active".to_string();
                         rt.last_error = Some(scrubbed);
                     }
+                    }
+                } else if let Some(audit) = &review {
+                    audit.finish("skipped_locked", None);
                 }
             }
             Err(err) => {
@@ -1322,10 +1547,11 @@ async fn run_daemon_loop(
                     _ = control.config_changed_notify.notified() => continue,
                     _ = control.run_now_notify.notified() => continue,
                     _ = tokio::time::sleep(Duration::from_secs(10)) => continue,
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
                             break;
                         }
+                        continue;
                     }
                 }
             }
@@ -1336,16 +1562,19 @@ async fn run_daemon_loop(
             break;
         }
 
-        let sleep_dur =
+        let base_sleep_dur =
             crate::cycle_guards::compute_session_aware_sleep_duration(&cfg, Utc::now());
+        let sleep_dur = cycle_sleep_with_error_backoff(base_sleep_dur, consecutive_cycle_errors);
         if review.is_some() {
             tracing::info!(fallback_seconds = sleep_dur.as_secs(), news_armed = news_source.is_some(),
                 prices_armed = price_source.is_some(), news_seconds = cfg.news_review_poll_seconds,
                 quote_seconds = cfg.price_review_poll_seconds, move_bps = cfg.price_review_move_bps, "review_wait");
         }
-        let Some(events) = crate::cycle_wake::wait(
+        match crate::cycle_wake::wait_with_config_notify(
             sleep_dur,
             &control.run_now_notify,
+            &priority_review_notify,
+            &control.config_changed_notify,
             &mut shutdown_rx,
             news.wait(
                 news_source.as_ref().map(|(client, scope)| (client, scope)),
@@ -1356,20 +1585,26 @@ async fn run_daemon_loop(
             price_watcher.wait(
                 price_source.as_ref(), &cfg, &control.overrides_store, &overrides.updated_at_utc,
             ),
-        ).await else {
-            break;
-        };
-        pending = events;
+        )
+        .await
+        {
+            crate::cycle_wake::WaitOutcome::Shutdown => break,
+            crate::cycle_wake::WaitOutcome::ConfigChanged => {
+                pending = Default::default();
+                continue;
+            }
+            crate::cycle_wake::WaitOutcome::Ready(events) => {
+                pending = events;
+            }
+        }
     }
 
+    let shutdown_timeout = Duration::from_secs(10);
     if let Some(handle) = ui_handle {
-        let _ = handle.join_handle.await;
+        join_with_timeout("ui_server", handle.join_handle, shutdown_timeout).await;
     }
-    if let Some(h) = callback_handle {
-        let _ = h.await;
-    }
-    if let Some(h) = exit_monitor_handle {
-        let _ = h.await;
+    if let Some(bg) = bg_tasks {
+        bg.shutdown(shutdown_timeout).await;
     }
     Ok(())
 }
@@ -1378,11 +1613,20 @@ async fn shutdown_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
-        let mut sigterm =
-            signal(SignalKind::terminate()).expect("failed to install SIGTERM handler");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = sigterm.recv() => {}
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to install SIGTERM handler; falling back to ctrl_c"
+                );
+                let _ = tokio::signal::ctrl_c().await;
+            }
         }
     }
     #[cfg(not(unix))]
@@ -1404,9 +1648,7 @@ async fn handle_approvals(args: ApprovalsArgs) -> Result<()> {
     match args.command {
         ApprovalsSubcommand::List(list_args) => {
             let (mut cfg, _) = load_effective_config(list_args.config.as_deref())?;
-            if let Ok(ov) = UiOverridesStore::from_config(&cfg).load() {
-                apply_ui_overrides(&mut cfg, &ov);
-            }
+            load_and_apply_ui_overrides(&mut cfg);
             let queue = ApprovalQueue::from_config(&cfg);
             let records = queue.list(Utc::now())?;
             println!("{}", serde_json::to_string_pretty(&records)?);
@@ -1414,9 +1656,7 @@ async fn handle_approvals(args: ApprovalsArgs) -> Result<()> {
         }
         ApprovalsSubcommand::Reject(rej_args) => {
             let (mut cfg, _) = load_effective_config(rej_args.config.as_deref())?;
-            if let Ok(ov) = UiOverridesStore::from_config(&cfg).load() {
-                apply_ui_overrides(&mut cfg, &ov);
-            }
+            load_and_apply_ui_overrides(&mut cfg);
             let queue = ApprovalQueue::from_config(&cfg);
             let rec = queue.reject(&rej_args.id, rej_args.reason.as_deref(), Utc::now())?;
             println!("{}", serde_json::to_string_pretty(&rec)?);
@@ -1424,9 +1664,7 @@ async fn handle_approvals(args: ApprovalsArgs) -> Result<()> {
         }
         ApprovalsSubcommand::Approve(app_args) => {
             let (mut cfg, _) = load_effective_config(app_args.config.as_deref())?;
-            if let Ok(ov) = UiOverridesStore::from_config(&cfg).load() {
-                apply_ui_overrides(&mut cfg, &ov);
-            }
+            load_and_apply_ui_overrides(&mut cfg);
             let qv_key = resolve_secret_or_env(SecretKeyName::QuantvibeApiKey);
             let client = QuantVibeClient::from_config(&cfg, qv_key)?;
             let opts = CycleOptions {
@@ -1767,5 +2005,51 @@ fn handle_policy(args: PolicyArgs) -> Result<()> {
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cycle_sleep_with_error_backoff_scales_and_caps_at_300s() {
+        let base = Duration::from_secs(5);
+        assert_eq!(cycle_sleep_with_error_backoff(base, 0), Duration::from_secs(5));
+        assert_eq!(cycle_sleep_with_error_backoff(base, 1), Duration::from_secs(10));
+        assert_eq!(cycle_sleep_with_error_backoff(base, 2), Duration::from_secs(20));
+        assert_eq!(cycle_sleep_with_error_backoff(base, 3), Duration::from_secs(40));
+        assert_eq!(cycle_sleep_with_error_backoff(base, 4), Duration::from_secs(80));
+        assert_eq!(cycle_sleep_with_error_backoff(base, 5), Duration::from_secs(160));
+        assert_eq!(cycle_sleep_with_error_backoff(base, 6), Duration::from_secs(300));
+        assert_eq!(cycle_sleep_with_error_backoff(base, 50), Duration::from_secs(300));
+        // Never shortens a longer closed-session sleep.
+        assert_eq!(
+            cycle_sleep_with_error_backoff(Duration::from_secs(1800), 2),
+            Duration::from_secs(1800)
+        );
+    }
+
+    #[tokio::test]
+    async fn join_with_timeout_aborts_stalled_task_promptly() {
+        let handle = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        let started = std::time::Instant::now();
+        join_with_timeout("stalled", handle, Duration::from_millis(50)).await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn background_tasks_fingerprint_changes_on_ui_active_or_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = crate::secrets::SecretStore::new(tmp.path().join("secrets.json"));
+        let mut cfg = AgentConfig::default();
+        let fp1 = background_tasks_fingerprint(&cfg, "2026-01-01T00:00:00Z", false, &store);
+        let fp2 = background_tasks_fingerprint(&cfg, "2026-01-01T00:00:00Z", true, &store);
+        assert_ne!(fp1, fp2);
+        cfg.exit_monitor_interval_secs = 15;
+        let fp3 = background_tasks_fingerprint(&cfg, "2026-01-01T00:00:00Z", false, &store);
+        assert_ne!(fp1, fp3);
     }
 }

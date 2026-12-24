@@ -564,5 +564,14 @@ fn bracket_exits_prioritize_stop_conservatively_and_dispersion_is_exact() {
     assert_eq!(disp.median, 4.0);
     assert_eq!(disp.mean, 4.0);
     assert_eq!(disp.max, 7.0);
-    assert!((disp.std_dev - 5.0_f64.sqrt()).abs() < 1e-12);
+    // Sample variance with Bessel's correction: ((9 + 1 + 1 + 9) / (4 - 1)) = 20 / 3.
+    assert!((disp.std_dev - (20.0_f64 / 3.0).sqrt()).abs() < 1e-12);
+
+    let single = compute_dispersion(&[4.5]).unwrap();
+    assert_eq!(single.std_dev, 0.0);
+    assert_eq!(single.mean, 4.5);
+    assert_eq!(single.median, 4.5);
+
+    let pair = compute_dispersion(&[2.0, 6.0]).unwrap();
+    assert!((pair.std_dev - 8.0_f64.sqrt()).abs() < 1e-12);
 }

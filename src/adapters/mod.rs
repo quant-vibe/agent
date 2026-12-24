@@ -469,10 +469,12 @@ pub fn extract_quote_price(v: &Value) -> Option<FixedDecimal> {
             } else if let Some(obj) = field.as_object() {
                 if let (Some(u), Some(n)) = (obj.get("units"), obj.get("nanos")) {
                     if let (Some(units), Some(nanos)) = (u.as_i64(), n.as_i64()) {
-                        if let Ok(dv) = crate::decimal::DecimalValue::new(units, nanos as i32) {
-                            if let Ok(d) = dv.to_fixed() {
-                                if d.is_positive() {
-                                    return Some(d);
+                        if let Ok(nanos_i32) = i32::try_from(nanos) {
+                            if let Ok(dv) = crate::decimal::DecimalValue::new(units, nanos_i32) {
+                                if let Ok(d) = dv.to_fixed() {
+                                    if d.is_positive() {
+                                        return Some(d);
+                                    }
                                 }
                             }
                         }
@@ -1191,12 +1193,60 @@ enum NumberOrString {
 }
 
 impl NumberOrString {
-    fn clean_numeric_str(raw: &str) -> String {
-        raw.trim()
-            .strip_prefix('$')
-            .unwrap_or(raw.trim())
-            .trim()
-            .replace(',', "")
+    fn clean_numeric_str(raw: &str) -> Result<String, AdapterError> {
+        let trimmed = raw.trim();
+        let (sign, rest) = if let Some(r) = trimmed.strip_prefix('-') {
+            ("-", r.trim().strip_prefix('$').unwrap_or(r.trim()).trim())
+        } else if let Some(r) = trimmed.strip_prefix('+') {
+            ("+", r.trim().strip_prefix('$').unwrap_or(r.trim()).trim())
+        } else if let Some(r) = trimmed.strip_prefix('$') {
+            let r = r.trim();
+            if let Some(neg) = r.strip_prefix('-') {
+                ("-", neg.trim())
+            } else if let Some(pos) = r.strip_prefix('+') {
+                ("+", pos.trim())
+            } else {
+                ("", r)
+            }
+        } else {
+            ("", trimmed)
+        };
+        if !rest.contains(',') {
+            return Ok(format!("{sign}{rest}"));
+        }
+        // Only strip commas matching strict US thousands grouping (`1,234` or `12,345.67`);
+        // reject ambiguous European-style decimals like `1,50`.
+        let (int_part, frac_part) = match rest.split_once('.') {
+            Some((i, f)) => {
+                if f.contains(',') || f.contains('.') {
+                    return Err(AdapterError::Parse(format!("invalid decimal string `{raw}`")));
+                }
+                (i, Some(f))
+            }
+            None => (rest, None),
+        };
+        let groups: Vec<&str> = int_part.split(',').collect();
+        let valid_grouping = groups.len() >= 2
+            && (1..=3).contains(&groups[0].len())
+            && groups[0].bytes().all(|b| b.is_ascii_digit())
+            && groups[1..]
+                .iter()
+                .all(|g| g.len() == 3 && g.bytes().all(|b| b.is_ascii_digit()));
+        if !valid_grouping {
+            return Err(AdapterError::Parse(format!(
+                "ambiguous comma-formatted numeric string `{raw}`"
+            )));
+        }
+        let mut out = String::with_capacity(raw.len());
+        out.push_str(sign);
+        for g in groups {
+            out.push_str(g);
+        }
+        if let Some(f) = frac_part {
+            out.push('.');
+            out.push_str(f);
+        }
+        Ok(out)
     }
 
     fn to_fixed(&self) -> Result<FixedDecimal, AdapterError> {
@@ -1204,7 +1254,7 @@ impl NumberOrString {
             Self::Num(f) => FixedDecimal::from_f64_checked(*f)
                 .map_err(|e| AdapterError::Parse(format!("invalid numeric value {f}: {e}"))),
             Self::Str(s) => {
-                let cleaned = Self::clean_numeric_str(s);
+                let cleaned = Self::clean_numeric_str(s)?;
                 FixedDecimal::from_str_rounded(&cleaned)
                     .map_err(|e| AdapterError::Parse(format!("invalid decimal string `{s}`: {e}")))
             }
@@ -1702,9 +1752,11 @@ pub fn parse_adapter_decision_json(
             })?),
             None => None,
         };
+        let extended_hours = raw_order.extended_hours.unwrap_or(false);
         let order_class = match explicit_order_class {
             Some(cls) => Some(cls),
             None if asset_type != AssetType::Option
+                && !extended_hours
                 && take_profit_price.is_some()
                 && stop_loss_price.is_some() =>
             {
@@ -1714,7 +1766,12 @@ pub fn parse_adapter_decision_json(
         };
         let time_in_force = match raw_order.time_in_force {
             Some(t) => Some(t),
-            None if order_class == Some(OrderClass::Bracket) => Some("gtc".to_string()),
+            None if asset_type != AssetType::Option
+                && !extended_hours
+                && order_class == Some(OrderClass::Bracket) =>
+            {
+                Some("gtc".to_string())
+            }
             None => None,
         };
 
@@ -1733,7 +1790,7 @@ pub fn parse_adapter_decision_json(
             strike,
             expiration: raw_order.expiration,
             position_intent,
-            extended_hours: raw_order.extended_hours.unwrap_or(false),
+            extended_hours,
             time_in_force,
             order_class,
             take_profit_price,
@@ -2293,11 +2350,26 @@ pub(crate) fn compact_desk_cards_for_cycle(ctx: &CycleContext) -> BTreeMap<Strin
 
 /// Compacts `GroundTruthPackProto` entries strictly for inline LLM prompt serialization
 /// (leaves `ctx.ground_truth` intact for authoritative Dexter `<= 1.0%` validation).
-/// Drops `snapshot_sha256`, `decision_card_json`, and `expires_at_utc`, encodes `spot_price`
-/// as a plain JSON number, and rounds floats to 4dp (`>= 1.0`) / 6dp (`< 1.0`).
+/// Drops `snapshot_sha256`, `expires_at_utc`, and empty or duplicated `decision_card_json`
+/// (preserving non-empty `decision_card_json` when `desk_cards` does not supply the symbol,
+/// e.g. causal replay), encodes `spot_price` as a plain JSON number, and rounds floats to
+/// 4dp (`>= 1.0`) / 6dp (`< 1.0`).
+#[cfg(test)]
 pub(crate) fn compact_ground_truth_for_prompt(
     ground_truth: &BTreeMap<String, GroundTruthPackProto>,
 ) -> BTreeMap<String, Value> {
+    compact_ground_truth_for_cycle(ground_truth, &BTreeMap::new())
+}
+
+pub(crate) fn compact_ground_truth_for_cycle(
+    ground_truth: &BTreeMap<String, GroundTruthPackProto>,
+    desk_cards: &BTreeMap<String, Value>,
+) -> BTreeMap<String, Value> {
+    let desk_card_keys: std::collections::HashSet<String> = desk_cards
+        .keys()
+        .map(|k| canonicalize_symbol(k))
+        .filter(|k| !k.is_empty())
+        .collect();
     let mut out = BTreeMap::new();
     for (sym, pack) in ground_truth {
         let mut obj = serde_json::Map::new();
@@ -2333,7 +2405,10 @@ pub(crate) fn compact_ground_truth_for_prompt(
                 obj.insert("numeric_ground_truth".to_string(), Value::Object(nums));
             }
         }
-        if !pack.decision_card_json.trim().is_empty() {
+        let canon_sym = canonicalize_symbol(sym);
+        let duplicated_in_desk_cards = desk_cards.contains_key(sym)
+            || (!canon_sym.is_empty() && desk_card_keys.contains(&canon_sym));
+        if !duplicated_in_desk_cards && !pack.decision_card_json.trim().is_empty() {
             obj.insert(
                 "decision_card_json".to_string(),
                 Value::String(pack.decision_card_json.clone()),
@@ -2407,19 +2482,54 @@ pub(crate) fn compact_open_orders_for_prompt(open_orders: &[OpenOrder]) -> Vec<V
     out
 }
 
+fn has_decision_key(val: &Value) -> bool {
+    val.is_object()
+        && (val.get("orders").is_some()
+            || val.get("order_adjustments").is_some()
+            || val.get("run_analysis").is_some()
+            || val.get("cited_metrics").is_some())
+}
+
+fn find_closing_fence(body: &str) -> Option<usize> {
+    if !body.trim_start().starts_with('{') {
+        return body.find("```");
+    }
+    let mut in_string = false;
+    let mut escaped = false;
+    for (idx, ch) in body.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+        } else if body[idx..].starts_with("```") {
+            return Some(idx);
+        }
+    }
+    None
+}
+
 fn extract_json_object(raw: &str) -> Option<&str> {
     let trimmed = raw.trim().trim_start_matches('\u{feff}').trim();
-    if trimmed.starts_with('{')
-        && trimmed.ends_with('}')
-        && serde_json::from_str::<Value>(trimmed)
-            .ok()
-            .is_some_and(|v| v.is_object())
-    {
-        return Some(trimmed);
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            if val.is_object() {
+                return has_decision_key(&val).then_some(trimmed);
+            }
+        }
     }
 
     // 1. Prefer valid JSON objects inside Markdown ```json ... ``` or ``` ... ``` fences
-    // P2-4: Require `"orders"` key on fenced blocks so trailing prose example blocks never shadow the real decision!
+    // Skip JSON string literals when scanning for the closing fence so embedded ``` in
+    // rationale/markdown fields cannot prematurely truncate the decision object.
+    // P2-4: Require expected top-level decision keys so trailing prose examples never shadow it.
     let mut best_fenced_with_orders: Option<&str> = None;
     let mut best_fenced_any: Option<&str> = None;
     let mut cursor = trimmed;
@@ -2427,18 +2537,16 @@ fn extract_json_object(raw: &str) -> Option<&str> {
         let after_fence = &cursor[fence_start + 3..];
         let body_start = after_fence.find('\n').map_or(0, |i| i + 1);
         let body = &after_fence[body_start..];
-        let Some(fence_end) = body.find("```") else {
+        let Some(fence_end) = find_closing_fence(body) else {
             break;
         };
         let inner = body[..fence_end].trim();
         if inner.starts_with('{') && inner.ends_with('}') {
             if let Ok(val) = serde_json::from_str::<Value>(inner) {
-                if val.is_object() {
+                if has_decision_key(&val) {
                     if val.get("orders").is_some() {
                         best_fenced_with_orders = Some(inner);
-                    } else if best_fenced_any.is_none()
-                        && (val.get("run_analysis").is_some() || val.get("cited_metrics").is_some())
-                    {
+                    } else if best_fenced_any.is_none() {
                         best_fenced_any = Some(inner);
                     }
                 }
@@ -2450,35 +2558,34 @@ fn extract_json_object(raw: &str) -> Option<&str> {
         return Some(found);
     }
 
-    // 2. Scan balanced `{ ... }` candidates respecting JSON string literals & escapes
+    // 2. Scan top-level balanced `{ ... }` candidates respecting JSON string literals & escapes.
+    // Never descend into an unbalanced/truncated depth-0 outer `{` (which would otherwise match a
+    // nested object and silently deserialize with empty `orders: []`).
     let bytes = trimmed.as_bytes();
     let mut candidates: Vec<(&str, Value)> = Vec::new();
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'{' {
-            if let Some(end) = find_balanced_brace_end(trimmed, i) {
-                let slice = &trimmed[i..=end];
-                if let Ok(val) = serde_json::from_str::<Value>(slice) {
-                    if val.is_object() {
-                        candidates.push((slice, val));
-                        i = end + 1;
-                        continue;
-                    }
+            let end = find_balanced_brace_end(trimmed, i)?;
+            let slice = &trimmed[i..=end];
+            if let Ok(val) = serde_json::from_str::<Value>(slice) {
+                if has_decision_key(&val) {
+                    candidates.push((slice, val));
                 }
             }
+            i = end + 1;
+            continue;
         }
         i += 1;
     }
 
-    // Prefer the last valid JSON object containing expected decision keys
-    if let Some((slice, _)) = candidates.iter().rev().find(|(_, v)| {
-        v.get("orders").is_some()
-            || v.get("run_analysis").is_some()
-            || v.get("cited_metrics").is_some()
-    }) {
-        return Some(*slice);
-    }
-    candidates.last().map(|(slice, _)| *slice)
+    // Prefer the last valid JSON object containing `orders`, else any expected decision key.
+    candidates
+        .iter()
+        .rev()
+        .find(|(_, v)| v.get("orders").is_some())
+        .or_else(|| candidates.iter().rev().find(|(_, v)| has_decision_key(v)))
+        .map(|(slice, _)| *slice)
 }
 
 fn find_balanced_brace_end(s: &str, start: usize) -> Option<usize> {

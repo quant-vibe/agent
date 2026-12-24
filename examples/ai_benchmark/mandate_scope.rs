@@ -358,7 +358,7 @@ pub fn mandate_entry_veto(
             None
         }
         Mandate::LongTerm if order.side == OrderSide::Buy => {
-            let root = quant_agent::symbols::canonicalize_symbol(&order.symbol);
+            let root = symbol_underlying_root(&order.symbol);
             let aliases = symbol_aliases(&root);
             let raw = aliases.iter().find_map(|k| ctx.desk_cards?.get(k));
             let embedded = aliases.iter().find_map(|k| {
@@ -428,8 +428,38 @@ pub fn mandate_entry_veto(
                     "Long-term entry requires a positive reported margin of safety",
                 ));
             }
+            // Mirror src/mandate.rs:441-458: a near-term expiry cannot express the multi-quarter
+            // ownership mandate (enforced unconditionally here, matching the strict live checks above).
+            if order.asset_type == quant_agent::risk::AssetType::Option {
+                let today = ctx
+                    .now_utc
+                    .with_timezone(&chrono_tz::America::New_York)
+                    .date_naive();
+                let expiry =
+                    quant_agent::broker::alpaca::parse_occ_option_symbol_full(&order.symbol)
+                        .and_then(|(_, _, _, d)| {
+                            chrono::NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok()
+                        });
+                let earliest = today.checked_add_months(chrono::Months::new(6));
+                if !matches!((expiry, earliest), (Some(d), Some(min)) if d >= min) {
+                    return Some((
+                        "LONG_TERM_EXPIRY",
+                        "Live long-term contracts must span at least two quarters",
+                    ));
+                }
+            }
             None
         }
         Mandate::LongTerm => None,
+    }
+}
+
+/// Mirrors `pub(crate) fn quant_agent::risk::symbol_underlying_root` using the public OCC parser
+/// so `examples/ai_benchmark` stays aligned with `src/mandate.rs` without widening `src/risk.rs`.
+pub fn symbol_underlying_root(sym: &str) -> String {
+    if let Some((root, _, _, _)) = quant_agent::broker::alpaca::parse_occ_option_symbol_full(sym) {
+        quant_agent::symbols::canonicalize_symbol(&root)
+    } else {
+        quant_agent::symbols::canonicalize_symbol(sym)
     }
 }

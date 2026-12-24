@@ -92,6 +92,38 @@ fn compute_rr_ratio(
     FixedDecimal::pct_ratio(reward, risk).ok()
 }
 
+fn parse_plan_timestamp(raw: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(raw.trim())
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+fn latest_active_plan_for_position<'a>(
+    plans: &'a BTreeMap<String, PendingExitPlan>,
+    sym: &str,
+    is_short: bool,
+) -> Option<&'a PendingExitPlan> {
+    let entry_side = if is_short {
+        OrderSide::Sell
+    } else {
+        OrderSide::Buy
+    };
+    plans
+        .values()
+        .filter(|p| {
+            symbols_equal(&p.symbol, sym) && !p.status.is_terminal() && p.side == entry_side
+        })
+        .max_by(|a, b| {
+            let ta = parse_plan_timestamp(&a.updated_at_utc)
+                .or_else(|| parse_plan_timestamp(&a.created_at_utc));
+            let tb = parse_plan_timestamp(&b.updated_at_utc)
+                .or_else(|| parse_plan_timestamp(&b.created_at_utc));
+            ta.cmp(&tb)
+                .then_with(|| a.updated_at_utc.cmp(&b.updated_at_utc))
+                .then_with(|| a.entry_order_id.cmp(&b.entry_order_id))
+        })
+}
+
 /// Validates an `OrderAdjustment` against stop-widening, TP/SL crossing, and
 /// `min_reward_risk_ratio` degradation (allowing strict R:R improvements).
 pub fn validate_order_adjustment_risk_bounds(
@@ -103,7 +135,21 @@ pub fn validate_order_adjustment_risk_bounds(
     runtime_state: &AgentRuntimeState,
     min_reward_risk_ratio: FixedDecimal,
 ) -> Result<(), &'static str> {
+    if adj.new_quantity.is_some_and(|q| !q.is_positive()) {
+        return Err("new_quantity must be strictly positive");
+    }
+    if adj.new_stop_price.is_some_and(|p| !p.is_positive()) {
+        return Err("new_stop_price must be strictly positive");
+    }
+    if adj.new_limit_price.is_some_and(|p| !p.is_positive()) {
+        return Err("new_limit_price must be strictly positive");
+    }
+    if adj.new_stop_limit_price.is_some_and(|p| !p.is_positive()) {
+        return Err("new_stop_limit_price must be strictly positive");
+    }
+
     let is_short = pos.quantity.is_negative();
+    let pos_abs = pos.quantity.abs().unwrap_or(FixedDecimal::ZERO);
     let close_side = if is_short {
         OrderSide::Buy
     } else {
@@ -116,11 +162,7 @@ pub fn validate_order_adjustment_risk_bounds(
         }
     }
 
-    let active_plan = runtime_state
-        .pending_exit_plans
-        .values()
-        .filter(|p| symbols_equal(&p.symbol, sym) && !p.status.is_terminal())
-        .max_by(|a, b| a.updated_at_utc.cmp(&b.updated_at_utc));
+    let active_plan = latest_active_plan_for_position(&runtime_state.pending_exit_plans, sym, is_short);
 
     let is_stop_order =
         existing.is_some_and(|o| matches!(o.order_type, OrderType::Stop | OrderType::StopLimit));
@@ -143,6 +185,42 @@ pub fn validate_order_adjustment_risk_bounds(
                 u8::from(same_group)
             })
     };
+
+    if let Some(new_qty) = adj.new_quantity {
+        if pos_abs.is_positive() {
+            let order_effective_qty = |o: &OpenOrder| {
+                if o.remaining_quantity.is_positive() {
+                    o.remaining_quantity
+                } else {
+                    o.quantity
+                }
+            };
+            let existing_stop_qty = match existing {
+                Some(e) if is_stop_order || e.stop_price.is_some() => Some(order_effective_qty(e)),
+                Some(e)
+                    if existing_group.is_some()
+                        || e.order_class.as_deref().is_some_and(|c| {
+                            let t = c.trim();
+                            t.eq_ignore_ascii_case("oco") || t.eq_ignore_ascii_case("bracket")
+                        }) =>
+                {
+                    sibling_matching(true).map(order_effective_qty)
+                }
+                None if adj.new_stop_price.is_some() => {
+                    sibling_matching(true).map(order_effective_qty)
+                }
+                _ => None,
+            };
+            if let Some(prev_stop_qty) = existing_stop_qty {
+                // Allow shrinking down to `pos_abs` after a partial close, but never leave
+                // previously protected shares uncovered.
+                let required_floor = prev_stop_qty.min(pos_abs);
+                if new_qty < required_floor {
+                    return Err("new_quantity cannot shrink below existing protective stop quantity");
+                }
+            }
+        }
+    }
 
     let old_sl = existing
         .and_then(|o| o.stop_price)
@@ -232,6 +310,11 @@ pub fn validate_order_adjustment_risk_bounds(
                             (Some(_), Some(otp), Some(osl)) => {
                                 compute_rr_ratio(is_short, entry, otp, osl)
                             }
+                            (None, _, _) => active_plan.and_then(|p| {
+                                let otp = p.take_profit_price.or(old_tp)?;
+                                let osl = p.stop_loss_price.or(old_sl)?;
+                                compute_rr_ratio(is_short, entry, otp, osl)
+                            }),
                             _ => None,
                         };
                         if old_rr.is_none_or(|prev| new_rr <= prev) {
@@ -250,7 +333,7 @@ pub fn validate_order_adjustment_risk_bounds(
 
 fn open_crosses_opposite_intent(open: &OpenOrder, intent: &OrderIntent) -> bool {
     let Some(intent_lim) = intent.limit_price else {
-        return false;
+        return true;
     };
     let is_stop = matches!(open.order_type, OrderType::Stop | OrderType::StopLimit);
     match (open.side, intent.side) {
@@ -299,12 +382,15 @@ pub fn should_preserve_agent_open_order(
         return false;
     }
 
+    let is_closing_side_for_pos = (pos_qty.is_positive() && open.side == OrderSide::Sell)
+        || (pos_qty.is_negative() && open.side == OrderSide::Buy);
     let is_protective = open.client_order_id.starts_with("exit_")
         || tracked_exit_order_ids.contains(&open.broker_order_ref)
         || crate::risk::oco_group_id(open).is_some_and(|gid| {
             tracked_exit_order_ids.contains(gid) || tracked_entry_order_ids.contains(gid)
         })
-        || matches!(open.order_type, OrderType::Stop | OrderType::StopLimit)
+        || (is_closing_side_for_pos
+            && matches!(open.order_type, OrderType::Stop | OrderType::StopLimit))
         || open
             .order_class
             .as_deref()
@@ -404,11 +490,10 @@ pub fn validate_discretionary_close_payoff(
     {
         return Ok(());
     }
-    if order
-        .invalidation_reason
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty())
-    {
+    const MIN_INVALIDATION_REASON_CHARS: usize = 12;
+    if order.invalidation_reason.as_deref().is_some_and(|s| {
+        s.chars().filter(|c| !c.is_whitespace()).count() >= MIN_INVALIDATION_REASON_CHARS
+    }) {
         return Ok(());
     }
     if matches!(order.order_type, OrderType::Stop | OrderType::StopLimit)
@@ -459,10 +544,7 @@ pub fn validate_discretionary_close_payoff(
     } else {
         OrderSide::Sell
     };
-    let active_plan = pending_exit_plans
-        .values()
-        .filter(|p| symbols_equal(&p.symbol, &order.symbol) && !p.status.is_terminal())
-        .max_by(|a, b| a.updated_at_utc.cmp(&b.updated_at_utc));
+    let active_plan = latest_active_plan_for_position(pending_exit_plans, &order.symbol, is_short);
 
     let active_sl = open_orders
         .iter()
@@ -531,7 +613,7 @@ pub fn validate_discretionary_close_payoff(
     if let Ok(realized_rr) = FixedDecimal::pct_ratio(profit_per_unit, one_r) {
         if realized_rr < min_discretionary_close_rr {
             return Err(format!(
-                "discretionary close on {} blocked: unrealized profit {profit_per_unit} ({realized_rr}R vs active stop {sl}, 1R={one_r}) is below min_discretionary_close_rr {min_discretionary_close_rr}; supply invalidation_reason or reduce_only=true to override",
+                "discretionary close on {} blocked: unrealized profit {profit_per_unit} ({realized_rr}R vs active stop {sl}, 1R={one_r}) is below min_discretionary_close_rr {min_discretionary_close_rr}",
                 order.symbol
             ));
         }
@@ -638,14 +720,10 @@ pub fn compute_session_aware_sleep_duration_at(
     };
 
     let mut sleep_secs = raw_secs.max(10);
-    if sleep_secs > base_secs {
-        if let Some(next_open) =
-            next_session_open_utc(now_utc, schedule_mode, allow_extended_hours)
-        {
-            let diff_ms = (next_open - now_utc).num_milliseconds().max(1) as u64;
-            let until_open = diff_ms.div_ceil(1000).max(1);
-            sleep_secs = sleep_secs.min(until_open);
-        }
+    if let Some(next_open) = next_session_open_utc(now_utc, schedule_mode, allow_extended_hours) {
+        let diff_ms = (next_open - now_utc).num_milliseconds().max(1) as u64;
+        let until_open = diff_ms.div_ceil(1000).max(1);
+        sleep_secs = sleep_secs.min(until_open);
     }
     Duration::from_secs(sleep_secs)
 }

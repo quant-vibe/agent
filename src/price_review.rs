@@ -172,6 +172,7 @@ pub(crate) fn market_samples(
 struct Levels {
     above: Option<Price>,
     below: Option<Price>,
+    held: bool,
 }
 
 impl Levels {
@@ -255,18 +256,20 @@ impl Baseline {
         let request = ctx.price_review.as_ref()?;
         let mut symbols = request.watched.clone();
         let local: BTreeSet<_> = cfg.symbols.iter().filter_map(|s| equity(s)).collect();
+        let held: BTreeSet<_> = ctx
+            .account
+            .positions
+            .iter()
+            .filter(|p| !p.quantity.is_zero())
+            .filter_map(|p| {
+                let underlying = parse_occ_option_symbol_full(&p.symbol).map(|v| v.0);
+                equity(underlying.as_deref().unwrap_or(&p.symbol))
+            })
+            .collect();
         let bps = cfg.price_review_move_bps;
         if bps > 0 {
             symbols.extend(equity(&cfg.benchmark_symbol));
-            for p in ctx
-                .account
-                .positions
-                .iter()
-                .filter(|p| !p.quantity.is_zero())
-            {
-                let underlying = parse_occ_option_symbol_full(&p.symbol).map(|v| v.0);
-                symbols.extend(equity(underlying.as_deref().unwrap_or(&p.symbol)));
-            }
+            symbols.extend(held.iter().cloned());
         }
         let age = ctx.risk_policy.max_quote_age_seconds.min(MAX_AGE as u64) as i64;
         let entries = symbols
@@ -288,7 +291,10 @@ impl Baseline {
                     start,
                     watched: request.watched.contains(&symbol),
                     local: local.contains(&symbol),
-                    levels: Levels::default(),
+                    levels: Levels {
+                        held: held.contains(&symbol),
+                        ..Levels::default()
+                    },
                 };
                 Some((symbol, entry))
             })
@@ -314,14 +320,20 @@ impl Baseline {
             let Some(entry) = self.entries.get_mut(&sym).filter(|e| e.watched) else {
                 continue;
             };
+            let was_held = entry.levels.held;
             if !seen.insert(sym) {
-                entry.levels = Levels::default();
+                entry.levels = Levels {
+                    held: was_held,
+                    ..Levels::default()
+                };
                 continue;
             }
-            entry.levels = entry
+            let mut parsed = entry
                 .decision_price
                 .and_then(|p| Levels::parse(row, p))
                 .unwrap_or_default();
+            parsed.held = was_held;
+            entry.levels = parsed;
         }
         self.entries
             .retain(|_, e| self.bps > 0 || e.levels.above.is_some() || e.levels.below.is_some());
@@ -440,10 +452,12 @@ impl Scope {
     }
 
     fn needs_watchlist(&self, hit: &Hit) -> bool {
-        self.plan
-            .entries
-            .get(&hit.symbol)
-            .is_some_and(|e| e.watched && !e.local)
+        self.plan.entries.get(&hit.symbol).is_some_and(|e| {
+            if hit.reason == Reason::LargeMove && e.levels.held {
+                return false;
+            }
+            e.watched && !e.local
+        })
     }
 }
 
@@ -457,6 +471,20 @@ impl Watcher {
     fn ready(&self, now: DateTime<Utc>) -> bool {
         self.last.is_none_or(|at| now - at >= COOLDOWN)
     }
+
+    fn finish_confirm_round(&mut self, confirmed: &[Hit], candidates: usize, now: DateTime<Utc>) {
+        if confirmed.len() < candidates {
+            self.health
+                .record("prices", "stale_or_unconfirmed", candidates - confirmed.len());
+        }
+        // Always stamp cooldown after a confirm round (whether triggered or all filtered out /
+        // membership fetch failed) so persistent candidate hits cannot hammer the watchlist API.
+        self.last = Some(now);
+        if !confirmed.is_empty() {
+            self.health.record("prices", "triggered", confirmed.len());
+        }
+    }
+
     pub(crate) async fn wait(
         &mut self,
         source: Option<&(QuantVibeClient, Scope)>,
@@ -525,13 +553,8 @@ impl Watcher {
             let now = Utc::now();
             let candidates = hits.len();
             let hits = scope.confirm(&quotes, now, &remote);
-            if hits.len() < candidates {
-                self.health
-                    .record("prices", "stale_or_unconfirmed", candidates - hits.len());
-            }
+            self.finish_confirm_round(&hits, candidates, now);
             if !hits.is_empty() {
-                self.health.record("prices", "triggered", hits.len());
-                self.last = Some(now);
                 for h in &hits {
                     tracing::info!(symbol=%h.symbol, reason=?h.reason, level=?h.level, price=%h.observed, "fresh quote triggered early review");
                 }
@@ -738,6 +761,78 @@ mod tests {
                 assert_eq!(hits[0].reason, Reason::LargeMove);
             }
         }
+    }
+
+    #[test]
+    fn held_large_move_skips_watchlist_and_unconfirmed_round_sets_cooldown() {
+        let now = time("2026-12-21T15:00:00Z");
+        let entries = [("AAPL", true), ("QQQ", false)]
+            .into_iter()
+            .map(|(symbol, is_held)| {
+                (
+                    symbol.to_owned(),
+                    Entry {
+                        decision_price: Some(px("100")),
+                        start: Some(Observation {
+                            source: "broker".into(),
+                            price: px("100"),
+                            at: now,
+                        }),
+                        watched: true,
+                        local: false,
+                        levels: Levels {
+                            held: is_held,
+                            ..Levels::default()
+                        },
+                    },
+                )
+            })
+            .collect();
+        let baseline = Baseline {
+            entries,
+            age: 300,
+            bps: 300,
+            interval: Duration::from_secs(15),
+            captured: now,
+        };
+        // Include a review_above row for AAPL to verify arm() preserves levels.held.
+        let row: Investment = serde_json::from_value(json!({
+            "asset_type": "equity",
+            "symbol": "AAPL",
+            "key_metrics": [{"label": "review_above", "value": "120"}]
+        }))
+        .unwrap();
+        let scope = baseline.arm(&[row], ScheduleMode::Legacy16h, false).unwrap();
+
+        let later = now + chrono::Duration::seconds(10);
+        let moved = BTreeMap::from([
+            (
+                "AAPL".into(),
+                json!({"source": "broker", "price": "105", "as_of_utc": later.to_rfc3339()}),
+            ),
+            (
+                "QQQ".into(),
+                json!({"source": "broker", "price": "105", "as_of_utc": later.to_rfc3339()}),
+            ),
+        ]);
+        let (hits, _) = scope.scan(&moved, later);
+        let aapl_hit = hits.iter().find(|h| h.symbol == "AAPL").unwrap();
+        let qqq_hit = hits.iter().find(|h| h.symbol == "QQQ").unwrap();
+        assert_eq!(aapl_hit.reason, Reason::LargeMove);
+        assert!(
+            !scope.needs_watchlist(aapl_hit),
+            "held LargeMove must not require remote watchlist"
+        );
+        assert!(
+            scope.needs_watchlist(qqq_hit),
+            "non-held remote-watched LargeMove still requires watchlist"
+        );
+
+        let mut watcher = Watcher::default();
+        assert!(watcher.ready(later));
+        watcher.finish_confirm_round(&[], 1, later);
+        assert!(!watcher.ready(later + chrono::Duration::seconds(15)));
+        assert!(watcher.ready(later + COOLDOWN));
     }
 }
 

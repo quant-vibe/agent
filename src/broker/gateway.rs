@@ -52,6 +52,8 @@ const MAX_SYNCED_FILL_CACHE: usize = 2_000;
 const DEFAULT_MAX_RETRIES: usize = 3;
 const DEFAULT_INITIAL_BACKOFF_MS: u64 = 250;
 const MAX_BACKOFF_MS: u64 = 5_000;
+const MAX_GATEWAY_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_QUOTES_BATCH_SIZE: usize = 50;
 
 /// Wire-exact `quantvibe.trade_gateway.v1` Protobuf messages matching
 /// `proto/quantvibe/trade_gateway/v1/trade_gateway.proto` tag-for-tag.
@@ -747,7 +749,9 @@ fn side_from_pb(raw: i32) -> Option<OrderSide> {
 fn side_str_to_pb(raw: &str) -> i32 {
     match raw.trim().to_ascii_lowercase().as_str() {
         "buy" | "buy_to_open" | "buy_to_close" | "buy_to_cover" => pb::OrderSide::Buy as i32,
-        "sell" | "sell_to_open" | "sell_to_close" | "sell_short" => pb::OrderSide::Sell as i32,
+        "sell" | "sell_to_open" | "sell_to_close" | "sell_short" | "sell_short_exempt" => {
+            pb::OrderSide::Sell as i32
+        }
         _ => pb::OrderSide::Unspecified as i32,
     }
 }
@@ -1173,7 +1177,7 @@ impl TradeGatewayBroker {
     fn retry_backoff(&self, attempt: usize, retry_after_header: Option<&HeaderValue>) -> Duration {
         if let Some(hdr) = retry_after_header.and_then(|v| v.to_str().ok()) {
             if let Ok(secs) = hdr.trim().parse::<u64>() {
-                return Duration::from_millis((secs * 1000).min(MAX_BACKOFF_MS));
+                return Duration::from_millis(secs.saturating_mul(1000).min(MAX_BACKOFF_MS));
             }
         }
         let ms = self
@@ -1193,7 +1197,8 @@ impl TradeGatewayBroker {
                     let status = resp.status();
                     let retry_after = resp.headers().get(RETRY_AFTER).cloned();
                     let is_proto = response_is_protobuf(resp.headers());
-                    let bytes = resp.bytes().await.unwrap_or_default().to_vec();
+                    let bytes =
+                        read_bounded_response_bytes(resp, MAX_GATEWAY_RESPONSE_BYTES).await?;
                     if status.is_success() {
                         return Ok((is_proto, bytes));
                     }
@@ -1237,7 +1242,7 @@ impl TradeGatewayBroker {
             .map_err(|e| e.without_url())?;
         let status = resp.status();
         let is_proto = response_is_protobuf(resp.headers());
-        let bytes = resp.bytes().await.unwrap_or_default().to_vec();
+        let bytes = read_bounded_response_bytes(resp, MAX_GATEWAY_RESPONSE_BYTES).await?;
         if !status.is_success() {
             return Err(BrokerError::HttpStatus {
                 status: status.as_u16(),
@@ -1258,7 +1263,7 @@ impl TradeGatewayBroker {
             .map_err(|e| e.without_url())?;
         let status = resp.status();
         let is_proto = response_is_protobuf(resp.headers());
-        let bytes = resp.bytes().await.unwrap_or_default();
+        let bytes = read_bounded_response_bytes(resp, MAX_GATEWAY_RESPONSE_BYTES).await?;
         if !status.is_success() {
             return Err(BrokerError::HttpStatus {
                 status: status.as_u16(),
@@ -1275,15 +1280,27 @@ impl TradeGatewayBroker {
         req: &ReplaceOrderRequest,
     ) -> Result<OrderStatusSnapshot, BrokerError> {
         let clean_id = broker_order_ref.trim();
+        let time_in_force = match req
+            .time_in_force
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None => pb::TimeInForce::Unspecified as i32,
+            Some(raw) => match tif_str_to_pb(raw) {
+                0 => {
+                    return Err(BrokerError::OrderRejected(format!(
+                        "unsupported trade_gateway time_in_force `{raw}`"
+                    )));
+                }
+                other => other,
+            },
+        };
         let proto_req = pb::ReplaceOrderRequest {
             order_id: clean_id.to_string(),
             plugin_id: req.plugin_id.clone().unwrap_or_default(),
             qty: req.quantity.map(fixed_to_pb_decimal).transpose()?,
-            time_in_force: req
-                .time_in_force
-                .as_deref()
-                .map(tif_str_to_pb)
-                .unwrap_or(pb::TimeInForce::Unspecified as i32),
+            time_in_force,
             limit_price: req.limit_price.map(fixed_to_pb_decimal).transpose()?,
             stop_price: req.stop_price.map(fixed_to_pb_decimal).transpose()?,
             trail: req.trail.map(fixed_to_pb_decimal).transpose()?,
@@ -1464,13 +1481,30 @@ impl TradeGatewayBroker {
             .await
     }
 
-    /// Toggles or clears the emergency kill switch on `quantvibe-trade-gateway` (`POST /v1/kill-switch`).
+    /// Toggles or clears the emergency kill switch on `quantvibe-trade-gateway` (`POST /v1/kill-switch`),
+    /// permitting risk-reducing closes by default.
     pub async fn set_gateway_kill_switch(
         &self,
         active: bool,
         reason: &str,
     ) -> Result<Value, BrokerError> {
-        let body = serde_json::json!({ "enabled": active, "reason": reason });
+        self.set_gateway_kill_switch_with_options(active, reason, true)
+            .await
+    }
+
+    /// Toggles or clears the emergency kill switch on `quantvibe-trade-gateway` (`POST /v1/kill-switch`)
+    /// with an explicit `allow_risk_reducing_closes` flag.
+    pub async fn set_gateway_kill_switch_with_options(
+        &self,
+        active: bool,
+        reason: &str,
+        allow_risk_reducing_closes: bool,
+    ) -> Result<Value, BrokerError> {
+        let body = serde_json::json!({
+            "enabled": active,
+            "reason": reason,
+            "allow_risk_reducing_closes": allow_risk_reducing_closes,
+        });
         self.send_json_request(reqwest::Method::POST, "/v1/kill-switch", Some(&body))
             .await
     }
@@ -1520,7 +1554,7 @@ impl TradeGatewayBroker {
         let resp = req.send().await.map_err(|e| e.without_url())?;
         let status = resp.status();
         let is_proto = response_is_protobuf(resp.headers());
-        let bytes = resp.bytes().await.unwrap_or_default();
+        let bytes = read_bounded_response_bytes(resp, MAX_GATEWAY_RESPONSE_BYTES).await?;
         if !status.is_success() {
             return Err(BrokerError::HttpStatus {
                 status: status.as_u16(),
@@ -1541,10 +1575,6 @@ impl TradeGatewayBroker {
             ))
             .await?;
         decode_order(is_proto, &bytes)
-    }
-
-    async fn fetch_orders_pb(&self, status_filter: &str) -> Result<Vec<pb::Order>, BrokerError> {
-        self.fetch_orders_pb_with_limit(status_filter, None).await
     }
 
     async fn fetch_orders_pb_with_limit(
@@ -1571,6 +1601,48 @@ impl TradeGatewayBroker {
                 .map(json_order_to_pb)
                 .collect()
         }
+    }
+}
+
+async fn read_bounded_response_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BrokerError> {
+    if let Some(len) = resp.content_length() {
+        if usize::try_from(len).map_or(true, |n| n > max_bytes) {
+            return Err(BrokerError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("trade_gateway response Content-Length {len} exceeds {max_bytes}-byte limit"),
+            )));
+        }
+    }
+    let initial_cap = resp
+        .content_length()
+        .and_then(|n| usize::try_from(n).ok())
+        .map_or(0, |n| n.min(max_bytes).min(64 * 1024));
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| BrokerError::Transport(e.without_url()))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(BrokerError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("trade_gateway response body exceeded {max_bytes}-byte limit"),
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+fn format_gateway_fill_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("gateway-") || trimmed.starts_with("alpaca-") {
+        trimmed.to_string()
+    } else {
+        format!("gateway-{trimmed}")
     }
 }
 
@@ -1618,9 +1690,32 @@ fn parse_val_decimal(field: &str, v: Option<&Value>) -> Result<FixedDecimal, Bro
                 parse_alpaca_decimal(field, &n.to_string())
             }
         }
-        Some(Value::Object(map)) if map.contains_key("units") => {
-            let units = map.get("units").and_then(Value::as_i64).unwrap_or(0);
-            let nanos = map.get("nanos").and_then(Value::as_i64).unwrap_or(0) as i32;
+        Some(Value::Object(map)) if map.contains_key("units") || map.contains_key("nanos") => {
+            let parse_i64_field = |key: &str| -> Result<i64, BrokerError> {
+                match map.get(key) {
+                    None | Some(Value::Null) => Ok(0),
+                    Some(Value::Number(n)) => n.as_i64().ok_or_else(|| {
+                        BrokerError::OrderRejected(format!(
+                            "invalid gateway decimal {key} for `{field}`: {n}"
+                        ))
+                    }),
+                    Some(Value::String(s)) => s.trim().parse::<i64>().map_err(|_| {
+                        BrokerError::OrderRejected(format!(
+                            "invalid gateway decimal {key} for `{field}`: `{s}`"
+                        ))
+                    }),
+                    Some(other) => Err(BrokerError::OrderRejected(format!(
+                        "invalid gateway decimal {key} for `{field}`: {other}"
+                    ))),
+                }
+            };
+            let units = parse_i64_field("units")?;
+            let nanos_i64 = parse_i64_field("nanos")?;
+            let nanos = i32::try_from(nanos_i64).map_err(|_| {
+                BrokerError::OrderRejected(format!(
+                    "gateway decimal nanos out of i32 range for `{field}`: {nanos_i64}"
+                ))
+            })?;
             Ok(FixedDecimalWire::new(units, nanos)?.to_fixed()?)
         }
         Some(other) => Err(BrokerError::OrderRejected(format!(
@@ -2063,7 +2158,10 @@ impl Broker for TradeGatewayBroker {
                 status: get_str("status"),
                 currency: get_str("currency"),
                 cash: get_dec("account.cash", &["cash"])?,
-                buying_power: get_dec("account.buying_power", &["buying_power", "cash"])?,
+                buying_power: parse_opt_val_pb_decimal(
+                    "account.buying_power",
+                    v.get("buying_power"),
+                )?,
                 equity: get_dec("account.equity", &["equity", "equity_nav"])?,
                 non_marginable_buying_power: parse_opt_val_pb_decimal(
                     "account.nmbp",
@@ -2101,14 +2199,22 @@ impl Broker for TradeGatewayBroker {
                     "trade_gateway reports PAPER environment while quant-agent is configured for LIVE".into(),
                 ));
             }
-            _ => {}
+            Ok(pb::ExecutionEnvironment::Live | pb::ExecutionEnvironment::Paper) => {}
+            _ => {
+                return Err(BrokerError::LiveSafetyGateBlocked(format!(
+                    "trade_gateway reports unspecified or unknown execution environment `{}` (expected {})",
+                    acct.environment,
+                    if self.is_live { "LIVE" } else { "PAPER" }
+                )));
+            }
         }
 
-        let status_upper = if acct.status.trim().is_empty() {
-            "ACTIVE".to_string()
-        } else {
-            acct.status.trim().to_ascii_uppercase()
-        };
+        let status_upper = acct.status.trim().to_ascii_uppercase();
+        if status_upper.is_empty() {
+            return Err(BrokerError::AccountUnhealthy(
+                "trade_gateway account status is empty (must be ACTIVE)".into(),
+            ));
+        }
         if status_upper != "ACTIVE" {
             return Err(BrokerError::AccountUnhealthy(format!(
                 "trade_gateway account status is `{status_upper}` (must be ACTIVE)"
@@ -2137,8 +2243,7 @@ impl Broker for TradeGatewayBroker {
 
         let equity_nav = pb_decimal_to_fixed(acct.equity)?;
         let cash = pb_decimal_to_fixed(acct.cash)?;
-        let raw_bp = pb_decimal_to_fixed(acct.buying_power)?;
-        let buying_power = if !raw_bp.is_zero() { raw_bp } else { cash };
+        let buying_power = opt_pb_decimal_to_fixed(acct.buying_power)?.unwrap_or(cash);
         let last_equity = opt_pb_decimal_to_fixed(acct.last_equity)?.unwrap_or(equity_nav);
         let non_marginable_buying_power =
             opt_pb_decimal_to_fixed(acct.non_marginable_buying_power)?;
@@ -2204,7 +2309,7 @@ impl Broker for TradeGatewayBroker {
     }
 
     async fn list_open_orders(&self) -> Result<Vec<OpenOrder>, BrokerError> {
-        let orders = self.fetch_orders_pb("open").await?;
+        let orders = self.fetch_orders_pb_with_limit("open", Some(500)).await?;
         let mut out = Vec::with_capacity(orders.len());
         let mut seen_ids: HashSet<String> = HashSet::new();
         for o in orders {
@@ -2516,7 +2621,7 @@ impl Broker for TradeGatewayBroker {
         &self,
         session_start_utc: &str,
     ) -> Result<DailyOrderStats, BrokerError> {
-        let orders = self.fetch_orders_pb("all").await?;
+        let orders = self.fetch_orders_pb_with_limit("all", Some(500)).await?;
         let session_start_dt = chrono::DateTime::parse_from_rfc3339(session_start_utc.trim())
             .ok()
             .map(|dt| dt.with_timezone(&Utc));
@@ -2528,11 +2633,12 @@ impl Broker for TradeGatewayBroker {
                 continue;
             }
             if let Some(start_dt) = session_start_dt {
-                if let Ok(sub_dt) = chrono::DateTime::parse_from_rfc3339(o.submitted_at_utc.trim())
-                {
-                    if sub_dt.with_timezone(&Utc) < start_dt {
-                        continue;
-                    }
+                let Ok(sub_dt) = chrono::DateTime::parse_from_rfc3339(o.submitted_at_utc.trim())
+                else {
+                    continue;
+                };
+                if sub_dt.with_timezone(&Utc) < start_dt {
+                    continue;
                 }
             }
             orders_submitted_today += 1;
@@ -2618,20 +2724,23 @@ impl Broker for TradeGatewayBroker {
         let mut fills = Vec::new();
         for item in items {
             if let Some(prefix) = agent_order_prefix.filter(|p| !p.is_empty()) {
-                if !item.client_order_id.is_empty()
-                    && !is_agent_owned_client_order_id(&item.client_order_id, prefix)
+                if item.client_order_id.trim().is_empty()
+                    || !is_agent_owned_client_order_id(&item.client_order_id, prefix)
                 {
                     continue;
                 }
             }
-            let client_fill_id = if !item.id.trim().is_empty() {
-                if item.id.starts_with("gateway-") || item.id.starts_with("alpaca-") {
-                    item.id.trim().to_string()
-                } else {
-                    format!("gateway-{}", item.id.trim())
+            let item_id_trimmed = item.id.trim();
+            let order_id_trimmed = item.order_id.trim();
+            let client_fill_id = if !item_id_trimmed.is_empty() {
+                if !order_id_trimmed.is_empty()
+                    && synced_guard.contains(&format_gateway_fill_id(order_id_trimmed))
+                {
+                    continue;
                 }
-            } else if !item.order_id.trim().is_empty() {
-                format!("gateway-{}", item.order_id.trim())
+                format_gateway_fill_id(item_id_trimmed)
+            } else if !order_id_trimmed.is_empty() {
+                format_gateway_fill_id(order_id_trimmed)
             } else {
                 continue;
             };
@@ -2725,83 +2834,93 @@ impl Broker for TradeGatewayBroker {
         &self,
         symbols: &[String],
     ) -> Result<BTreeMap<String, LiveQuote>, BrokerError> {
-        if symbols.is_empty() {
-            return Ok(BTreeMap::new());
-        }
-        let joined = symbols
-            .iter()
-            .map(|s| encode_segment(&to_alpaca_symbol(s)))
-            .collect::<Vec<_>>()
-            .join(",");
-        let path = format!("/v1/quotes/latest?symbols={joined}");
-        let Ok((is_proto, bytes)) = self.get_wire(&path).await else {
-            return Ok(BTreeMap::new());
-        };
         let mut out = BTreeMap::new();
-        if is_proto {
-            if let Ok(resp) = decode_pb::<pb::QuotesResponse>(&bytes) {
-                for q in resp.quotes {
-                    let key = canonicalize_symbol(&q.symbol);
-                    if key.is_empty() {
-                        continue;
-                    }
-                    out.insert(
-                        key.clone(),
-                        LiveQuote {
-                            symbol: key,
-                            bid_price: opt_pos_pb_decimal(q.bid_price).ok().flatten(),
-                            ask_price: opt_pos_pb_decimal(q.ask_price).ok().flatten(),
-                            last_price: opt_pos_pb_decimal(q.last_price).ok().flatten(),
-                            timestamp_utc: (!q.timestamp_utc.trim().is_empty())
-                                .then_some(q.timestamp_utc),
-                        },
-                    );
-                }
+        if symbols.is_empty() {
+            return Ok(out);
+        }
+        let mut seen = HashSet::new();
+        let mut unique = Vec::with_capacity(symbols.len());
+        for s in symbols {
+            let wire = to_alpaca_symbol(s);
+            if !wire.is_empty() && seen.insert(wire.clone()) {
+                unique.push(wire);
             }
-        } else if let Ok(raw) = decode_json::<Value>(&bytes) {
-            let target = raw.get("quotes").unwrap_or(&raw);
-            if let Some(obj) = target.as_object() {
-                for (sym, q) in obj {
-                    let key = canonicalize_symbol(sym);
-                    let bid_price = q
-                        .get("bid_price")
-                        .or_else(|| q.get("bid"))
-                        .or_else(|| q.get("bp"))
-                        .and_then(|v| parse_val_decimal("quote.bid", Some(v)).ok())
-                        .filter(|d| d.is_positive());
-                    let ask_price = q
-                        .get("ask_price")
-                        .or_else(|| q.get("ask"))
-                        .or_else(|| q.get("ap"))
-                        .and_then(|v| parse_val_decimal("quote.ask", Some(v)).ok())
-                        .filter(|d| d.is_positive());
-                    let last_price = q
-                        .get("last_price")
-                        .or_else(|| q.get("price"))
-                        .and_then(|v| parse_val_decimal("quote.last", Some(v)).ok())
-                        .filter(|d| d.is_positive());
-                    let timestamp_utc = q
-                        .get("timestamp_utc")
-                        .or_else(|| q.get("t"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                    if bid_price.is_some()
-                        || ask_price.is_some()
-                        || last_price.is_some()
-                        || timestamp_utc.is_some()
-                    {
+        }
+        for chunk in unique.chunks(MAX_QUOTES_BATCH_SIZE) {
+            let joined = chunk
+                .iter()
+                .map(|s| encode_segment(s))
+                .collect::<Vec<_>>()
+                .join(",");
+            let path = format!("/v1/quotes/latest?symbols={joined}");
+            let Ok((is_proto, bytes)) = self.get_wire(&path).await else {
+                continue;
+            };
+            if is_proto {
+                if let Ok(resp) = decode_pb::<pb::QuotesResponse>(&bytes) {
+                    for q in resp.quotes {
+                        let key = canonicalize_symbol(&q.symbol);
+                        if key.is_empty() {
+                            continue;
+                        }
                         out.insert(
                             key.clone(),
                             LiveQuote {
                                 symbol: key,
-                                bid_price,
-                                ask_price,
-                                last_price,
-                                timestamp_utc,
+                                bid_price: opt_pos_pb_decimal(q.bid_price).ok().flatten(),
+                                ask_price: opt_pos_pb_decimal(q.ask_price).ok().flatten(),
+                                last_price: opt_pos_pb_decimal(q.last_price).ok().flatten(),
+                                timestamp_utc: (!q.timestamp_utc.trim().is_empty())
+                                    .then_some(q.timestamp_utc),
                             },
                         );
+                    }
+                }
+            } else if let Ok(raw) = decode_json::<Value>(&bytes) {
+                let target = raw.get("quotes").unwrap_or(&raw);
+                if let Some(obj) = target.as_object() {
+                    for (sym, q) in obj {
+                        let key = canonicalize_symbol(sym);
+                        let bid_price = q
+                            .get("bid_price")
+                            .or_else(|| q.get("bid"))
+                            .or_else(|| q.get("bp"))
+                            .and_then(|v| parse_val_decimal("quote.bid", Some(v)).ok())
+                            .filter(|d| d.is_positive());
+                        let ask_price = q
+                            .get("ask_price")
+                            .or_else(|| q.get("ask"))
+                            .or_else(|| q.get("ap"))
+                            .and_then(|v| parse_val_decimal("quote.ask", Some(v)).ok())
+                            .filter(|d| d.is_positive());
+                        let last_price = q
+                            .get("last_price")
+                            .or_else(|| q.get("price"))
+                            .and_then(|v| parse_val_decimal("quote.last", Some(v)).ok())
+                            .filter(|d| d.is_positive());
+                        let timestamp_utc = q
+                            .get("timestamp_utc")
+                            .or_else(|| q.get("t"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        if bid_price.is_some()
+                            || ask_price.is_some()
+                            || last_price.is_some()
+                            || timestamp_utc.is_some()
+                        {
+                            out.insert(
+                                key.clone(),
+                                LiveQuote {
+                                    symbol: key,
+                                    bid_price,
+                                    ask_price,
+                                    last_price,
+                                    timestamp_utc,
+                                },
+                            );
+                        }
                     }
                 }
             }
@@ -2830,20 +2949,26 @@ impl Broker for TradeGatewayBroker {
             .filter(|s| !s.is_empty())
             .unwrap_or(default_tif);
         let tif_enum = match tif_str_to_pb(tif_str) {
-            0 => pb::TimeInForce::Day as i32,
+            0 => {
+                return Err(BrokerError::OrderRejected(format!(
+                    "unsupported trade_gateway time_in_force `{tif_str}`"
+                )));
+            }
             other => other,
         };
         let effective_class = order.order_class.unwrap_or_default();
-        // Forward take_profit/stop_loss on Bracket/Oco/Oto orders AND on Simple opening BUY orders
-        // so `quantvibe-trade-gateway` persists the write-ahead exit target plan durably BEFORE
-        // stripping broker-unsupported bracket fields on the wire to options/non-bracket brokers!
+        // Forward take_profit/stop_loss on Bracket/Oco/Oto orders AND on Simple opening orders
+        // (both long BUY and opening short SELL) so `quantvibe-trade-gateway` persists the
+        // write-ahead exit target plan durably BEFORE stripping broker-unsupported bracket fields
+        // on the wire to options/non-bracket brokers!
         let attach_wire_legs = matches!(
             effective_class,
             crate::risk::OrderClass::Bracket
                 | crate::risk::OrderClass::Oco
                 | crate::risk::OrderClass::Oto
         ) || (effective_class == crate::risk::OrderClass::Simple
-            && order.side == OrderSide::Buy
+            && !order.reduce_only
+            && matches!(order.side, OrderSide::Buy | OrderSide::Sell)
             && !matches!(
                 order.position_intent,
                 Some(PositionIntentKind::BuyToClose | PositionIntentKind::SellToClose)
@@ -2926,6 +3051,7 @@ impl Broker for TradeGatewayBroker {
             extra,
         };
         let encoded = proto_req.encode_to_vec();
+        let trimmed_coid = order.client_order_id.trim();
 
         let (resp_status, is_proto, bytes) = match self
             .send_proto_body(reqwest::Method::POST, "/v1/orders", encoded.clone())
@@ -2933,14 +3059,20 @@ impl Broker for TradeGatewayBroker {
         {
             Ok(v) => v,
             Err(BrokerError::Transport(err)) => {
-                match self.get_order_by_client_id(&order.client_order_id).await {
+                if trimmed_coid.is_empty() {
+                    return Err(BrokerError::Transport(err));
+                }
+                match self.get_order_by_client_id(trimmed_coid).await {
                     Ok(recovered) => (StatusCode::OK, true, recovered.encode_to_vec()),
                     Err(_) => return Err(BrokerError::Transport(err)),
                 }
             }
             Err(BrokerError::HttpStatus { status, body }) if status == 429 || status >= 500 => {
+                if trimmed_coid.is_empty() {
+                    return Err(BrokerError::HttpStatus { status, body });
+                }
                 tokio::time::sleep(self.retry_backoff(0, None)).await;
-                match self.get_order_by_client_id(&order.client_order_id).await {
+                match self.get_order_by_client_id(trimmed_coid).await {
                     Ok(recovered) => (StatusCode::OK, true, recovered.encode_to_vec()),
                     Err(BrokerError::HttpStatus { status: 404, .. }) => {
                         self.send_proto_body(reqwest::Method::POST, "/v1/orders", encoded)
@@ -3015,7 +3147,7 @@ impl Broker for TradeGatewayBroker {
         let client_fill_id = if created.id.trim().is_empty() {
             client_id
         } else {
-            format!("gateway-{}", created.id.trim())
+            format_gateway_fill_id(&created.id)
         };
         let executed_at_utc = if !created.filled_at_utc.trim().is_empty() {
             created.filled_at_utc

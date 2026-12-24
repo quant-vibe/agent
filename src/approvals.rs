@@ -6,7 +6,7 @@ use crate::dlp::{mask_sensitive_for_persistence, redact_secrets, scan_json, DlpS
 use crate::exit_manager::{ExitOrderManager, OrderFillCallbackEvent};
 use crate::permission::{
     build_order_permission_input, build_sector_by_symbol, evaluate_permission,
-    extract_market_regime_and_vix, extract_symbol_sector_industry,
+    extract_market_regime_and_vix_with_cycle, extract_symbol_sector_industry,
     infer_us_market_session_with_mode, ledger_required_for_effect,
     resolve_effective_schedule_mode, velocity_ledger_enforced, PermissionInputContext,
     PermissionOutcome, PermissionRiskEffect, ProFormaBook, VelocityEntry, VelocityLedger,
@@ -21,7 +21,7 @@ use crate::state::{
     PendingExitPlanStatus, PendingOrderRecord, RuntimeStateStore, STATE_LOCK_TIMEOUT,
 };
 use crate::symbols::{canonicalize_symbol, symbols_equal};
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, Utc};
 use chrono_tz::America::New_York;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -181,8 +181,76 @@ fn default_schema_version() -> u32 {
     1
 }
 
-/// Computes canonical deterministic SHA-256 over the exact order intent fields to prevent
-/// on-disk tampering or accidental approval of a different order.
+fn update_lp(h: &mut Sha256, bytes: &[u8]) {
+    h.update((bytes.len() as u64).to_be_bytes());
+    h.update(bytes);
+}
+
+fn update_lp_str(h: &mut Sha256, s: &str) {
+    update_lp(h, s.as_bytes());
+}
+
+fn update_lp_opt_str(h: &mut Sha256, opt: Option<&str>) {
+    match opt {
+        Some(s) => {
+            h.update([1u8]);
+            update_lp_str(h, s);
+        }
+        None => h.update([0u8]),
+    }
+}
+
+fn hash_intent_core(
+    h: &mut Sha256,
+    agent_id: &str,
+    execution_env: ExecutionEnv,
+    order: &OrderIntent,
+    mandate: Option<crate::mandate::Mandate>,
+) {
+    update_lp_str(h, agent_id.trim());
+    update_lp_str(h, execution_env.as_str());
+    update_lp_str(h, order.client_order_id.trim());
+    update_lp_opt_str(
+        h,
+        order
+            .position_intent
+            .map(crate::risk::PositionIntentKind::as_wire_str),
+    );
+    update_lp_str(h, &canonicalize_symbol(&order.symbol));
+    update_lp_str(h, order.asset_type.as_wire_str());
+    update_lp_str(h, order.side.as_wire_str());
+    update_lp_str(h, order.order_type.as_wire_str());
+    update_lp_str(h, &order.quantity.to_string());
+    let lim = order.limit_price.map(|p| p.to_string());
+    let stop = order.stop_price.map(|p| p.to_string());
+    let strike = order.strike.map(|s| s.to_string());
+    let tp = order.take_profit_price.map(|p| p.to_string());
+    let sl = order.stop_loss_price.map(|p| p.to_string());
+    let sl_lim = order.stop_loss_limit_price.map(|p| p.to_string());
+    update_lp_opt_str(h, lim.as_deref());
+    update_lp_opt_str(h, stop.as_deref());
+    update_lp_opt_str(h, order.option_type.as_deref());
+    update_lp_opt_str(h, strike.as_deref());
+    update_lp_opt_str(h, order.expiration.as_deref());
+    h.update([u8::from(order.extended_hours)]);
+    update_lp_str(h, order.time_in_force.as_deref().unwrap_or("day"));
+    update_lp_opt_str(
+        h,
+        order
+            .order_class
+            .map(crate::risk::OrderClass::as_wire_str),
+    );
+    update_lp_opt_str(h, tp.as_deref());
+    update_lp_opt_str(h, sl.as_deref());
+    update_lp_opt_str(h, sl_lim.as_deref());
+    update_lp_opt_str(h, order.invalidation_reason.as_deref());
+    h.update([u8::from(order.reduce_only)]);
+    let mandate_str = mandate.map(|m| m.to_string());
+    update_lp_opt_str(h, mandate_str.as_deref());
+}
+
+/// Computes canonical deterministic length-prefixed SHA-256 over the exact order intent fields
+/// (preventing delimiter-collision ambiguity).
 pub fn compute_intent_sha256(
     agent_id: &str,
     execution_env: ExecutionEnv,
@@ -197,68 +265,32 @@ pub(crate) fn scoped_intent_sha256(
     order: &OrderIntent,
     mandate: Option<crate::mandate::Mandate>,
 ) -> String {
-    let mut canonical = format!(
-        "v2|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
-        agent_id.trim(),
-        execution_env.as_str(),
-        order.client_order_id.trim(),
-        order
-            .position_intent
-            .map(crate::risk::PositionIntentKind::as_wire_str)
-            .unwrap_or(""),
-        canonicalize_symbol(&order.symbol),
-        order.asset_type.as_wire_str(),
-        order.side.as_wire_str(),
-        order.order_type.as_wire_str(),
-        order.quantity,
-        order
-            .limit_price
-            .map(|p| p.to_string())
-            .unwrap_or_default(),
-        order.stop_price.map(|p| p.to_string()).unwrap_or_default(),
-        order.option_type.as_deref().unwrap_or(""),
-        order.strike.map(|s| s.to_string()).unwrap_or_default(),
-        order.expiration.as_deref().unwrap_or(""),
-        order.extended_hours,
-        order.time_in_force.as_deref().unwrap_or("day"),
-    );
-    if order.order_class.is_some()
-        || order.take_profit_price.is_some()
-        || order.stop_loss_price.is_some()
-        || order.stop_loss_limit_price.is_some()
-    {
-        canonical.push_str(&format!(
-            "|{}|{}|{}|{}",
-            order
-                .order_class
-                .map(crate::risk::OrderClass::as_wire_str)
-                .unwrap_or(""),
-            order
-                .take_profit_price
-                .map(|p| p.to_string())
-                .unwrap_or_default(),
-            order
-                .stop_loss_price
-                .map(|p| p.to_string())
-                .unwrap_or_default(),
-            order
-                .stop_loss_limit_price
-                .map(|p| p.to_string())
-                .unwrap_or_default(),
-        ));
-    }
-    if order.invalidation_reason.is_some() || order.reduce_only {
-        canonical.push_str(&format!(
-            "|{}|{}",
-            order.invalidation_reason.as_deref().unwrap_or(""),
-            order.reduce_only,
-        ));
-    }
-    if let Some(desk) = mandate {
-        canonical.push_str(&format!("|mandate={desk}"));
-    }
     let mut h = Sha256::new();
-    h.update(canonical.as_bytes());
+    update_lp_str(&mut h, "v3-lp");
+    hash_intent_core(&mut h, agent_id, execution_env, order, mandate);
+    hex::encode(h.finalize())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_intent_sha256(
+    agent_id: &str,
+    execution_env: ExecutionEnv,
+    order: &OrderIntent,
+    mandate: Option<crate::mandate::Mandate>,
+    observed_spot_price: FixedDecimal,
+    expires_at_utc: &str,
+    notional_usd: FixedDecimal,
+    sector: Option<&str>,
+    industry: Option<&str>,
+) -> String {
+    let mut h = Sha256::new();
+    update_lp_str(&mut h, "v4-record-lp");
+    hash_intent_core(&mut h, agent_id, execution_env, order, mandate);
+    update_lp_str(&mut h, &observed_spot_price.to_string());
+    update_lp_str(&mut h, expires_at_utc.trim());
+    update_lp_str(&mut h, &notional_usd.to_string());
+    update_lp_opt_str(&mut h, sector);
+    update_lp_opt_str(&mut h, industry);
     hex::encode(h.finalize())
 }
 
@@ -363,8 +395,28 @@ impl ApprovalQueue {
         metadata: ApprovalMetadata,
     ) -> Result<PendingApprovalRecord, ApprovalError> {
         let intent_id = format!("appr-{}", &Uuid::new_v4().simple().to_string()[..12]);
-        let intent_sha256 = scoped_intent_sha256(agent_id, execution_env, &order, metadata.mandate);
-        let expires_at = now_utc + ChronoDuration::seconds(ttl_seconds.max(1) as i64);
+        let expires_at = i64::try_from(ttl_seconds.max(1))
+            .ok()
+            .and_then(ChronoDuration::try_seconds)
+            .and_then(|d| now_utc.checked_add_signed(d))
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("approval ttl_seconds ({ttl_seconds}) overflows timestamp range"),
+                )
+            })?;
+        let expires_at_utc = expires_at.to_rfc3339();
+        let intent_sha256 = record_intent_sha256(
+            agent_id,
+            execution_env,
+            &order,
+            metadata.mandate,
+            observed_spot_price,
+            &expires_at_utc,
+            notional_usd,
+            metadata.sector.as_deref(),
+            metadata.industry.as_deref(),
+        );
         let record = PendingApprovalRecord {
             intent_id,
             intent_sha256,
@@ -377,7 +429,7 @@ impl ApprovalQueue {
             matched_rule_ids,
             explanation: mask_sensitive_for_persistence(&explanation, &[]),
             created_at_utc: now_utc.to_rfc3339(),
-            expires_at_utc: expires_at.to_rfc3339(),
+            expires_at_utc,
             status: PendingApprovalStatus::Pending,
             broker_order_ref: None,
             resolved_at_utc: None,
@@ -412,8 +464,9 @@ impl ApprovalQueue {
         })
     }
 
-    /// Computes total and per-symbol notional of currently live `Pending` approval intents
-    /// so rolling anti-smurfing budgets account for pending reviews too (`#333`).
+    /// Computes total and per-symbol notional of currently live `Pending` (and in-flight
+    /// `Approved`) approval intents so rolling anti-smurfing budgets account for pending and
+    /// in-flight reviews too (`#333`).
     /// A corrupt/unreadable queue is a hard error (callers decide whether to fail closed).
     pub fn pending_notional_totals(
         &self,
@@ -436,8 +489,23 @@ impl ApprovalQueue {
         let data = self.load_file()?;
         let mut by_sym: BTreeMap<String, FixedDecimal> = BTreeMap::new();
         let mut total = FixedDecimal::ZERO;
+        let in_flight_cutoff = now_utc
+            .checked_sub_signed(ChronoDuration::seconds(86_400))
+            .unwrap_or(DateTime::<Utc>::MIN_UTC);
         for rec in &data.records {
-            if rec.status != PendingApprovalStatus::Pending || is_expired(rec, now_utc) {
+            let is_active = match rec.status {
+                PendingApprovalStatus::Pending => !is_expired(rec, now_utc),
+                PendingApprovalStatus::Approved => {
+                    // Count in-flight submissions (even if TTL ticks past during submission),
+                    // bounding against abandoned stale records older than 24h.
+                    let ts_raw = rec.resolved_at_utc.as_deref().unwrap_or(&rec.created_at_utc);
+                    DateTime::parse_from_rfc3339(ts_raw.trim())
+                        .ok()
+                        .is_none_or(|dt| dt.with_timezone(&Utc) >= in_flight_cutoff)
+                }
+                _ => false,
+            };
+            if !is_active {
                 continue;
             }
             if rec.agent_id != agent_id || rec.execution_env != execution_env {
@@ -447,10 +515,14 @@ impl ApprovalQueue {
                 continue;
             }
             if rec.notional_usd.is_positive() {
-                total = total.checked_add(rec.notional_usd).unwrap_or(total);
+                total = FixedDecimal::from_scaled_nanos(
+                    total.scaled_nanos().saturating_add(rec.notional_usd.scaled_nanos()),
+                );
                 let sym = canonicalize_symbol(&rec.order.symbol);
                 let entry = by_sym.entry(sym).or_insert(FixedDecimal::ZERO);
-                *entry = entry.checked_add(rec.notional_usd).unwrap_or(*entry);
+                *entry = FixedDecimal::from_scaled_nanos(
+                    entry.scaled_nanos().saturating_add(rec.notional_usd.scaled_nanos()),
+                );
             }
         }
         Ok((by_sym, total))
@@ -489,7 +561,8 @@ impl ApprovalQueue {
     }
 
     /// Lock-protected compare-and-swap `Pending -> Approved` claim. Only ONE concurrent approver
-    /// can win; a reject or competing approve in between yields `NotPending`.
+    /// can win; a reject or competing approve in between yields `NotPending`, and an expired TTL
+    /// transitions to `Expired` and fails closed with `Expired`.
     fn claim_pending(
         &self,
         intent_id: &str,
@@ -509,6 +582,12 @@ impl ApprovalQueue {
                     }),
                     false,
                 );
+            }
+            if is_expired(rec, now_utc) {
+                rec.status = PendingApprovalStatus::Expired;
+                rec.resolved_at_utc = Some(now_utc.to_rfc3339());
+                rec.resolution_note = Some("TTL expired before claim completed".into());
+                return (Err(ApprovalError::Expired(intent_id.to_string())), true);
             }
             let same = bool::from(
                 rec.intent_sha256
@@ -589,8 +668,23 @@ impl ApprovalQueue {
         risk_policy: &RiskPolicy,
         now_utc: DateTime<Utc>,
     ) -> Result<(PendingApprovalRecord, OrderSubmission), ApprovalError> {
+        let exec_started = std::time::Instant::now();
         let exec_mutex = approval_exec_mutex_for_path(&self.path);
         let _exec_guard = exec_mutex.lock().await;
+        // Cross-process exclusive advisory lock (`<queue>.exec.lock`, distinct from `<queue>.lock`
+        // used by `with_locked`) serializing Stage A, `claim_pending`, `ledger.record_entry`, and
+        // broker submission across concurrent CLI/daemon/UI processes.
+        let mut exec_lock_os = self.path.as_os_str().to_os_string();
+        exec_lock_os.push(".exec");
+        let exec_lock_base = PathBuf::from(exec_lock_os);
+        let _exec_file_lock = tokio::task::spawn_blocking(move || {
+            acquire_exclusive_lock(
+                &exec_lock_base,
+                STATE_LOCK_TIMEOUT.max(Duration::from_secs(30)),
+            )
+        })
+        .await
+        .map_err(|e| std::io::Error::other(format!("approval exec lock task failed: {e}")))??;
         let data = self.load_file()?;
         let Some(rec) = data.records.iter().find(|r| r.intent_id == intent_id).cloned() else {
             return Err(ApprovalError::NotFound(intent_id.to_string()));
@@ -634,7 +728,17 @@ impl ApprovalQueue {
         if rec.mandate.is_some() && rec.mandate != mandate {
             return Err(ApprovalError::ScopeMismatch("trader mandate changed; request a fresh review".into()));
         }
-        let recomputed_sha = scoped_intent_sha256(&rec.agent_id, rec.execution_env, &rec.order, rec.mandate);
+        let recomputed_sha = record_intent_sha256(
+            &rec.agent_id,
+            rec.execution_env,
+            &rec.order,
+            rec.mandate,
+            rec.observed_spot_price,
+            &rec.expires_at_utc,
+            rec.notional_usd,
+            rec.sector.as_deref(),
+            rec.industry.as_deref(),
+        );
         let supplied = expected_sha256.trim().to_ascii_lowercase();
         let stored_matches = bool::from(
             recomputed_sha
@@ -688,7 +792,7 @@ impl ApprovalQueue {
             .and_then(crate::engine::live_quote_mid_or_last);
         let live_spot = match broker_live_spot {
             Some(px) => px,
-            None if client.has_api_key() => fetch_live_spot_price(client, &sym)
+            None if client.has_api_key() => fetch_live_spot_price(client, &sym, now_utc)
                 .await
                 .ok_or_else(|| ApprovalError::MissingLiveSpot(sym.clone()))?,
             None => return Err(ApprovalError::MissingLiveSpot(sym.clone())),
@@ -737,7 +841,17 @@ impl ApprovalQueue {
         }
 
         // 5. Re-fetch broker account snapshot, open orders, clock, asset spec & daily stats
-        let snapshot = broker.get_account_snapshot().await?;
+        let mut snapshot = broker.get_account_snapshot().await?;
+        match RuntimeStateStore::from_config(config).load() {
+            Ok(rt_state) => {
+                rt_state
+                    .funding_ledger
+                    .apply_to_pre_snapshot(&mut snapshot, rt_state.cumulative_realized_pnl());
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "runtime state unreadable at approval; skipping funding ledger adjustment");
+            }
+        }
         let open_orders = broker.list_open_orders().await?;
         let clock = broker.get_market_clock().await?;
         let mut asset_specs: BTreeMap<String, AssetSpec> = BTreeMap::new();
@@ -750,7 +864,19 @@ impl ApprovalQueue {
             });
         }
         let today_et_start = today_et_session_start_utc(now_utc);
-        let daily_stats = broker.get_daily_order_stats(&today_et_start).await.ok();
+        let daily_stats = match broker.get_daily_order_stats(&today_et_start).await {
+            Ok(stats) => Some(stats),
+            Err(err) if broker.is_live() => {
+                return Err(ApprovalError::StageARejected {
+                    code: "DAILY_ORDER_STATS_UNAVAILABLE".into(),
+                    reason: format!("failed to fetch daily order stats at live approval time: {err}"),
+                });
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to fetch daily order stats at paper approval time");
+                None
+            }
+        };
 
         let order_root = symbol_underlying_root(&sym);
         let mut related_syms: BTreeSet<String> = BTreeSet::from([sym.clone(), order_root.clone()]);
@@ -979,7 +1105,8 @@ impl ApprovalQueue {
             let industry = fresh_industry.or_else(|| rec.industry.clone());
             let sector_by_sym =
                 build_sector_by_symbol(&snapshot.positions, &desk_cards, &ground_truth, &quotes);
-            let (market_regime, vix_level) = extract_market_regime_and_vix(&quotes, &desk_cards);
+            let (market_regime, vix_level) =
+                extract_market_regime_and_vix_with_cycle(&quotes, &desk_cards, market_cycle.as_ref());
             let runtime_state = RuntimeStateStore::from_config(config).load();
             let (losses, grounding_failures) = match runtime_state {
                 Ok(st) => (st.consecutive_losses, st.consecutive_grounding_failures),
@@ -1040,14 +1167,20 @@ impl ApprovalQueue {
         }
 
         // 6. Re-run Stage A with the REAL broker live flag and populated live quotes.
-        let managed_set: Option<BTreeSet<String>> = if config.manage_only_configured_symbols
-            && !config.symbols.is_empty()
-        {
-            Some(config.symbols.iter().map(|s| canonicalize_symbol(s)).collect())
+        //    Fail closed with an empty allowlist when `manage_only_configured_symbols` is enabled
+        //    with no symbols configured (matching `engine.rs` and `cedar_guard.rs`).
+        let managed_set: Option<BTreeSet<String>> = if config.manage_only_configured_symbols {
+            Some(
+                config
+                    .symbols
+                    .iter()
+                    .map(|s| canonicalize_symbol(s))
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+            )
         } else {
             None
         };
-        let agent_prefix = crate::engine::agent_order_id_prefix(&rec.agent_id);
         let kill_switch_active = crate::engine::is_kill_switch_active(config);
         let broker_caps = broker.fetch_active_capabilities().await;
         let state_store_ws = RuntimeStateStore::from_config(config);
@@ -1069,14 +1202,7 @@ impl ApprovalQueue {
             now_utc,
         );
         if let Some(gw_cooldowns) = broker.fetch_gateway_wash_sale_cooldowns().await {
-            for c in gw_cooldowns {
-                if !wash_sale_cooldowns
-                    .iter()
-                    .any(|ex| ex.symbol == c.symbol && ex.underlying == c.underlying)
-                {
-                    wash_sale_cooldowns.push(c);
-                }
-            }
+            merge_gateway_wash_sale_cooldowns(&mut wash_sale_cooldowns, gw_cooldowns);
         }
         let same_session_closed = risk_policy
             .same_session_reentry_cooldown_mins
@@ -1086,7 +1212,8 @@ impl ApprovalQueue {
         let risk_ctx = RiskEvalContext {
             now_utc,
             open_orders: &open_orders,
-            agent_order_prefix: Some(&agent_prefix),
+            // Approvals never cancel resting agent-owned orders, so keep ALL open orders counted.
+            agent_order_prefix: None,
             market_clock: Some(&clock),
             asset_specs: &asset_specs,
             live_quotes: &live_quotes,
@@ -1144,11 +1271,16 @@ impl ApprovalQueue {
             });
         }
 
-        // 7. Lock-protected CAS claim (Pending -> Approved) BEFORE any broker POST.
+        // 7. Lock-protected CAS claim (Pending -> Approved) BEFORE any broker POST, advancing
+        //    `now_utc` by elapsed preflight duration so TTL expiration during slow calls is caught.
+        let claim_now = ChronoDuration::from_std(exec_started.elapsed())
+            .ok()
+            .and_then(|elapsed| now_utc.checked_add_signed(elapsed))
+            .unwrap_or(DateTime::<Utc>::MAX_UTC);
         self.claim_pending(
             intent_id,
             &recomputed_sha,
-            now_utc,
+            claim_now,
             format!("{CLAIM_NOTE_PREFIX} at live spot {live_spot}; submitting to broker"),
         )?;
 
@@ -1176,11 +1308,10 @@ impl ApprovalQueue {
             tracing::warn!(error = %msg, "velocity ledger write failed (not enforced for this order)");
         }
 
-        // 9. Dynamic kill-switch re-check immediately before the broker POST.
-        if crate::engine::is_kill_switch_active(config)
-            && !(config.kill_switch_allow_risk_reducing
-                && risk_effect == PermissionRiskEffect::RiskReducing)
-        {
+        // 9. Dynamic kill-switch re-check + omni-policy Cedar guard immediately before broker POST.
+        let final_kill_switch = crate::engine::is_kill_switch_active(config);
+        let is_risk_reducing = risk_effect == PermissionRiskEffect::RiskReducing;
+        if final_kill_switch && !(config.kill_switch_allow_risk_reducing && is_risk_reducing) {
             let why = "kill switch engaged immediately before broker submission";
             if let Err(err) = ledger.remove_entry(&approved_order.client_order_id) {
                 tracing::warn!(error = %err, "failed to remove unsent approval ledger entry (conservative over-count)");
@@ -1191,11 +1322,28 @@ impl ApprovalQueue {
                 reason: why.into(),
             });
         }
+        if let Err(reason) = crate::cedar_guard::authorize_broker_order(
+            config,
+            &approved_order,
+            Some(live_spot),
+            final_kill_switch,
+            is_risk_reducing,
+            true,
+        ) {
+            if let Err(err) = ledger.remove_entry(&approved_order.client_order_id) {
+                tracing::warn!(error = %err, "failed to remove unsent approval ledger entry (conservative over-count)");
+            }
+            self.revert_claim(intent_id, &reason)?;
+            return Err(ApprovalError::StageARejected {
+                code: "OMNI_POLICY_CEDAR_DENIED".into(),
+                reason,
+            });
+        }
 
         // 10. Submit to broker and record final state
         match broker.submit_order(&approved_order, Some(live_spot)).await {
             Ok(mut sub) => {
-                let close_avg_cost = if risk_effect == PermissionRiskEffect::RiskReducing {
+                let close_avg_cost = if is_risk_reducing {
                     snapshot
                         .positions
                         .iter()
@@ -1241,8 +1389,7 @@ impl ApprovalQueue {
                         run_id: rec.intent_id.clone(),
                         completed: false,
                     };
-                    let is_opening_buy = approved_order.side == OrderSide::Buy
-                        && risk_effect != PermissionRiskEffect::RiskReducing;
+                    let is_opening_entry = !is_risk_reducing;
                     let has_explicit_exit_plan = approved_order.take_profit_price.is_some()
                         || approved_order.stop_loss_price.is_some();
                     let bracket_native = approved_order.order_class == Some(OrderClass::Bracket);
@@ -1255,7 +1402,7 @@ impl ApprovalQueue {
                         )),
                         OrderSubmission::Pending { .. } => None,
                     };
-                    let exit_plan_opt = if is_opening_buy && has_explicit_exit_plan {
+                    let exit_plan_opt = if is_opening_entry && has_explicit_exit_plan {
                         Some(PendingExitPlan {
                             entry_order_id: broker_ref.clone(),
                             client_order_id: approved_order.client_order_id.clone(),
@@ -1301,7 +1448,7 @@ impl ApprovalQueue {
                         );
                     }
                     if let Some((fill_id, fill_qty, fill_px, fill_at)) = instant_fill_opt {
-                        if is_opening_buy
+                        if is_opening_entry
                             && has_explicit_exit_plan
                             && !bracket_native
                             && risk_policy.auto_place_exit_orders
@@ -1317,7 +1464,10 @@ impl ApprovalQueue {
                                     AssetType::Option => "option".to_string(),
                                     _ => "equity".to_string(),
                                 },
-                                side: "buy".to_string(),
+                                side: match approved_order.side {
+                                    OrderSide::Buy => "buy".to_string(),
+                                    OrderSide::Sell => "sell_to_open".to_string(),
+                                },
                                 filled_qty: fill_qty.to_string(),
                                 filled_avg_price: fill_px.to_string(),
                                 order_status: "filled".to_string(),
@@ -1330,13 +1480,22 @@ impl ApprovalQueue {
                                 armed_exit_order_ids: Vec::new(),
                                 occurred_at_utc: fill_at,
                             };
-                            let _ = ExitOrderManager::on_entry_fill(
+                            if let Err(err) = ExitOrderManager::on_entry_fill(
                                 broker,
                                 &state_store,
                                 risk_policy,
                                 &instant_ev,
                             )
-                            .await;
+                            .await
+                            {
+                                tracing::warn!(
+                                    intent_id = %intent_id,
+                                    broker_order_ref = %broker_ref,
+                                    symbol = %sym,
+                                    error = %err,
+                                    "ExitOrderManager::on_entry_fill failed after approved instant fill"
+                                );
+                            }
                         }
                     }
                 }
@@ -1388,7 +1547,7 @@ impl ApprovalQueue {
 /// the entry (the order may have been accepted), which conservatively over-counts.
 pub fn is_definitive_broker_rejection(err: &BrokerError) -> bool {
     match err {
-        BrokerError::HttpStatus { status, .. } => (400..500).contains(status),
+        BrokerError::HttpStatus { status, .. } => (400..500).contains(status) && *status != 408,
         BrokerError::OrderRejected(_)
         | BrokerError::LiveSafetyGateBlocked(_)
         | BrokerError::MissingCredentials(_)
@@ -1398,16 +1557,56 @@ pub fn is_definitive_broker_rejection(err: &BrokerError) -> bool {
     }
 }
 
+fn merge_gateway_wash_sale_cooldowns(
+    existing: &mut Vec<crate::wash_sale::WashSaleCooldown>,
+    incoming: Vec<crate::wash_sale::WashSaleCooldown>,
+) {
+    let parse_loss_ts = |c: &crate::wash_sale::WashSaleCooldown| {
+        DateTime::parse_from_rfc3339(c.last_loss_date_utc.trim())
+            .ok()
+            .map(|dt| dt.with_timezone(&Utc))
+            .or_else(|| {
+                NaiveDate::parse_from_str(c.loss_date_et.trim(), "%Y-%m-%d")
+                    .ok()
+                    .and_then(|d| d.and_hms_opt(16, 0, 0))
+                    .map(|ndt| ndt.and_utc())
+            })
+    };
+    for c in incoming {
+        if let Some(ex) = existing.iter_mut().find(|ex| {
+            symbols_equal(&ex.symbol, &c.symbol)
+                && symbols_equal(&ex.underlying, &c.underlying)
+                && ex.is_call_option == c.is_call_option
+                && ex.is_put_option == c.is_put_option
+        }) {
+            if parse_loss_ts(&c) > parse_loss_ts(ex) {
+                *ex = c;
+            }
+        } else {
+            existing.push(c);
+        }
+    }
+}
+
 fn is_expired(rec: &PendingApprovalRecord, now_utc: DateTime<Utc>) -> bool {
     DateTime::parse_from_rfc3339(rec.expires_at_utc.trim())
         .ok()
         .is_none_or(|exp| exp.with_timezone(&Utc) <= now_utc)
 }
 
-async fn fetch_live_spot_price(client: &QuantVibeClient, symbol: &str) -> Option<FixedDecimal> {
+async fn fetch_live_spot_price(
+    client: &QuantVibeClient,
+    symbol: &str,
+    now_utc: DateTime<Utc>,
+) -> Option<FixedDecimal> {
     if let Ok(pack) = client.get_ground_truth(symbol).await {
-        if let Some(px) = pack.spot_fixed() {
-            return Some(px);
+        let not_expired = DateTime::parse_from_rfc3339(pack.expires_at_utc.trim())
+            .ok()
+            .is_some_and(|exp| exp.with_timezone(&Utc) > now_utc);
+        if not_expired {
+            if let Some(px) = pack.spot_fixed() {
+                return Some(px);
+            }
         }
     }
     if let Ok(quotes_val) = client.get_quotes(&[symbol.to_string()]).await {
@@ -1445,6 +1644,49 @@ pub fn today_et_session_start_utc(now_utc: DateTime<Utc>) -> String {
     midnight_et.to_rfc3339()
 }
 
+fn is_forbidden_non_loopback_webhook_ip(ip: std::net::IpAddr) -> bool {
+    let mapped = match ip {
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(std::net::IpAddr::V4)
+            .unwrap_or(std::net::IpAddr::V6(v6)),
+        other => other,
+    };
+    if mapped.is_loopback() || mapped.is_unspecified() || mapped.is_multicast() {
+        return true;
+    }
+    match mapped {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let is_cgnat = o[0] == 100 && (o[1] & 0b1100_0000) == 64;
+            let is_cloud_meta = o == [100, 100, 100, 200];
+            let is_this_net = o[0] == 0;
+            let is_reserved = o[0] >= 240;
+            let is_doc = (o[0] == 192 && o[1] == 0 && o[2] == 2)
+                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113);
+            let is_bench = o[0] == 198 && (o[1] == 18 || o[1] == 19);
+            v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || is_cgnat
+                || is_cloud_meta
+                || is_this_net
+                || is_reserved
+                || is_doc
+                || is_bench
+        }
+        std::net::IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            let is_ula = (seg[0] & 0xfe00) == 0xfc00;
+            let is_link_local = (seg[0] & 0xffc0) == 0xfe80;
+            let is_site_local = (seg[0] & 0xffc0) == 0xfec0;
+            let is_doc = seg[0] == 0x2001 && seg[1] == 0x0db8;
+            is_ula || is_link_local || is_site_local || is_doc
+        }
+    }
+}
+
 /// Sends a redacted, zero-secret webhook notification for a pending human-review intent.
 pub async fn notify_pending_approval_webhook(
     webhook_url: &str,
@@ -1454,13 +1696,81 @@ pub async fn notify_pending_approval_webhook(
     if trimmed.is_empty() {
         return Ok(());
     }
+    if trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return Err("webhook URL must not contain control characters".into());
+    }
     let parsed = Url::parse(trimmed).map_err(|e| format!("invalid webhook URL: {e}"))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("webhook URL must not contain userinfo credentials".into());
     }
+    if parsed.port() == Some(0) {
+        return Err("webhook URL port must be non-zero".into());
+    }
+    let Some(host_str) = parsed.host_str() else {
+        return Err("webhook URL missing host".into());
+    };
+    if host_str.ends_with('.') {
+        return Err("webhook URL host must not end with a trailing dot".into());
+    }
     let scheme = parsed.scheme().to_ascii_lowercase();
-    if scheme != "https" && !(scheme == "http" && is_loopback_host(&parsed)) {
+    let loopback = is_loopback_host(&parsed);
+    if scheme != "https" && !(scheme == "http" && loopback) {
         return Err("non-loopback webhook URL must use https://".into());
+    }
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| "webhook URL missing port".to_string())?;
+    let mut pinned_addrs: Vec<std::net::SocketAddr> = Vec::new();
+    if !loopback {
+        match parsed.host() {
+            Some(url::Host::Ipv4(ip)) => {
+                if is_forbidden_non_loopback_webhook_ip(std::net::IpAddr::V4(ip)) {
+                    return Err(format!(
+                        "webhook URL blocks private, link-local, or metadata IP `{ip}`"
+                    ));
+                }
+            }
+            Some(url::Host::Ipv6(ip)) => {
+                if is_forbidden_non_loopback_webhook_ip(std::net::IpAddr::V6(ip)) {
+                    return Err(format!(
+                        "webhook URL blocks private, link-local, or metadata IP `{ip}`"
+                    ));
+                }
+            }
+            Some(url::Host::Domain(domain)) => {
+                let dl = domain.to_ascii_lowercase();
+                if dl == "metadata"
+                    || dl == "instance-data"
+                    || dl == "metadata.internal"
+                    || dl.ends_with(".internal")
+                    || dl.ends_with(".local")
+                {
+                    return Err(format!("webhook URL blocks internal/metadata host `{dl}`"));
+                }
+                crate::cedar_guard::authorize_upload_egress(
+                    &record.agent_id,
+                    &dl,
+                    std::slice::from_ref(&dl),
+                )?;
+                let resolved: Vec<std::net::SocketAddr> = tokio::net::lookup_host((domain, port))
+                    .await
+                    .map_err(|e| format!("webhook DNS resolution failed: {e}"))?
+                    .collect();
+                if resolved.is_empty() {
+                    return Err("webhook DNS resolution returned no addresses".into());
+                }
+                for addr in &resolved {
+                    if is_forbidden_non_loopback_webhook_ip(addr.ip()) {
+                        return Err(
+                            "webhook URL resolved to a forbidden loopback, private, link-local, or metadata IP"
+                                .into(),
+                        );
+                    }
+                }
+                pinned_addrs = resolved;
+            }
+            None => return Err("webhook URL missing host".into()),
+        }
     }
 
     let payload = json!({
@@ -1489,12 +1799,14 @@ pub async fn notify_pending_approval_webhook(
         ));
     }
 
-    let http = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| e.to_string())?;
+        .redirect(reqwest::redirect::Policy::none());
+    if !pinned_addrs.is_empty() {
+        builder = builder.resolve_to_addrs(host_str, &pinned_addrs);
+    }
+    let http = builder.build().map_err(|e| e.to_string())?;
     let resp = http
         .post(trimmed)
         .json(&payload)
@@ -1844,5 +2156,49 @@ mod tests {
         );
         let ok_count = usize::from(res1.is_ok()) + usize::from(res2.is_ok());
         assert_eq!(ok_count, 1, "exactly one concurrent $1,900 approval may pass $2,000 cap: res1={res1:?} res2={res2:?}");
+    }
+
+    #[test]
+    fn merge_gateway_wash_sale_cooldowns_dedups_aliases_and_keeps_newer_loss_date() {
+        use crate::wash_sale::WashSaleCooldown;
+        let older = WashSaleCooldown {
+            symbol: "BRK-B".into(),
+            underlying: "BRK-B".into(),
+            is_call_option: false,
+            is_put_option: false,
+            last_loss_date_utc: "2026-06-01T15:00:00Z".into(),
+            loss_date_et: "2026-06-01".into(),
+            safe_reentry_date: "2026-07-02".into(),
+            realized_loss: fd("-10"),
+        };
+        let newer = WashSaleCooldown {
+            symbol: "BRK.B".into(),
+            underlying: "BRK.B".into(),
+            is_call_option: false,
+            is_put_option: false,
+            last_loss_date_utc: "2026-06-15T15:00:00Z".into(),
+            loss_date_et: "2026-06-15".into(),
+            safe_reentry_date: "2026-07-16".into(),
+            realized_loss: fd("-25"),
+        };
+        let call_opt = WashSaleCooldown {
+            symbol: "BRK.B".into(),
+            underlying: "BRK.B".into(),
+            is_call_option: true,
+            is_put_option: false,
+            last_loss_date_utc: "2026-06-10T15:00:00Z".into(),
+            loss_date_et: "2026-06-10".into(),
+            safe_reentry_date: "2026-07-11".into(),
+            realized_loss: fd("-50"),
+        };
+        let mut cds = vec![older.clone()];
+        merge_gateway_wash_sale_cooldowns(&mut cds, vec![newer.clone(), call_opt.clone()]);
+        assert_eq!(cds.len(), 2, "equity aliases must dedup while call option stays separate");
+        assert_eq!(cds[0].safe_reentry_date, "2026-07-16");
+        assert!(cds[1].is_call_option);
+        // Merging older again must NOT overwrite newer
+        merge_gateway_wash_sale_cooldowns(&mut cds, vec![older]);
+        assert_eq!(cds.len(), 2);
+        assert_eq!(cds[0].safe_reentry_date, "2026-07-16");
     }
 }

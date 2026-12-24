@@ -6,12 +6,12 @@ use crate::crowdsource_report::{
     TickerResearchOutput,
 };
 use crate::dexter::relative_error_pct;
-use crate::dlp::redact_secrets;
-use crate::symbols::split_cited_metric_key;
+use crate::dlp::{redact_secrets, scan_json, DlpScanMode};
 use agent_swarm_room::{
     AgentRoomClient, AgentRoomClientConfig, PostMessageRequest, ThreadMessageRole,
     ThreadVerdictVote,
 };
+use anyhow::{bail, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 use url::Url;
@@ -235,12 +235,23 @@ pub(super) async fn post_room_discussion_turns(
     own: &TickerResearchOutput,
     checks: &[FactCheckItem],
 ) -> usize {
+    if !own.confidence.is_finite() {
+        tracing::warn!(
+            symbol,
+            "skipping agent-room turns due to non-finite own confidence"
+        );
+        return 0;
+    }
+    let own_confidence = own.confidence.clamp(0.0, 1.0);
     let cfg = AgentRoomClientConfig::new(room_url, room_api_key)
         .with_request_timeout(Duration::from_secs(10));
     let client = match AgentRoomClient::new(cfg) {
         Ok(c) => c,
         Err(err) => {
-            tracing::warn!(error = %err, "skipping agent-room turns due to invalid room config");
+            tracing::warn!(
+                error = %redact_secrets(&err.to_string(), &[room_api_key]),
+                "skipping agent-room turns due to invalid room config"
+            );
             return 0;
         }
     };
@@ -249,8 +260,8 @@ pub(super) async fn post_room_discussion_turns(
         agent_id,
         ThreadMessageRole::Opinion,
         format!(
-            "{symbol} independent view: stance={} (conf={:.2}) — {}",
-            own.stance, own.confidence, own.headline_en
+            "{symbol} independent view: stance={} (conf={own_confidence:.2}) — {}",
+            own.stance, own.headline_en
         ),
         Vec::new(),
     )];
@@ -331,13 +342,36 @@ pub(super) async fn post_room_discussion_turns(
         agent_id,
         vote_kind,
         vote_summary,
-        Some(own.confidence),
+        Some(own_confidence),
         vote_risks,
         None,
     ));
 
     let mut posted = 0usize;
     for turn in &turns {
+        match scan_json(turn, DlpScanMode::TelemetryPayload) {
+            Ok(report) if !report.passed => {
+                tracing::warn!(
+                    room_id,
+                    thread_id,
+                    role = ?turn.role,
+                    violations = report.violations.len(),
+                    "local DLP guard blocked outbound agent-room discussion turn"
+                );
+                continue;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    room_id,
+                    thread_id,
+                    role = ?turn.role,
+                    error = %err,
+                    "failed serializing agent-room turn for DLP scan; skipping"
+                );
+                continue;
+            }
+            Ok(_) => {}
+        }
         match client.post_message(room_id, thread_id, turn).await {
             Ok(_) => posted += 1,
             Err(err) => {
@@ -366,7 +400,10 @@ pub(super) fn merge_consensus_report(
     own: &TickerResearchOutput,
     peers: &[PeerSubmission],
     checks: &[FactCheckItem],
-) -> ContributeTickerReportRequest {
+) -> Result<ContributeTickerReportRequest> {
+    if !own.confidence.is_finite() {
+        bail!("own submission confidence must be finite");
+    }
     let mut all: Vec<PeerSubmission> = Vec::with_capacity(peers.len() + 1);
     all.push(PeerSubmission {
         agent_id: agent_id.to_owned(),
@@ -500,7 +537,7 @@ pub(super) fn merge_consensus_report(
         .into_iter()
         .collect();
 
-    ContributeTickerReportRequest {
+    Ok(ContributeTickerReportRequest {
         lease_id: lease_id.to_owned(),
         agent_id: agent_id.to_owned(),
         symbol: symbol.to_owned(),
@@ -516,27 +553,14 @@ pub(super) fn merge_consensus_report(
         sources,
         dissenting_notes,
         contributor_agent_ids,
-    }
+    })
 }
-
 
 fn lookup_ground_truth_metric(gt: &BTreeMap<String, f64>, raw_key: &str) -> Option<f64> {
     if let Some(&v) = gt.get(raw_key) {
         return Some(v);
     }
-    let base_owned;
-    let base = match split_cited_metric_key(raw_key) {
-        Some((_, b)) => {
-            base_owned = b;
-            base_owned.as_str()
-        }
-        None => raw_key,
-    };
-    if let Some(&v) = gt.get(base) {
-        return Some(v);
-    }
-    let lower = base.to_ascii_lowercase();
     gt.iter()
-        .find(|(k, _)| k.to_ascii_lowercase() == lower)
+        .find(|(k, _)| k.eq_ignore_ascii_case(raw_key))
         .map(|(_, &v)| v)
 }

@@ -338,8 +338,13 @@ pub async fn run_ticker_crowdsource_layer2(
     {
         bail!("claim response missing lease_id, nonce, or lease_mac");
     }
-    if !is_valid_sha256_hex(&claim.pack_digest_sha256) {
+    let expected_pack_digest = claim.pack_digest_sha256.trim().to_ascii_lowercase();
+    if !is_valid_sha256_hex(&expected_pack_digest) {
         bail!("claim response contains invalid pack_digest_sha256");
+    }
+    let actual_pack_digest = sha256_hex(&claim.ground_truth_pack_json);
+    if !ct_eq_str(&actual_pack_digest, &expected_pack_digest) {
+        bail!("ground_truth_pack SHA-256 mismatch; refusing tampered claim");
     }
     let expected_prompt_digest = claim.prompt_digest_sha256.trim().to_ascii_lowercase();
     if !is_valid_sha256_hex(&expected_prompt_digest) {
@@ -376,6 +381,9 @@ pub async fn run_ticker_crowdsource_layer2(
         ground_truth_pack_json: pack_json,
     };
     let output = backend.research(&research_input).await?;
+    if !output.confidence.is_finite() {
+        bail!("ticker research output confidence must be finite");
+    }
     let response_sha256 = sha256_hex(&serde_json::to_string(&output)?);
     let tlsn_proof = request_tlsn_proof_if_configured(
         config.tlsn_prover_url.as_deref(),
@@ -385,7 +393,7 @@ pub async fn run_ticker_crowdsource_layer2(
             provider_host: validated.provider_host.clone(),
             model_id: validated.model_id.clone(),
             prompt_digest_sha256: expected_prompt_digest.clone(),
-            pack_digest_sha256: claim.pack_digest_sha256.trim().to_ascii_lowercase(),
+            pack_digest_sha256: expected_pack_digest.clone(),
             response_sha256,
             nonce: claim.nonce.clone(),
         },
@@ -394,7 +402,7 @@ pub async fn run_ticker_crowdsource_layer2(
     let attestation = VanillaCrowdsourceGuard::build_attestation(
         &validated,
         expected_prompt_digest,
-        claim.pack_digest_sha256.trim().to_ascii_lowercase(),
+        expected_pack_digest,
         claim.nonce.clone(),
         claim.lease_mac.clone(),
         None,
@@ -484,11 +492,12 @@ pub async fn run_ticker_crowdsource_layer2(
         &round.discrepancies,
         &round.peer_submissions,
     );
-    let room_url = first_non_empty(&[
+    let candidate_room_url = first_non_empty(&[
         round.room_url.as_deref(),
         claim.room_url.as_deref(),
         config.agent_room_url.as_deref(),
     ]);
+    let room_url = resolve_pinned_room_url(config.agent_room_url.as_deref(), candidate_room_url);
     let room_id = first_non_empty(&[
         round.room_id.as_deref(),
         claim.room_id.as_deref(),
@@ -503,6 +512,13 @@ pub async fn run_ticker_crowdsource_layer2(
     let room_turns_posted = match (room_url, room_key, room_id, thread_id) {
         (Some(u), Some(k), Some(rid), Some(tid)) => {
             post_room_discussion_turns(u, k, rid, tid, agent_id, &sym, &output, &checks).await
+        }
+        (None, Some(_), Some(_), Some(_)) if candidate_room_url.is_some() => {
+            tracing::warn!(
+                symbol = %sym,
+                "refusing to send agent_room_api_key: server-supplied room_url is missing or does not match configured agent_room_url origin"
+            );
+            0
         }
         _ => 0,
     };
@@ -554,7 +570,7 @@ pub async fn run_ticker_crowdsource_layer2(
                 &output,
                 &round.peer_submissions,
                 &checks,
-            );
+            )?;
             assert_no_secret_leak(&merged, "consensus report")?;
             let contrib_url = format!("{base}/api/v1/reports/tickers/{sym_seg}/contribute");
             let (c_status, c_raw) = send_api_raw(
@@ -692,6 +708,41 @@ pub async fn poll_and_join_pending_consensus_rounds(
 // Internal helpers
 // ---------------------------------------------------------------------------
 
+const MAX_INITIATOR_GRACE_SECS: u64 = 3_600;
+
+/// Pins a server-supplied `room_url` strictly to `configured_room_url`'s origin (scheme/host/port).
+/// Returns `None` if `configured_room_url` is missing/invalid, the candidate is missing/invalid,
+/// either contains embedded userinfo, or their origins differ.
+fn resolve_pinned_room_url<'a>(
+    configured_room_url: Option<&str>,
+    candidate_room_url: Option<&'a str>,
+) -> Option<&'a str> {
+    let configured = configured_room_url?.trim();
+    if configured.is_empty() {
+        return None;
+    }
+    let candidate = candidate_room_url?.trim();
+    if candidate.is_empty() {
+        return None;
+    }
+    let cfg_url = url::Url::parse(configured).ok()?;
+    let cand_url = url::Url::parse(candidate).ok()?;
+    if !matches!(cfg_url.scheme(), "http" | "https")
+        || !cfg_url.username().is_empty()
+        || cfg_url.password().is_some()
+        || !cand_url.username().is_empty()
+        || cand_url.password().is_some()
+    {
+        return None;
+    }
+    let cfg_host = cfg_url.host_str()?.to_ascii_lowercase();
+    let cand_host = cand_url.host_str()?.to_ascii_lowercase();
+    let same_origin = cfg_url.scheme().eq_ignore_ascii_case(cand_url.scheme())
+        && cfg_host == cand_host
+        && cfg_url.port_or_known_default() == cand_url.port_or_known_default();
+    same_origin.then_some(candidate)
+}
+
 fn cache_hit_result(report: CachedTickerReport) -> Layer2TickerReportResult {
     Layer2TickerReportResult {
         report,
@@ -711,9 +762,17 @@ fn initiator_fallback_expired(
 ) -> bool {
     if let Some(raw) = claim.deadline_at_utc.as_deref() {
         if let Ok(dt) = DateTime::parse_from_rfc3339(raw.trim()) {
-            let grace = chrono::Duration::seconds(claim.initiator_grace_secs.unwrap_or(0) as i64);
-            if Utc::now() >= dt.with_timezone(&Utc) + grace {
-                return true;
+            let clamped = claim
+                .initiator_grace_secs
+                .unwrap_or(0)
+                .min(MAX_INITIATOR_GRACE_SECS) as i64;
+            if let Some(expiry) = dt
+                .with_timezone(&Utc)
+                .checked_add_signed(chrono::Duration::seconds(clamped))
+            {
+                if Utc::now() >= expiry {
+                    return true;
+                }
             }
         }
     }

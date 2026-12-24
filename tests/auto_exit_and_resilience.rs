@@ -132,11 +132,12 @@ impl Broker for ScriptedBroker {
     }
 
     async fn get_market_clock(&self) -> Result<MarketClock, BrokerError> {
+        let now = Utc::now();
         Ok(MarketClock {
-            timestamp_utc: "2026-12-08T15:30:00Z".to_string(),
+            timestamp_utc: now.to_rfc3339(),
             is_open: true,
-            next_open_utc: "2026-12-09T14:30:00Z".to_string(),
-            next_close_utc: "2026-12-08T21:00:00Z".to_string(),
+            next_open_utc: (now + chrono::Duration::hours(24)).to_rfc3339(),
+            next_close_utc: (now + chrono::Duration::hours(3)).to_rfc3339(),
             session_phase: "regular".to_string(),
             can_trade_equities: true,
             can_trade_options: true,
@@ -758,7 +759,7 @@ async fn scenario_4_ai_order_adjustments_replaces_resting_exit_cleanly() {
         });
         st.open_orders.push(OpenOrder {
             broker_order_ref: "exit-nvda-1".into(),
-            client_order_id: "exit_tp_nvda_v1".into(),
+            client_order_id: "exit_ag_nvda_v1".into(),
             parent_order_id: None,
             symbol: "NVDA".into(),
             asset_type: AssetType::Equity,
@@ -820,7 +821,7 @@ async fn scenario_5_cancel_before_close_tp_filled_during_cancel_aborts_with_zero
     let broker = ScriptedBroker::new(true, true);
     let client = QuantVibeClient::new("http://127.0.0.1:9", None).unwrap();
 
-    // Seed held long NVDA qty=5 + resting gateway exit `exit_tp_race_v1` that fills during cancel!
+    // Seed held long NVDA qty=5 + resting agent exit `exit_ag_race_v1` that fills during cancel!
     {
         let mut st = broker.state.lock().unwrap();
         st.positions.push(PositionSnapshot {
@@ -837,7 +838,7 @@ async fn scenario_5_cancel_before_close_tp_filled_during_cancel_aborts_with_zero
         });
         st.open_orders.push(OpenOrder {
             broker_order_ref: "exit-race-1".into(),
-            client_order_id: "exit_tp_race_v1".into(),
+            client_order_id: "exit_ag_race_v1".into(),
             parent_order_id: None,
             symbol: "NVDA".into(),
             asset_type: AssetType::Equity,

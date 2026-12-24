@@ -1,8 +1,10 @@
 use crate::broker::{MarketClock, OpenOrder};
 use crate::config::ExecutionEnv;
 use crate::decimal::FixedDecimal;
-use crate::risk::{AssetType, OrderIntent, OrderSide, OrderType, PositionSnapshot};
-use crate::symbols::{canonicalize_symbol, symbols_equal};
+use crate::risk::{
+    AssetType, OrderClass, OrderIntent, OrderSide, OrderType, PositionIntentKind, PositionSnapshot,
+};
+use crate::symbols::{canonicalize_symbol, symbol_aliases, symbols_equal};
 use crate::wire::GroundTruthPackProto;
 use chrono::{DateTime, Datelike, Days, Duration as ChronoDuration, NaiveDate, NaiveTime, Utc, Weekday};
 use chrono_tz::America::New_York;
@@ -17,6 +19,36 @@ pub const DEFAULT_AGENT_DECIDES_MIN_CONVICTION: i32 = 75;
 pub const DEFAULT_MAX_PERMISSION_ADAPT_RETRIES: u8 = 1;
 pub const DEFAULT_APPROVAL_SLIPPAGE_BPS: u32 = 50;
 pub const VELOCITY_RETENTION_SECONDS: i64 = 7 * 86_400; // 7 days
+const MAX_FIXED_DECIMAL: FixedDecimal = FixedDecimal::from_scaled_nanos(i128::MAX);
+const MAX_APPROVAL_TTL_SECONDS: u64 = 7 * 86_400; // 7 days; never wraps u64 -> i64
+const MAX_CLOCK_STALENESS_SECONDS: i64 = 180;
+
+#[inline]
+fn saturating_add_decimal(a: FixedDecimal, b: FixedDecimal) -> FixedDecimal {
+    FixedDecimal::from_scaled_nanos(a.scaled_nanos().saturating_add(b.scaled_nanos()))
+}
+
+/// Returns `true` when `pattern` matches either the full canonical symbol `sym` OR its underlying
+/// root (so OCC options like `NVDA260619C00150000` match `NVDA`, while restricting a single OCC
+/// contract does not match the underlying equity).
+fn symbol_matches_or_root(pattern: &str, sym: &str) -> bool {
+    if symbols_equal(pattern, sym) {
+        return true;
+    }
+    let root = crate::risk::symbol_underlying_root(sym);
+    !root.is_empty() && symbols_equal(pattern, &root)
+}
+
+/// Returns `true` when `a` and `b` refer to the same canonical symbol or share the same
+/// non-empty underlying root.
+fn same_symbol_or_root(a: &str, b: &str) -> bool {
+    if symbols_equal(a, b) {
+        return true;
+    }
+    let ra = crate::risk::symbol_underlying_root(a);
+    let rb = crate::risk::symbol_underlying_root(b);
+    !ra.is_empty() && ra == rb
+}
 
 /// Deterministic leveraged / inverse ETF table (aligned with QuantVibe execution policy).
 pub const LEVERAGED_AND_INVERSE_ETFS: &[&str] = &[
@@ -379,7 +411,7 @@ pub fn resolve_effective_schedule_mode(
     }
     match ScheduleMode::parse(trimmed) {
         Ok(clock_mode) => configured.strictest(clock_mode),
-        Err(_) => configured,
+        Err(_) => configured.strictest(ScheduleMode::Legacy16h),
     }
 }
 
@@ -766,8 +798,28 @@ pub fn infer_us_market_session_with_mode(
     mode: ScheduleMode,
 ) -> MarketSession {
     if let Some(c) = clock {
+        let trimmed_ts = c.timestamp_utc.trim();
+        let clock_is_fresh = if trimmed_ts.is_empty() {
+            true
+        } else {
+            DateTime::parse_from_rfc3339(trimmed_ts)
+                .ok()
+                .map(|dt| {
+                    (now_utc - dt.with_timezone(&Utc))
+                        .num_seconds()
+                        .unsigned_abs()
+                        <= MAX_CLOCK_STALENESS_SECONDS as u64
+                })
+                .unwrap_or(false)
+        };
+        if !clock_is_fresh {
+            return infer_calendar_session(now_utc, None, mode);
+        }
         if !c.session_phase.trim().is_empty() {
             if let Ok(parsed) = MarketSession::parse(&c.session_phase) {
+                if parsed == MarketSession::Regular && !c.is_open {
+                    return infer_calendar_session(now_utc, Some(false), mode);
+                }
                 if mode == ScheduleMode::Legacy16h
                     && matches!(
                         parsed,
@@ -779,7 +831,7 @@ pub fn infer_us_market_session_with_mode(
                 if mode == ScheduleMode::Hours23_5 && parsed == MarketSession::Overnight {
                     // Enforce 23/5 maintenance break (20:00-21:00 ET) / Sunday 21:00 ET open even
                     // if a 24_5_ats clock reported `overnight` at 20:30 ET.
-                    let clock_ts = DateTime::parse_from_rfc3339(c.timestamp_utc.trim())
+                    let clock_ts = DateTime::parse_from_rfc3339(trimmed_ts)
                         .map(|dt| dt.with_timezone(&Utc))
                         .unwrap_or(now_utc);
                     let cal = infer_calendar_session(clock_ts, None, ScheduleMode::Hours23_5);
@@ -793,30 +845,30 @@ pub fn infer_us_market_session_with_mode(
         if c.is_open {
             return MarketSession::Regular;
         }
+        return infer_calendar_session(now_utc, Some(false), mode);
     }
 
-    infer_calendar_session(now_utc, clock.map(|c| c.is_open), mode)
+    infer_calendar_session(now_utc, None, mode)
 }
 
 /// Infers the active US equity market session in `America/New_York` time using the clock's
-/// `schedule_mode` if present, otherwise defaulting to US `23_5` (`ScheduleMode::Hours23_5`).
+/// `schedule_mode` if present (clamping unknown modes fail-closed to `Legacy16h`), otherwise
+/// defaulting to US `23_5` (`ScheduleMode::Hours23_5`).
 pub fn infer_us_market_session(
     now_utc: DateTime<Utc>,
     clock: Option<&MarketClock>,
 ) -> MarketSession {
-    let mode = clock
-        .and_then(|c| {
-            let trimmed = c.schedule_mode.trim();
-            (!trimmed.is_empty()).then(|| ScheduleMode::parse(trimmed).ok())
-        })
-        .flatten()
-        .unwrap_or(ScheduleMode::Hours23_5);
+    let mode = resolve_effective_schedule_mode(ScheduleMode::Hours23_5, clock);
     infer_us_market_session_with_mode(now_utc, clock, mode)
 }
 
 pub fn is_leveraged_or_inverse_etf(symbol: &str) -> bool {
-    let up = symbol.trim().to_ascii_uppercase();
-    LEVERAGED_AND_INVERSE_ETFS.contains(&up.as_str())
+    let up = canonicalize_symbol(symbol);
+    if LEVERAGED_AND_INVERSE_ETFS.contains(&up.as_str()) {
+        return true;
+    }
+    let root = crate::risk::symbol_underlying_root(&up);
+    !root.is_empty() && LEVERAGED_AND_INVERSE_ETFS.contains(&root.as_str())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1337,6 +1389,29 @@ impl PermissionPolicyConfig {
                 ));
             }
         }
+        if let Some(vix) = self.turbo_mode.auto_demote_on.auto_demote_vix_threshold {
+            if !vix.is_positive() {
+                return Err(format!(
+                    "permission_policy.turbo_mode.auto_demote_on.auto_demote_vix_threshold must be > 0, got {vix}"
+                ));
+            }
+        }
+        for (name, ttl) in [
+            (
+                "governance.approval_ttl_seconds_equity",
+                self.governance.approval_ttl_seconds_equity,
+            ),
+            (
+                "governance.approval_ttl_seconds_option",
+                self.governance.approval_ttl_seconds_option,
+            ),
+        ] {
+            if ttl > MAX_APPROVAL_TTL_SECONDS {
+                return Err(format!(
+                    "permission_policy.{name} must be <= {MAX_APPROVAL_TTL_SECONDS}s, got {ttl}"
+                ));
+            }
+        }
         // LIMITED Turbo must be genuinely limited: a non-empty positive scope matcher PLUS at
         // least one per-order or rolling daily cap (otherwise it silently acts as unbounded FULL
         // Turbo without `confirm_full_turbo` or the LIVE 4-lock).
@@ -1388,15 +1463,29 @@ impl PermissionPolicyConfig {
             }
         }
         for (idx, vb) in self.velocity_budgets.iter().enumerate() {
-            if vb.window_seconds <= 0 {
+            if vb.window_seconds <= 0 || vb.window_seconds > VELOCITY_RETENTION_SECONDS {
                 return Err(format!(
-                    "permission_policy.velocity_budgets[{idx}].window_seconds must be > 0"
+                    "permission_policy.velocity_budgets[{idx}].window_seconds must be within 1..={VELOCITY_RETENTION_SECONDS}, got {}",
+                    vb.window_seconds
                 ));
             }
             if !matches!(vb.on_exceed, PermissionAction::HumanReview | PermissionAction::Deny) {
                 return Err(format!(
                     "permission_policy.velocity_budgets[{idx}].on_exceed must be HUMAN_REVIEW or DENY"
                 ));
+            }
+            for (field, val) in [
+                ("max_auto_notional_usd", vb.max_auto_notional_usd),
+                ("max_auto_equity_pct", vb.max_auto_equity_pct),
+                ("max_symbol_notional_usd", vb.max_symbol_notional_usd),
+            ] {
+                if let Some(v) = val {
+                    if v.is_negative() {
+                        return Err(format!(
+                            "permission_policy.velocity_budgets[{idx}].{field} must be >= 0, got {v}"
+                        ));
+                    }
+                }
             }
         }
         for (name, pct) in [
@@ -1410,10 +1499,24 @@ impl PermissionPolicyConfig {
                 }
             }
         }
+        if let Some(gross) = self.concentration_caps.max_gross_exposure_pct {
+            let max_gross_bound = FixedDecimal::from_i64(10).expect("10 fits in FixedDecimal");
+            if gross.is_negative() || gross > max_gross_bound {
+                return Err(format!(
+                    "permission_policy.concentration_caps.max_gross_exposure_pct must be within [0, 10], got {gross}"
+                ));
+            }
+        }
         for (idx, adj) in self.regime_adjustments.iter().enumerate() {
             if !adj.notional_scale.is_positive() || adj.notional_scale > FixedDecimal::ONE {
                 return Err(format!(
                     "permission_policy.regime_adjustments[{idx}].notional_scale must be within (0, 1]"
+                ));
+            }
+            if adj.conviction_bump < 0 {
+                return Err(format!(
+                    "permission_policy.regime_adjustments[{idx}].conviction_bump must be >= 0, got {}",
+                    adj.conviction_bump
                 ));
             }
         }
@@ -1428,6 +1531,12 @@ impl PermissionPolicyConfig {
             if !tier.notional_scale.is_positive() || tier.notional_scale > FixedDecimal::ONE {
                 return Err(format!(
                     "permission_policy.drawdown_ladder[{idx}].notional_scale must be within (0, 1]"
+                ));
+            }
+            if tier.conviction_bump < 0 {
+                return Err(format!(
+                    "permission_policy.drawdown_ladder[{idx}].conviction_bump must be >= 0, got {}",
+                    tier.conviction_bump
                 ));
             }
         }
@@ -1463,6 +1572,13 @@ impl PermissionPolicyConfig {
                     if min_n > max_n {
                         return Err(format!(
                             "permission_policy.rules[{idx}] min_notional_usd ({min_n}) > max_notional_usd ({max_n})"
+                        ));
+                    }
+                }
+                if let Some(gt_n) = rule.notional_gt_usd {
+                    if gt_n > max_n {
+                        return Err(format!(
+                            "permission_policy.rules[{idx}] notional_gt_usd ({gt_n}) > max_notional_usd ({max_n})"
                         ));
                     }
                 }
@@ -1568,7 +1684,9 @@ impl VelocityLedger {
         let _guard =
             crate::state::acquire_exclusive_lock(&self.path, crate::state::STATE_LOCK_TIMEOUT)?;
         let mut file = self.load_file()?;
-        let cutoff = now_utc - ChronoDuration::seconds(VELOCITY_RETENTION_SECONDS);
+        let cutoff = now_utc
+            .checked_sub_signed(ChronoDuration::seconds(VELOCITY_RETENTION_SECONDS))
+            .unwrap_or(DateTime::<Utc>::MIN_UTC);
         file.entries.retain(|e| {
             DateTime::parse_from_rfc3339(&e.timestamp_utc)
                 .map(|dt| dt.with_timezone(&Utc) >= cutoff)
@@ -1621,7 +1739,39 @@ pub fn compute_sliding_window_totals(
     window_seconds: i64,
     now_utc: DateTime<Utc>,
 ) -> RollingWindowSnapshot {
-    let cutoff = now_utc - ChronoDuration::seconds(window_seconds.max(1));
+    compute_sliding_window_totals_with_positions(
+        entries,
+        open_orders,
+        None,
+        pending_symbol_notional,
+        pending_total_notional,
+        agent_id,
+        execution_env,
+        symbol,
+        window_seconds,
+        now_utc,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_sliding_window_totals_with_positions(
+    entries: &[VelocityEntry],
+    open_orders: &[OpenOrder],
+    positions: Option<&[PositionSnapshot]>,
+    pending_symbol_notional: &BTreeMap<String, FixedDecimal>,
+    pending_total_notional: FixedDecimal,
+    agent_id: &str,
+    execution_env: ExecutionEnv,
+    symbol: &str,
+    window_seconds: i64,
+    now_utc: DateTime<Utc>,
+) -> RollingWindowSnapshot {
+    let cutoff = ChronoDuration::try_seconds(window_seconds.max(1))
+        .and_then(|d| now_utc.checked_sub_signed(d))
+        .unwrap_or(DateTime::<Utc>::MIN_UTC);
+    let future_limit = now_utc
+        .checked_add_signed(ChronoDuration::seconds(60))
+        .unwrap_or(DateTime::<Utc>::MAX_UTC);
     let sym_upper = canonicalize_symbol(symbol);
     let mut seen_coids: BTreeSet<String> = BTreeSet::new();
     let mut total_notional = FixedDecimal::ZERO;
@@ -1632,6 +1782,9 @@ pub fn compute_sliding_window_totals(
         if e.agent_id != agent_id || e.execution_env != execution_env {
             continue;
         }
+        if !e.client_order_id.is_empty() {
+            seen_coids.insert(e.client_order_id.clone());
+        }
         if e.risk_effect != PermissionRiskEffect::RiskIncreasing {
             continue;
         }
@@ -1639,64 +1792,126 @@ pub fn compute_sliding_window_totals(
             continue;
         };
         let ts_utc = ts.with_timezone(&Utc);
-        if ts_utc < cutoff || ts_utc > now_utc + ChronoDuration::seconds(60) {
+        if ts_utc < cutoff || ts_utc > future_limit {
             continue;
         }
-        if !e.client_order_id.is_empty() {
-            seen_coids.insert(e.client_order_id.clone());
-        }
-        total_notional = total_notional
-            .checked_add(e.notional_usd)
-            .unwrap_or(total_notional);
-        if symbols_equal(&e.symbol, &sym_upper) {
-            symbol_notional = symbol_notional
-                .checked_add(e.notional_usd)
-                .unwrap_or(symbol_notional);
+        if e.notional_usd.is_positive() {
+            total_notional = saturating_add_decimal(total_notional, e.notional_usd);
+            if same_symbol_or_root(&e.symbol, &sym_upper) {
+                symbol_notional = saturating_add_decimal(symbol_notional, e.notional_usd);
+            }
         }
         order_count = order_count.saturating_add(1);
     }
 
-    // Add resting open buy orders not already accounted for in the ledger
+    // Track remaining held long/short inventory when caller supplies positions so closing
+    // sells (or covers) are excluded while opening shorts/flips are still counted.
+    let mut held_long: BTreeMap<String, FixedDecimal> = BTreeMap::new();
+    let mut held_short: BTreeMap<String, FixedDecimal> = BTreeMap::new();
+    if let Some(pos_list) = positions {
+        for pos in pos_list {
+            let ps = canonicalize_symbol(&pos.symbol);
+            if ps.is_empty() {
+                continue;
+            }
+            if pos.quantity.is_positive() {
+                let e = held_long.entry(ps).or_insert(FixedDecimal::ZERO);
+                *e = saturating_add_decimal(*e, pos.quantity);
+            } else if pos.quantity.is_negative() {
+                let abs_q = pos.quantity.abs().unwrap_or(MAX_FIXED_DECIMAL);
+                let e = held_short.entry(ps).or_insert(FixedDecimal::ZERO);
+                *e = saturating_add_decimal(*e, abs_q);
+            }
+        }
+    }
+
+    // Add resting open opening orders (both BUY and opening SHORT/SELL) not already in ledger.
     for ord in open_orders {
+        if crate::risk::is_terminal_open_order_status(&ord.status) {
+            continue;
+        }
         if !ord.client_order_id.is_empty() && seen_coids.contains(&ord.client_order_id) {
             continue;
         }
-        if ord.side != OrderSide::Buy {
+        let is_protective_exit_leg = ord.client_order_id.starts_with("exit_")
+            || ord
+                .parent_order_id
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty())
+            || ord
+                .order_class
+                .as_deref()
+                .is_some_and(|c| c.trim().eq_ignore_ascii_case("oco"))
+            || ord.status.trim().eq_ignore_ascii_case("held");
+        if is_protective_exit_leg {
             continue;
         }
+
         let rem_qty = ord
             .quantity
             .checked_sub(ord.filled_quantity)
-            .unwrap_or(FixedDecimal::ZERO);
-        let ord_notional = ord.notional.unwrap_or_else(|| {
-            ord.limit_price
-                .and_then(|p| rem_qty.checked_mul(p).ok())
-                .unwrap_or(FixedDecimal::ZERO)
-        });
+            .unwrap_or(FixedDecimal::ZERO)
+            .max(FixedDecimal::ZERO);
+        let ord_sym = canonicalize_symbol(&ord.symbol);
+        let opening_qty = if positions.is_some() && rem_qty.is_positive() {
+            match ord.side {
+                OrderSide::Sell => {
+                    let avail = held_long.entry(ord_sym).or_insert(FixedDecimal::ZERO);
+                    let closed = rem_qty.min(*avail);
+                    *avail = avail.checked_sub(closed).unwrap_or(FixedDecimal::ZERO);
+                    rem_qty.checked_sub(closed).unwrap_or(FixedDecimal::ZERO)
+                }
+                OrderSide::Buy => {
+                    let avail = held_short.entry(ord_sym).or_insert(FixedDecimal::ZERO);
+                    let closed = rem_qty.min(*avail);
+                    *avail = avail.checked_sub(closed).unwrap_or(FixedDecimal::ZERO);
+                    rem_qty.checked_sub(closed).unwrap_or(FixedDecimal::ZERO)
+                }
+            }
+        } else {
+            rem_qty
+        };
+
+        let ord_notional = if let Some(n) = ord.notional.filter(|n| n.is_positive()) {
+            if positions.is_some() && rem_qty.is_positive() && opening_qty < rem_qty {
+                if opening_qty.is_zero() {
+                    FixedDecimal::ZERO
+                } else {
+                    FixedDecimal::pct_ratio(opening_qty, rem_qty)
+                        .and_then(|ratio| n.checked_mul(ratio))
+                        .unwrap_or(MAX_FIXED_DECIMAL)
+                }
+            } else {
+                n
+            }
+        } else if let Some(p) = ord.limit_price.or(ord.stop_price).filter(|p| p.is_positive()) {
+            if opening_qty.is_positive() {
+                opening_qty
+                    .checked_mul(p)
+                    .and_then(|v| v.checked_mul(ord.asset_type.contract_multiplier()))
+                    .unwrap_or(MAX_FIXED_DECIMAL)
+            } else {
+                FixedDecimal::ZERO
+            }
+        } else {
+            FixedDecimal::ZERO
+        };
         if ord_notional.is_positive() {
-            total_notional = total_notional
-                .checked_add(ord_notional)
-                .unwrap_or(total_notional);
-            if symbols_equal(&ord.symbol, &sym_upper) {
-                symbol_notional = symbol_notional
-                    .checked_add(ord_notional)
-                    .unwrap_or(symbol_notional);
+            total_notional = saturating_add_decimal(total_notional, ord_notional);
+            if same_symbol_or_root(&ord.symbol, &sym_upper) {
+                symbol_notional = saturating_add_decimal(symbol_notional, ord_notional);
             }
             order_count = order_count.saturating_add(1);
         }
     }
 
-    // Include pending HUMAN_REVIEW orders queued in ApprovalQueue
+    // Include pending HUMAN_REVIEW (and in-flight Approved) orders queued in ApprovalQueue
     if pending_total_notional.is_positive() {
-        total_notional = total_notional
-            .checked_add(pending_total_notional)
-            .unwrap_or(total_notional);
+        total_notional = saturating_add_decimal(total_notional, pending_total_notional);
     }
-    if let Some(&sym_pend) = pending_symbol_notional.get(&sym_upper) {
-        if sym_pend.is_positive() {
-            symbol_notional = symbol_notional
-                .checked_add(sym_pend)
-                .unwrap_or(symbol_notional);
+    for (pend_sym, &sym_pend) in pending_symbol_notional {
+        if sym_pend.is_positive() && same_symbol_or_root(pend_sym, &sym_upper) {
+            symbol_notional = saturating_add_decimal(symbol_notional, sym_pend);
         }
     }
 
@@ -1860,7 +2075,15 @@ pub fn classify_order_side_and_risk_effect(
 ) -> (PermissionSide, PermissionRiskEffect) {
     match order.side {
         OrderSide::Buy => {
-            if held_qty.is_negative() {
+            let allows_close = !matches!(
+                order.position_intent,
+                Some(
+                    PositionIntentKind::BuyToOpen
+                        | PositionIntentKind::SellToOpen
+                        | PositionIntentKind::SellToClose
+                )
+            );
+            if allows_close && held_qty.is_negative() {
                 let abs_short = held_qty.abs().unwrap_or(FixedDecimal::ZERO);
                 if order.quantity <= abs_short {
                     (PermissionSide::Cover, PermissionRiskEffect::RiskReducing)
@@ -1872,8 +2095,16 @@ pub fn classify_order_side_and_risk_effect(
             }
         }
         OrderSide::Sell => {
+            let allows_close = !matches!(
+                order.position_intent,
+                Some(
+                    PositionIntentKind::SellToOpen
+                        | PositionIntentKind::BuyToOpen
+                        | PositionIntentKind::BuyToClose
+                )
+            );
             let held_long = held_qty.max(FixedDecimal::ZERO);
-            if held_long.is_positive() && order.quantity <= held_long {
+            if allows_close && held_long.is_positive() && order.quantity <= held_long {
                 (PermissionSide::Sell, PermissionRiskEffect::RiskReducing)
             } else {
                 (PermissionSide::Short, PermissionRiskEffect::RiskIncreasing)
@@ -1915,10 +2146,12 @@ impl ProFormaBook {
             *entry = entry.checked_add(pos.quantity).unwrap_or(*entry);
         }
         for ord in open_orders {
-            if exclude_order_prefix
-                .filter(|p| !p.is_empty())
-                .is_some_and(|p| ord.client_order_id.starts_with(p))
-            {
+            if crate::risk::is_terminal_open_order_status(&ord.status) {
+                continue;
+            }
+            if exclude_order_prefix.filter(|p| !p.is_empty()).is_some_and(|p| {
+                ord.client_order_id.starts_with(p) || ord.client_order_id.starts_with("exit_ag_")
+            }) {
                 continue;
             }
             let s = canonicalize_symbol(&ord.symbol);
@@ -1930,7 +2163,7 @@ impl ProFormaBook {
                 OrderSide::Buy => &mut book.pending_buy,
             };
             let entry = bucket.entry(s).or_insert(FixedDecimal::ZERO);
-            *entry = entry.checked_add(ord.remaining_quantity).unwrap_or(*entry);
+            *entry = saturating_add_decimal(*entry, ord.remaining_quantity);
         }
         book
     }
@@ -2078,9 +2311,10 @@ pub fn build_order_permission_input<'a>(
         FixedDecimal::ONE
     };
     let window = |secs: i64| {
-        compute_sliding_window_totals(
+        compute_sliding_window_totals_with_positions(
             ledger_entries,
             ctx.open_orders,
+            Some(&ctx.snapshot.positions),
             ctx.pending_symbol_notional,
             ctx.pending_total_notional,
             ctx.agent_id,
@@ -2181,6 +2415,9 @@ pub fn order_type_tags(order: &OrderIntent) -> Vec<PermissionOrderType> {
         OrderType::Stop => PermissionOrderType::Stop,
         OrderType::StopLimit => PermissionOrderType::StopLimit,
     }];
+    if order.order_class == Some(OrderClass::Bracket) {
+        tags.push(PermissionOrderType::Bracket);
+    }
     if order.extended_hours {
         tags.push(PermissionOrderType::ExtendedHours);
     }
@@ -2210,21 +2447,30 @@ pub fn compute_current_exposures(
         if !mv.is_positive() {
             continue;
         }
-        gross_usd = gross_usd.checked_add(mv).unwrap_or(gross_usd);
+        gross_usd = saturating_add_decimal(gross_usd, mv);
         let p_sym = canonicalize_symbol(&pos.symbol);
-        if p_sym == sym_upper {
-            sym_usd = sym_usd.checked_add(mv).unwrap_or(sym_usd);
+        if same_symbol_or_root(&p_sym, &sym_upper) {
+            sym_usd = saturating_add_decimal(sym_usd, mv);
             if !pos.quantity.is_zero() {
                 held = true;
             }
         }
         if is_leveraged_or_inverse_etf(&p_sym) {
-            lev_usd = lev_usd.checked_add(mv).unwrap_or(lev_usd);
+            lev_usd = saturating_add_decimal(lev_usd, mv);
         }
         if let Some(target_sec) = sector {
-            if let Some(Some(pos_sec)) = sector_by_symbol.get(&p_sym) {
+            let p_root = crate::risk::symbol_underlying_root(&p_sym);
+            let resolved_sec = sector_by_symbol
+                .get(&p_sym)
+                .and_then(|o| o.as_deref())
+                .or_else(|| {
+                    (!p_root.is_empty() && p_root != p_sym)
+                        .then(|| sector_by_symbol.get(&p_root).and_then(|o| o.as_deref()))
+                        .flatten()
+                });
+            if let Some(pos_sec) = resolved_sec {
                 if pos_sec.trim().eq_ignore_ascii_case(target_sec.trim()) {
-                    sec_usd = sec_usd.checked_add(mv).unwrap_or(sec_usd);
+                    sec_usd = saturating_add_decimal(sec_usd, mv);
                 }
             }
         }
@@ -2235,6 +2481,7 @@ pub fn compute_current_exposures(
 
 /// Extracts `(sector, industry)` metadata for a symbol strictly from verified broker/platform
 /// sources (desk cards, GroundTruthPack decision card JSON, or quotes payloads — NEVER LLM output).
+/// Checks the full canonical symbol, its share-class aliases, and its OCC underlying root.
 pub fn extract_symbol_sector_industry(
     symbol: &str,
     desk_cards: &BTreeMap<String, Value>,
@@ -2242,6 +2489,15 @@ pub fn extract_symbol_sector_industry(
     quotes: &BTreeMap<String, Value>,
 ) -> (Option<String>, Option<String>) {
     let sym = canonicalize_symbol(symbol);
+    let root = crate::risk::symbol_underlying_root(&sym);
+    let mut keys = symbol_aliases(&sym);
+    if !root.is_empty() && root != sym {
+        for alias in symbol_aliases(&root) {
+            if !keys.contains(&alias) {
+                keys.push(alias);
+            }
+        }
+    }
     let mut sector: Option<String> = None;
     let mut industry: Option<String> = None;
 
@@ -2254,21 +2510,26 @@ pub fn extract_symbol_sector_industry(
         }
     };
 
-    if let Some(card) = desk_cards.get(&sym) {
-        fill_from(&mut sector, &mut industry, card);
-    }
-    if sector.is_none() || industry.is_none() {
-        if let Some(pack) = ground_truth.get(&sym) {
-            if !pack.decision_card_json.trim().is_empty() {
-                if let Ok(parsed) = serde_json::from_str::<Value>(&pack.decision_card_json) {
-                    fill_from(&mut sector, &mut industry, &parsed);
+    for k in &keys {
+        if sector.is_some() && industry.is_some() {
+            break;
+        }
+        if let Some(card) = desk_cards.get(k) {
+            fill_from(&mut sector, &mut industry, card);
+        }
+        if sector.is_none() || industry.is_none() {
+            if let Some(pack) = ground_truth.get(k) {
+                if !pack.decision_card_json.trim().is_empty() {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(&pack.decision_card_json) {
+                        fill_from(&mut sector, &mut industry, &parsed);
+                    }
                 }
             }
         }
-    }
-    if sector.is_none() || industry.is_none() {
-        if let Some(q) = quotes.get(&sym) {
-            fill_from(&mut sector, &mut industry, q);
+        if sector.is_none() || industry.is_none() {
+            if let Some(q) = quotes.get(k) {
+                fill_from(&mut sector, &mut industry, q);
+            }
         }
     }
 
@@ -2304,7 +2565,18 @@ pub fn extract_market_regime_and_vix(
     quotes: &BTreeMap<String, Value>,
     desk_cards: &BTreeMap<String, Value>,
 ) -> (Option<MarketCyclePhase>, Option<FixedDecimal>) {
-    let mut phase = None;
+    extract_market_regime_and_vix_with_cycle(quotes, desk_cards, None)
+}
+
+/// Extracts optional `(MarketCyclePhase, VIX)`, preferring the authoritative
+/// [`crate::regime_policy::MarketCycleSnapshot`] phase when available before falling back to
+/// `desk_cards` and `quotes`.
+pub fn extract_market_regime_and_vix_with_cycle(
+    quotes: &BTreeMap<String, Value>,
+    desk_cards: &BTreeMap<String, Value>,
+    market_cycle: Option<&crate::regime_policy::MarketCycleSnapshot>,
+) -> (Option<MarketCyclePhase>, Option<FixedDecimal>) {
+    let mut phase = market_cycle.filter(|mc| mc.available).and_then(|mc| mc.phase);
     let mut vix = None;
     for key in ["VIX", "^VIX", "$VIX"] {
         if let Some(q) = quotes.get(key) {
@@ -2346,19 +2618,20 @@ fn effective_order_notional_for_rule(
     rule: &PermissionRule,
     input: &OrderPermissionInput<'_>,
 ) -> (FixedDecimal, bool) {
-    // Anti-smurfing: for RiskIncreasing orders, evaluate upper notional escalation/deny thresholds
-    // AND permissive upper bounds against BOTH individual order AND 24h cumulative symbol notional!
+    // Anti-smurfing: for RiskIncreasing orders, evaluate upper notional/equity escalation/deny
+    // thresholds AND permissive upper bounds against BOTH individual order AND 24h cumulative
+    // symbol notional!
     if input.risk_effect == PermissionRiskEffect::RiskIncreasing {
-        let cum_sym = input
-            .runtime
-            .rolling_24h
-            .symbol_notional_usd
-            .checked_add(input.notional_usd)
-            .unwrap_or(input.notional_usd);
+        let cum_sym = saturating_add_decimal(
+            input.runtime.rolling_24h.symbol_notional_usd,
+            input.notional_usd,
+        );
         let used_cum = cum_sym > input.notional_usd
             && (rule.notional_gt_usd.is_some()
                 || rule.min_notional_usd.is_some()
-                || rule.max_notional_usd.is_some());
+                || rule.max_notional_usd.is_some()
+                || rule.min_equity_pct.is_some()
+                || rule.max_equity_pct.is_some());
         if used_cum {
             return (cum_sym, true);
         }
@@ -2383,8 +2656,13 @@ fn rule_matches(
     }
 
     let (eff_notional, used_cumulative) = effective_order_notional_for_rule(rule, input);
-    let eff_equity_pct = if used_cumulative && input.runtime.equity_nav.is_positive() {
-        FixedDecimal::pct_ratio(eff_notional, input.runtime.equity_nav).unwrap_or(input.equity_pct)
+    let eff_equity_pct = if used_cumulative {
+        if input.runtime.equity_nav.is_positive() {
+            FixedDecimal::pct_ratio(eff_notional, input.runtime.equity_nav)
+                .unwrap_or(MAX_FIXED_DECIMAL)
+        } else {
+            MAX_FIXED_DECIMAL
+        }
     } else {
         input.equity_pct
     };
@@ -2477,7 +2755,7 @@ fn rule_matches(
         && rule
             .exclude_symbols
             .iter()
-            .any(|s| crate::symbols::symbols_equal(s, &sym))
+            .any(|s| symbol_matches_or_root(s, &sym))
     {
         return (false, false, false);
     }
@@ -2485,7 +2763,7 @@ fn rule_matches(
         && !rule
             .symbols
             .iter()
-            .any(|s| crate::symbols::symbols_equal(s, &sym))
+            .any(|s| symbol_matches_or_root(s, &sym))
     {
         return (false, false, false);
     }
@@ -2532,7 +2810,7 @@ fn check_turbo_scope(
         && scope
             .exclude_symbols
             .iter()
-            .any(|s| crate::symbols::symbols_equal(s, &sym))
+            .any(|s| symbol_matches_or_root(s, &sym))
     {
         return Err((
             "TURBO_SCOPE_MISMATCH".into(),
@@ -2655,7 +2933,7 @@ fn check_turbo_caps(
     }
     let sym = crate::symbols::canonicalize_symbol(&input.order.symbol);
     let rt = &input.runtime;
-    let plus = |base: FixedDecimal| base.checked_add(input.notional_usd).unwrap_or(input.notional_usd);
+    let plus = |base: FixedDecimal| saturating_add_decimal(base, input.notional_usd);
     let cum_sym_24h = plus(rt.rolling_24h.symbol_notional_usd);
     let cum_tot_1h = plus(rt.rolling_1h.total_notional_usd);
     let cum_tot_24h = plus(rt.rolling_24h.total_notional_usd);
@@ -2722,6 +3000,31 @@ fn check_turbo_caps(
                 ),
                 true,
             ));
+        }
+        if cum_sym_24h > input.notional_usd {
+            let cum_sym_pct = if rt.equity_nav.is_positive() {
+                FixedDecimal::pct_ratio(cum_sym_24h, rt.equity_nav).unwrap_or(MAX_FIXED_DECIMAL)
+            } else {
+                MAX_FIXED_DECIMAL
+            };
+            if cum_sym_pct > eff_pct {
+                let rem_usd = rt
+                    .equity_nav
+                    .checked_mul(eff_pct)
+                    .ok()
+                    .map(|cap_usd| remaining(cap_usd, rt.rolling_24h.symbol_notional_usd))
+                    .unwrap_or(FixedDecimal::ZERO);
+                return Err((
+                    "CUMULATIVE_SYMBOL_CAP_EXCEEDED".into(),
+                    format!(
+                        "cumulative 24h equity share {} for {sym} (notional {}) exceeds {mode_label} Turbo max_order_equity_pct {}",
+                        format_pct(cum_sym_pct),
+                        format_usd(cum_sym_24h),
+                        format_pct(eff_pct)
+                    ),
+                    rem_usd.is_positive(),
+                ));
+            }
         }
     }
     for (cap_opt, cum, prior, field, code) in [
@@ -2807,21 +3110,34 @@ fn check_auto_demote(
         }
     }
     if let Some(vix_limit) = triggers.auto_demote_vix_threshold {
-        if let Some(vix) = rt.vix_level {
-            if vix >= vix_limit {
+        match rt.vix_level {
+            Some(vix) if vix >= vix_limit => {
                 return Some(format!(
                     "VIX {vix} >= auto-demote threshold {vix_limit}"
+                ));
+            }
+            Some(_) => {}
+            None => {
+                return Some(format!(
+                    "VIX level unavailable while auto_demote_vix_threshold ({vix_limit}) is configured; failing closed"
                 ));
             }
         }
     }
     if !triggers.auto_demote_regimes.is_empty() {
-        if let Some(phase) = rt.market_regime {
-            if triggers.auto_demote_regimes.contains(&phase) {
+        match rt.market_regime {
+            Some(phase) if triggers.auto_demote_regimes.contains(&phase) => {
                 return Some(format!(
                     "market regime {} triggered Turbo auto-demote",
                     phase.as_str()
                 ));
+            }
+            Some(_) => {}
+            None => {
+                return Some(
+                    "market regime unavailable while auto_demote_regimes is configured; failing closed"
+                        .to_string(),
+                );
             }
         }
     }
@@ -3488,11 +3804,10 @@ pub fn evaluate_permission(
     let mut saw_agent_rule_conv = false;
 
     // 2a. Protective exit fast-track (if enabled and risk-reducing, sets base grant to AlwaysAllow
-    //     while STILL evaluating all non-exempt DENY rules!)
-    if is_risk_reducing
-        && policy.risk_reducing_policy.auto_allow_protective_exits
-        && strictest.is_none()
-    {
+    //     and exempts from Turbo scope/demote escalation, while STILL evaluating all non-exempt DENY rules!)
+    let protective_fast_tracked =
+        is_risk_reducing && policy.risk_reducing_policy.auto_allow_protective_exits;
+    if protective_fast_tracked {
         strictest = Some(PermissionAction::AlwaysAllow);
         matched_rule_ids.push("PROTECTIVE_EXIT_FAST_TRACK".into());
         traces.push(PermissionRuleTrace {
@@ -3546,16 +3861,31 @@ pub fn evaluate_permission(
     };
 
     // 2b. Record Turbo escalation trace if Turbo was configured but didn't grant
+    //     (exempted when `protective_fast_tracked` so exits are not blocked by Turbo scope/demote).
     if let Some((code, reason, adaptable)) = turbo_escalation {
-        apply_verdict(
-            code.clone(),
-            "turbo_mode",
-            PermissionAction::HumanReview,
-            ReviewTier::Single,
-            reason,
-            Some(&code),
-            Some(adaptable),
-        );
+        if protective_fast_tracked {
+            exempt_traces.push(PermissionRuleTrace {
+                rule_id: code,
+                dimension: "turbo_mode".into(),
+                action: PermissionAction::HumanReview,
+                review_tier: ReviewTier::Single,
+                risk_reducing_exempt_applied: true,
+                shadow: false,
+                reason: format!(
+                    "{reason} (exempted for pure RISK_REDUCING exit per auto_allow_protective_exits)"
+                ),
+            });
+        } else {
+            apply_verdict(
+                code.clone(),
+                "turbo_mode",
+                PermissionAction::HumanReview,
+                ReviewTier::Single,
+                reason,
+                Some(&code),
+                Some(adaptable),
+            );
+        }
     }
 
     // 2c. Ladder regime/drawdown floor
@@ -3571,11 +3901,11 @@ pub fn evaluate_permission(
         );
     }
 
-    // 2d. Unconditional Restricted Symbols (NEVER bypassed by Turbo or risk_reducing_exempt!)
+    // 2d. Unconditional Restricted Symbols (NEVER bypassed by Turbo, OCC root, or risk_reducing_exempt!)
     if policy
         .restricted_symbols
         .iter()
-        .any(|s| crate::symbols::symbols_equal(s, &sym))
+        .any(|s| symbol_matches_or_root(s, &sym))
     {
         apply_verdict(
             "RESTRICTED_SYMBOL".into(),
@@ -3651,14 +3981,8 @@ pub fn evaluate_permission(
         } else {
             &input.runtime.rolling_7d
         };
-        let cum_total = snap
-            .total_notional_usd
-            .checked_add(input.notional_usd)
-            .unwrap_or(input.notional_usd);
-        let cum_sym = snap
-            .symbol_notional_usd
-            .checked_add(input.notional_usd)
-            .unwrap_or(input.notional_usd);
+        let cum_total = saturating_add_decimal(snap.total_notional_usd, input.notional_usd);
+        let cum_sym = saturating_add_decimal(snap.symbol_notional_usd, input.notional_usd);
 
         if let Some(cap) = vb.max_symbol_notional_usd {
             let eff_cap = scale_decimal(cap, notional_scale);
@@ -3712,7 +4036,7 @@ pub fn evaluate_permission(
             if input.runtime.equity_nav.is_positive() {
                 let eff_pct = scale_decimal(cap_pct, notional_scale);
                 let cum_pct = FixedDecimal::pct_ratio(cum_total, input.runtime.equity_nav)
-                    .unwrap_or(FixedDecimal::ONE);
+                    .unwrap_or(MAX_FIXED_DECIMAL);
                 if cum_pct > eff_pct {
                     apply_verdict(
                         format!("VELOCITY_EQUITY_PCT_CAP_{idx}"),
@@ -3757,16 +4081,22 @@ pub fn evaluate_permission(
         let skip_passive = caps.allow_passive_breach_risk_reducing
             && is_risk_reducing
             && caps.on_breach != PermissionAction::Deny;
+        let pro_forma_usd = |current: FixedDecimal| -> FixedDecimal {
+            if is_risk_reducing {
+                current
+                    .checked_sub(input.notional_usd)
+                    .unwrap_or(FixedDecimal::ZERO)
+                    .max(FixedDecimal::ZERO)
+            } else {
+                saturating_add_decimal(current, input.notional_usd)
+            }
+        };
 
         if let Some(max_sn) = caps.max_single_name_pct {
             if !skip_passive {
-                let pro_forma = input
-                    .runtime
-                    .current_symbol_position_usd
-                    .checked_add(input.notional_usd)
-                    .unwrap_or(input.notional_usd);
+                let pro_forma = pro_forma_usd(input.runtime.current_symbol_position_usd);
                 let pro_pct = FixedDecimal::pct_ratio(pro_forma, input.runtime.equity_nav)
-                    .unwrap_or(FixedDecimal::ONE);
+                    .unwrap_or(MAX_FIXED_DECIMAL);
                 if pro_pct > max_sn {
                     let room = input
                         .runtime
@@ -3808,13 +4138,9 @@ pub fn evaluate_permission(
                         Some(false),
                     );
                 } else {
-                    let pro_forma = input
-                        .runtime
-                        .current_sector_exposure_usd
-                        .checked_add(input.notional_usd)
-                        .unwrap_or(input.notional_usd);
+                    let pro_forma = pro_forma_usd(input.runtime.current_sector_exposure_usd);
                     let pro_pct = FixedDecimal::pct_ratio(pro_forma, input.runtime.equity_nav)
-                        .unwrap_or(FixedDecimal::ONE);
+                        .unwrap_or(MAX_FIXED_DECIMAL);
                     if pro_pct > max_sec {
                         apply_verdict(
                             "CONCENTRATION_SECTOR".into(),
@@ -3835,13 +4161,9 @@ pub fn evaluate_permission(
         }
         if let Some(max_lev) = caps.max_leveraged_etf_pct {
             if !skip_passive && is_leveraged_or_inverse_etf(&sym) {
-                let pro_forma = input
-                    .runtime
-                    .current_leveraged_etf_usd
-                    .checked_add(input.notional_usd)
-                    .unwrap_or(input.notional_usd);
+                let pro_forma = pro_forma_usd(input.runtime.current_leveraged_etf_usd);
                 let pro_pct = FixedDecimal::pct_ratio(pro_forma, input.runtime.equity_nav)
-                    .unwrap_or(FixedDecimal::ONE);
+                    .unwrap_or(MAX_FIXED_DECIMAL);
                 if pro_pct > max_lev {
                     apply_verdict(
                         "CONCENTRATION_LEVERAGED_ETF".into(),
@@ -3861,13 +4183,9 @@ pub fn evaluate_permission(
         }
         if let Some(max_gross) = caps.max_gross_exposure_pct {
             if !skip_passive {
-                let pro_forma = input
-                    .runtime
-                    .current_gross_exposure_usd
-                    .checked_add(input.notional_usd)
-                    .unwrap_or(input.notional_usd);
+                let pro_forma = pro_forma_usd(input.runtime.current_gross_exposure_usd);
                 let pro_pct = FixedDecimal::pct_ratio(pro_forma, input.runtime.equity_nav)
-                    .unwrap_or(FixedDecimal::ONE);
+                    .unwrap_or(MAX_FIXED_DECIMAL);
                 if pro_pct > max_gross {
                     apply_verdict(
                         "CONCENTRATION_GROSS".into(),
@@ -3975,7 +4293,16 @@ pub fn evaluate_permission(
             {
                 ("ORDER_TYPE_DISALLOWED", true)
             } else if via_cumulative {
-                let cap_opt = rule.notional_gt_usd.or(rule.min_notional_usd);
+                let cap_opt = rule.notional_gt_usd.or(rule.min_notional_usd).or_else(|| {
+                    rule.min_equity_pct.and_then(|pct| {
+                        input
+                            .runtime
+                            .equity_nav
+                            .is_positive()
+                            .then(|| input.runtime.equity_nav.checked_mul(pct).ok())
+                            .flatten()
+                    })
+                });
                 let rem_pos = cap_opt
                     .map(|c| {
                         scale_decimal(c, notional_scale)
@@ -4328,6 +4655,157 @@ pub struct PolicyDiffReport {
     pub tightened_reasons: Vec<String>,
 }
 
+fn opt_upper_at_least_as_strict<T: Ord>(new_v: Option<T>, old_v: Option<T>) -> bool {
+    match (old_v, new_v) {
+        (Some(_), None) => false,
+        (Some(o), Some(n)) => n <= o,
+        (None, _) => true,
+    }
+}
+
+fn opt_action_floor_at_least_as_strict(
+    new_v: Option<PermissionAction>,
+    old_v: Option<PermissionAction>,
+) -> bool {
+    match (old_v, new_v) {
+        (Some(_), None) => false,
+        (Some(o), Some(n)) => n >= o,
+        (None, _) => true,
+    }
+}
+
+fn cmp_opt_upper_bound<T: Copy + Ord + fmt::Display>(
+    name: &str,
+    old_v: Option<T>,
+    new_v: Option<T>,
+    loosened: &mut Vec<String>,
+    tightened: &mut Vec<String>,
+) {
+    match (old_v, new_v) {
+        (Some(ov), None) => loosened.push(format!("{name} cap removed (was {ov})")),
+        (Some(ov), Some(nv)) if nv > ov => {
+            loosened.push(format!("{name} raised from {ov} to {nv}"));
+        }
+        (Some(ov), Some(nv)) if nv < ov => {
+            tightened.push(format!("{name} lowered from {ov} to {nv}"));
+        }
+        (None, Some(nv)) => tightened.push(format!("{name} added cap {nv}")),
+        _ => {}
+    }
+}
+
+fn cmp_scope_positive_set(
+    name: &str,
+    old_set: &BTreeSet<String>,
+    new_set: &BTreeSet<String>,
+    loosened: &mut Vec<String>,
+    tightened: &mut Vec<String>,
+) {
+    match (old_set.is_empty(), new_set.is_empty()) {
+        (false, true) => loosened.push(format!("{name} restriction removed (now matches all)")),
+        (true, false) => tightened.push(format!("{name} restriction added")),
+        (false, false) => {
+            for added in new_set.difference(old_set) {
+                loosened.push(format!("{name} expanded with `{added}`"));
+            }
+            for removed in old_set.difference(new_set) {
+                tightened.push(format!("{name} narrowed by removing `{removed}`"));
+            }
+        }
+        (true, true) => {}
+    }
+}
+
+fn velocity_budget_subsumes(new_vb: &RollingVelocityBudget, old_vb: &RollingVelocityBudget) -> bool {
+    new_vb.window_seconds == old_vb.window_seconds
+        && new_vb.on_exceed >= old_vb.on_exceed
+        && (!new_vb.risk_reducing_exempt || old_vb.risk_reducing_exempt)
+        && opt_upper_at_least_as_strict(new_vb.max_auto_notional_usd, old_vb.max_auto_notional_usd)
+        && opt_upper_at_least_as_strict(new_vb.max_auto_equity_pct, old_vb.max_auto_equity_pct)
+        && opt_upper_at_least_as_strict(new_vb.max_auto_orders, old_vb.max_auto_orders)
+        && opt_upper_at_least_as_strict(
+            new_vb.max_symbol_notional_usd,
+            old_vb.max_symbol_notional_usd,
+        )
+}
+
+fn regime_adj_subsumes(
+    new_a: &RegimeAutonomyAdjustment,
+    old_a: &RegimeAutonomyAdjustment,
+) -> bool {
+    new_a.phase == old_a.phase
+        && opt_upper_at_least_as_strict(new_a.min_vix, old_a.min_vix)
+        && new_a.notional_scale <= old_a.notional_scale
+        && new_a.conviction_bump >= old_a.conviction_bump
+        && (!old_a.demote_turbo || new_a.demote_turbo)
+        && opt_action_floor_at_least_as_strict(
+            new_a.risk_increasing_floor,
+            old_a.risk_increasing_floor,
+        )
+}
+
+fn drawdown_tier_subsumes(new_t: &DrawdownAutonomyTier, old_t: &DrawdownAutonomyTier) -> bool {
+    new_t.min_intraday_drawdown_pct <= old_t.min_intraday_drawdown_pct
+        && opt_upper_at_least_as_strict(
+            new_t.min_consecutive_losses.filter(|&v| v > 0),
+            old_t.min_consecutive_losses.filter(|&v| v > 0),
+        )
+        && new_t.notional_scale <= old_t.notional_scale
+        && new_t.conviction_bump >= old_t.conviction_bump
+        && (!old_t.demote_turbo || new_t.demote_turbo)
+        && opt_action_floor_at_least_as_strict(
+            new_t.risk_increasing_floor,
+            old_t.risk_increasing_floor,
+        )
+}
+
+fn diff_monotonic_vec<T: PartialEq, F: Fn(&T, &T) -> bool>(
+    name: &str,
+    old_items: &[T],
+    new_items: &[T],
+    subsumes: F,
+    loosened: &mut Vec<String>,
+    tightened: &mut Vec<String>,
+) {
+    let mut used = vec![false; new_items.len()];
+    for (idx, oi) in old_items.iter().enumerate() {
+        // Prefer exact match first to preserve 1-to-1 multiplicity.
+        if let Some(pos) = new_items
+            .iter()
+            .enumerate()
+            .position(|(j, ni)| !used[j] && ni == oi)
+        {
+            used[pos] = true;
+            continue;
+        }
+        if let Some(pos) = new_items
+            .iter()
+            .enumerate()
+            .position(|(j, ni)| !used[j] && subsumes(ni, oi))
+        {
+            used[pos] = true;
+            tightened.push(format!("{name}[{idx}] tightened"));
+        } else {
+            loosened.push(format!("{name}[{idx}] removed or loosened"));
+        }
+    }
+    for (j, was_used) in used.into_iter().enumerate() {
+        if !was_used {
+            tightened.push(format!("{name}[{j}] added"));
+        }
+    }
+}
+
+fn parse_lease_expiry_for_diff(raw: Option<&str>) -> Option<DateTime<Utc>> {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    Some(
+        DateTime::parse_from_rfc3339(trimmed)
+            .map(|dt| dt.with_timezone(&Utc))
+            // Unparseable non-empty expiry is treated as already expired (strictest).
+            .unwrap_or(DateTime::<Utc>::MIN_UTC),
+    )
+}
+
 /// Deterministic asymmetric policy diff (`#334`/`#335`):
 /// Tightening (lower caps, new DENY, Turbo OFF/revoked, higher min_conviction) applies in 0ms;
 /// ANY loosening on LIVE requires explicit confirmation (`--confirm-loosen --sha256 <new_sha>`).
@@ -4350,16 +4828,34 @@ pub fn classify_policy_diff(
     let mut loosened = Vec::new();
     let mut tightened = Vec::new();
 
-    // 1. Default action
-    let old_def = old.default_action.unwrap_or(PermissionAction::HumanReview);
-    let new_def = new.default_action.unwrap_or(PermissionAction::HumanReview);
-    if new_def < old_def {
-        loosened.push(format!("default_action loosened from {old_def} to {new_def}"));
-    } else if new_def > old_def {
-        tightened.push(format!("default_action tightened from {old_def} to {new_def}"));
+    if old.schema_version != new.schema_version {
+        loosened.push(format!(
+            "schema_version changed from {} to {}",
+            old.schema_version, new.schema_version
+        ));
     }
 
-    // 2. Turbo mode expansion
+    // 1. Default action (None acts as AlwaysAllow on PAPER and HumanReview on LIVE)
+    match (old.default_action, new.default_action) {
+        (Some(ov), Some(nv)) if nv < ov => {
+            loosened.push(format!("default_action loosened from {ov} to {nv}"));
+        }
+        (Some(ov), Some(nv)) if nv > ov => {
+            tightened.push(format!("default_action tightened from {ov} to {nv}"));
+        }
+        (None, Some(nv)) if nv < PermissionAction::HumanReview => {
+            loosened.push(format!("default_action explicitly set to {nv}"));
+        }
+        (None, Some(nv)) => {
+            tightened.push(format!("default_action tightened to {nv}"));
+        }
+        (Some(ov), None) if ov > PermissionAction::AlwaysAllow => {
+            loosened.push(format!("default_action cleared (was {ov})"));
+        }
+        _ => {}
+    }
+
+    // 2. Turbo mode & concentration caps
     if new.turbo_mode.mode > old.turbo_mode.mode {
         loosened.push(format!(
             "turbo_mode.mode expanded from {} to {}",
@@ -4371,35 +4867,262 @@ pub fn classify_policy_diff(
             old.turbo_mode.mode, new.turbo_mode.mode
         ));
     }
+    if !old.turbo_mode.confirm_full_turbo && new.turbo_mode.confirm_full_turbo {
+        loosened.push("turbo_mode.confirm_full_turbo enabled".into());
+    } else if old.turbo_mode.confirm_full_turbo && !new.turbo_mode.confirm_full_turbo {
+        tightened.push("turbo_mode.confirm_full_turbo disabled".into());
+    }
     if new.turbo_mode.execution_mode < old.turbo_mode.execution_mode {
         loosened.push(format!(
             "turbo_mode.execution_mode loosened from {} to {}",
             old.turbo_mode.execution_mode, new.turbo_mode.execution_mode
         ));
+    } else if new.turbo_mode.execution_mode > old.turbo_mode.execution_mode {
+        tightened.push(format!(
+            "turbo_mode.execution_mode tightened from {} to {}",
+            old.turbo_mode.execution_mode, new.turbo_mode.execution_mode
+        ));
     }
+    cmp_opt_upper_bound(
+        "turbo_mode.expires_at_utc",
+        parse_lease_expiry_for_diff(old.turbo_mode.expires_at_utc.as_deref()),
+        parse_lease_expiry_for_diff(new.turbo_mode.expires_at_utc.as_deref()),
+        &mut loosened,
+        &mut tightened,
+    );
     for (name, old_v, new_v) in [
         ("turbo_mode.max_order_notional_usd", old.turbo_mode.max_order_notional_usd, new.turbo_mode.max_order_notional_usd),
         ("turbo_mode.max_order_equity_pct", old.turbo_mode.max_order_equity_pct, new.turbo_mode.max_order_equity_pct),
         ("turbo_mode.max_hourly_notional_usd", old.turbo_mode.max_hourly_notional_usd, new.turbo_mode.max_hourly_notional_usd),
         ("turbo_mode.max_daily_notional_usd", old.turbo_mode.max_daily_notional_usd, new.turbo_mode.max_daily_notional_usd),
         ("turbo_mode.max_weekly_notional_usd", old.turbo_mode.max_weekly_notional_usd, new.turbo_mode.max_weekly_notional_usd),
+        ("turbo_mode.max_symbol_daily_notional_usd", old.turbo_mode.max_symbol_daily_notional_usd, new.turbo_mode.max_symbol_daily_notional_usd),
         ("concentration_caps.max_single_name_pct", old.concentration_caps.max_single_name_pct, new.concentration_caps.max_single_name_pct),
         ("concentration_caps.max_sector_pct", old.concentration_caps.max_sector_pct, new.concentration_caps.max_sector_pct),
         ("concentration_caps.max_leveraged_etf_pct", old.concentration_caps.max_leveraged_etf_pct, new.concentration_caps.max_leveraged_etf_pct),
         ("concentration_caps.max_gross_exposure_pct", old.concentration_caps.max_gross_exposure_pct, new.concentration_caps.max_gross_exposure_pct),
     ] {
-        match (old_v, new_v) {
-            (Some(ov), None) => loosened.push(format!("{name} cap removed (was {ov})")),
-            (Some(ov), Some(nv)) if nv > ov => {
-                loosened.push(format!("{name} raised from {ov} to {nv}"))
-            }
-            (Some(ov), Some(nv)) if nv < ov => {
-                tightened.push(format!("{name} lowered from {ov} to {nv}"))
-            }
-            (None, Some(nv)) => tightened.push(format!("{name} added cap {nv}")),
-            _ => {}
-        }
+        cmp_opt_upper_bound(name, old_v, new_v, &mut loosened, &mut tightened);
     }
+    cmp_opt_upper_bound(
+        "turbo_mode.max_daily_auto_orders",
+        old.turbo_mode.max_daily_auto_orders,
+        new.turbo_mode.max_daily_auto_orders,
+        &mut loosened,
+        &mut tightened,
+    );
+
+    // 2b. Turbo scope matcher
+    let old_has_pos = old.turbo_mode.scope.has_positive_matcher();
+    let new_has_pos = new.turbo_mode.scope.has_positive_matcher();
+    if !old_has_pos && new_has_pos {
+        loosened.push("turbo_mode.scope gained a positive matcher (enables LIMITED Turbo)".into());
+    } else if old_has_pos && !new_has_pos {
+        tightened.push("turbo_mode.scope cleared all positive matchers".into());
+    }
+    let old_excl: BTreeSet<String> = old
+        .turbo_mode
+        .scope
+        .exclude_symbols
+        .iter()
+        .map(|s| canonicalize_symbol(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let new_excl: BTreeSet<String> = new
+        .turbo_mode
+        .scope
+        .exclude_symbols
+        .iter()
+        .map(|s| canonicalize_symbol(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    for removed in old_excl.difference(&new_excl) {
+        loosened.push(format!("turbo_mode.scope.exclude_symbols removed `{removed}`"));
+    }
+    for added in new_excl.difference(&old_excl) {
+        tightened.push(format!("turbo_mode.scope.exclude_symbols added `{added}`"));
+    }
+    let canon_set = |items: &[String]| -> BTreeSet<String> {
+        items
+            .iter()
+            .map(|s| canonicalize_symbol(s))
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    let lower_set = |items: &[String]| -> BTreeSet<String> {
+        items
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    let dbg_set = |iter: Vec<String>| -> BTreeSet<String> { iter.into_iter().collect() };
+    cmp_scope_positive_set(
+        "turbo_mode.scope.symbols",
+        &canon_set(&old.turbo_mode.scope.symbols),
+        &canon_set(&new.turbo_mode.scope.symbols),
+        &mut loosened,
+        &mut tightened,
+    );
+    cmp_scope_positive_set(
+        "turbo_mode.scope.sectors",
+        &lower_set(&old.turbo_mode.scope.sectors),
+        &lower_set(&new.turbo_mode.scope.sectors),
+        &mut loosened,
+        &mut tightened,
+    );
+    cmp_scope_positive_set(
+        "turbo_mode.scope.industries",
+        &lower_set(&old.turbo_mode.scope.industries),
+        &lower_set(&new.turbo_mode.scope.industries),
+        &mut loosened,
+        &mut tightened,
+    );
+    cmp_scope_positive_set(
+        "turbo_mode.scope.asset_classes",
+        &dbg_set(old.turbo_mode.scope.asset_classes.iter().map(|v| format!("{v:?}")).collect()),
+        &dbg_set(new.turbo_mode.scope.asset_classes.iter().map(|v| format!("{v:?}")).collect()),
+        &mut loosened,
+        &mut tightened,
+    );
+    cmp_scope_positive_set(
+        "turbo_mode.scope.order_types",
+        &dbg_set(old.turbo_mode.scope.order_types.iter().map(|v| v.as_str().to_string()).collect()),
+        &dbg_set(new.turbo_mode.scope.order_types.iter().map(|v| v.as_str().to_string()).collect()),
+        &mut loosened,
+        &mut tightened,
+    );
+    cmp_scope_positive_set(
+        "turbo_mode.scope.sides",
+        &dbg_set(old.turbo_mode.scope.sides.iter().map(|v| format!("{v:?}")).collect()),
+        &dbg_set(new.turbo_mode.scope.sides.iter().map(|v| format!("{v:?}")).collect()),
+        &mut loosened,
+        &mut tightened,
+    );
+    cmp_scope_positive_set(
+        "turbo_mode.scope.risk_effects",
+        &dbg_set(old.turbo_mode.scope.risk_effects.iter().map(|v| format!("{v:?}")).collect()),
+        &dbg_set(new.turbo_mode.scope.risk_effects.iter().map(|v| format!("{v:?}")).collect()),
+        &mut loosened,
+        &mut tightened,
+    );
+    cmp_scope_positive_set(
+        "turbo_mode.scope.market_sessions",
+        &dbg_set(old.turbo_mode.scope.market_sessions.iter().map(|v| v.as_str().to_string()).collect()),
+        &dbg_set(new.turbo_mode.scope.market_sessions.iter().map(|v| v.as_str().to_string()).collect()),
+        &mut loosened,
+        &mut tightened,
+    );
+
+    // 2c. Turbo auto-demote triggers
+    cmp_opt_upper_bound(
+        "turbo_mode.auto_demote_on.auto_demote_drawdown_pct",
+        old.turbo_mode.auto_demote_on.auto_demote_drawdown_pct,
+        new.turbo_mode.auto_demote_on.auto_demote_drawdown_pct,
+        &mut loosened,
+        &mut tightened,
+    );
+    cmp_opt_upper_bound(
+        "turbo_mode.auto_demote_on.auto_demote_vix_threshold",
+        old.turbo_mode.auto_demote_on.auto_demote_vix_threshold,
+        new.turbo_mode.auto_demote_on.auto_demote_vix_threshold,
+        &mut loosened,
+        &mut tightened,
+    );
+    cmp_opt_upper_bound(
+        "turbo_mode.auto_demote_on.auto_demote_consecutive_losses",
+        old.turbo_mode
+            .auto_demote_on
+            .auto_demote_consecutive_losses
+            .filter(|&v| v > 0),
+        new.turbo_mode
+            .auto_demote_on
+            .auto_demote_consecutive_losses
+            .filter(|&v| v > 0),
+        &mut loosened,
+        &mut tightened,
+    );
+    cmp_opt_upper_bound(
+        "turbo_mode.auto_demote_on.auto_demote_grounding_failures",
+        old.turbo_mode
+            .auto_demote_on
+            .auto_demote_grounding_failures
+            .filter(|&v| v > 0),
+        new.turbo_mode
+            .auto_demote_on
+            .auto_demote_grounding_failures
+            .filter(|&v| v > 0),
+        &mut loosened,
+        &mut tightened,
+    );
+    let old_reg: BTreeSet<&'static str> = old
+        .turbo_mode
+        .auto_demote_on
+        .auto_demote_regimes
+        .iter()
+        .map(|p| p.as_str())
+        .collect();
+    let new_reg: BTreeSet<&'static str> = new
+        .turbo_mode
+        .auto_demote_on
+        .auto_demote_regimes
+        .iter()
+        .map(|p| p.as_str())
+        .collect();
+    for removed in old_reg.difference(&new_reg) {
+        loosened.push(format!("turbo_mode.auto_demote_on.auto_demote_regimes removed `{removed}`"));
+    }
+    for added in new_reg.difference(&old_reg) {
+        tightened.push(format!("turbo_mode.auto_demote_on.auto_demote_regimes added `{added}`"));
+    }
+
+    // 2d. Concentration breach action & passive-breach exemption
+    if new.concentration_caps.on_breach < old.concentration_caps.on_breach {
+        loosened.push(format!(
+            "concentration_caps.on_breach loosened from {} to {}",
+            old.concentration_caps.on_breach, new.concentration_caps.on_breach
+        ));
+    } else if new.concentration_caps.on_breach > old.concentration_caps.on_breach {
+        tightened.push(format!(
+            "concentration_caps.on_breach tightened from {} to {}",
+            old.concentration_caps.on_breach, new.concentration_caps.on_breach
+        ));
+    }
+    if !old.concentration_caps.allow_passive_breach_risk_reducing
+        && new.concentration_caps.allow_passive_breach_risk_reducing
+    {
+        loosened.push("concentration_caps.allow_passive_breach_risk_reducing enabled".into());
+    } else if old.concentration_caps.allow_passive_breach_risk_reducing
+        && !new.concentration_caps.allow_passive_breach_risk_reducing
+    {
+        tightened.push("concentration_caps.allow_passive_breach_risk_reducing disabled".into());
+    }
+
+    // 2e. Velocity budgets, regime adjustments, drawdown ladder
+    diff_monotonic_vec(
+        "velocity_budgets",
+        &old.velocity_budgets,
+        &new.velocity_budgets,
+        velocity_budget_subsumes,
+        &mut loosened,
+        &mut tightened,
+    );
+    diff_monotonic_vec(
+        "regime_adjustments",
+        &old.regime_adjustments,
+        &new.regime_adjustments,
+        regime_adj_subsumes,
+        &mut loosened,
+        &mut tightened,
+    );
+    diff_monotonic_vec(
+        "drawdown_ladder",
+        &old.drawdown_ladder,
+        &new.drawdown_ladder,
+        drawdown_tier_subsumes,
+        &mut loosened,
+        &mut tightened,
+    );
 
     // 3. Protective exits
     if !old.risk_reducing_policy.auto_allow_protective_exits
@@ -4411,18 +5134,19 @@ pub fn classify_policy_diff(
     {
         tightened.push("risk_reducing_policy.auto_allow_protective_exits disabled".into());
     }
+    if !old.risk_reducing_policy.allow_during_kill_switch
+        && new.risk_reducing_policy.allow_during_kill_switch
+    {
+        loosened.push("risk_reducing_policy.allow_during_kill_switch enabled".into());
+    } else if old.risk_reducing_policy.allow_during_kill_switch
+        && !new.risk_reducing_policy.allow_during_kill_switch
+    {
+        tightened.push("risk_reducing_policy.allow_during_kill_switch disabled".into());
+    }
 
     // 4. Restricted symbols
-    let old_rs: BTreeSet<String> = old
-        .restricted_symbols
-        .iter()
-        .map(|s| crate::symbols::canonicalize_symbol(s))
-        .collect();
-    let new_rs: BTreeSet<String> = new
-        .restricted_symbols
-        .iter()
-        .map(|s| crate::symbols::canonicalize_symbol(s))
-        .collect();
+    let old_rs = canon_set(&old.restricted_symbols);
+    let new_rs = canon_set(&new.restricted_symbols);
     for removed in old_rs.difference(&new_rs) {
         loosened.push(format!("restricted_symbol `{removed}` removed"));
     }
@@ -4430,7 +5154,7 @@ pub fn classify_policy_diff(
         tightened.push(format!("restricted_symbol `{added}` added"));
     }
 
-    // 5. AI conviction threshold
+    // 5. AI gate & governance fields
     if new.agent_decides_min_conviction < old.agent_decides_min_conviction {
         loosened.push(format!(
             "agent_decides_min_conviction lowered from {} to {}",
@@ -4441,6 +5165,111 @@ pub fn classify_policy_diff(
             "agent_decides_min_conviction raised from {} to {}",
             old.agent_decides_min_conviction, new.agent_decides_min_conviction
         ));
+    }
+    let old_mg = old.min_grounded_metrics.max(1);
+    let new_mg = new.min_grounded_metrics.max(1);
+    if new_mg < old_mg {
+        loosened.push(format!("min_grounded_metrics lowered from {old_mg} to {new_mg}"));
+    } else if new_mg > old_mg {
+        tightened.push(format!("min_grounded_metrics raised from {old_mg} to {new_mg}"));
+    }
+    if new.agent_decides_fallback < old.agent_decides_fallback {
+        loosened.push(format!(
+            "agent_decides_fallback loosened from {} to {}",
+            old.agent_decides_fallback, new.agent_decides_fallback
+        ));
+    } else if new.agent_decides_fallback > old.agent_decides_fallback {
+        tightened.push(format!(
+            "agent_decides_fallback tightened from {} to {}",
+            old.agent_decides_fallback, new.agent_decides_fallback
+        ));
+    }
+    if old.escalate_novel_symbols && !new.escalate_novel_symbols {
+        loosened.push("escalate_novel_symbols disabled".into());
+    } else if !old.escalate_novel_symbols && new.escalate_novel_symbols {
+        tightened.push("escalate_novel_symbols enabled".into());
+    }
+    let norm_pin = |p: Option<&str>| -> Option<String> {
+        p.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase())
+    };
+    match (
+        norm_pin(old.pinned_template_sha256.as_deref()),
+        norm_pin(new.pinned_template_sha256.as_deref()),
+    ) {
+        (Some(_), None) => loosened.push("pinned_template_sha256 removed".into()),
+        (Some(op), Some(np)) if op != np => {
+            loosened.push("pinned_template_sha256 changed to a different template hash".into());
+        }
+        (None, Some(_)) => tightened.push("pinned_template_sha256 added".into()),
+        _ => {}
+    }
+    if new.max_permission_adapt_retries > old.max_permission_adapt_retries {
+        loosened.push(format!(
+            "max_permission_adapt_retries raised from {} to {}",
+            old.max_permission_adapt_retries, new.max_permission_adapt_retries
+        ));
+    } else if new.max_permission_adapt_retries < old.max_permission_adapt_retries {
+        tightened.push(format!(
+            "max_permission_adapt_retries lowered from {} to {}",
+            old.max_permission_adapt_retries, new.max_permission_adapt_retries
+        ));
+    }
+    if new.governance.approval_ttl_seconds_equity > old.governance.approval_ttl_seconds_equity {
+        loosened.push(format!(
+            "governance.approval_ttl_seconds_equity raised from {} to {}",
+            old.governance.approval_ttl_seconds_equity, new.governance.approval_ttl_seconds_equity
+        ));
+    } else if new.governance.approval_ttl_seconds_equity
+        < old.governance.approval_ttl_seconds_equity
+    {
+        tightened.push(format!(
+            "governance.approval_ttl_seconds_equity lowered from {} to {}",
+            old.governance.approval_ttl_seconds_equity, new.governance.approval_ttl_seconds_equity
+        ));
+    }
+    if new.governance.approval_ttl_seconds_option > old.governance.approval_ttl_seconds_option {
+        loosened.push(format!(
+            "governance.approval_ttl_seconds_option raised from {} to {}",
+            old.governance.approval_ttl_seconds_option, new.governance.approval_ttl_seconds_option
+        ));
+    } else if new.governance.approval_ttl_seconds_option
+        < old.governance.approval_ttl_seconds_option
+    {
+        tightened.push(format!(
+            "governance.approval_ttl_seconds_option lowered from {} to {}",
+            old.governance.approval_ttl_seconds_option, new.governance.approval_ttl_seconds_option
+        ));
+    }
+    cmp_opt_upper_bound(
+        "governance.max_approval_slippage_bps",
+        (old.governance.max_approval_slippage_bps > 0)
+            .then_some(old.governance.max_approval_slippage_bps),
+        (new.governance.max_approval_slippage_bps > 0)
+            .then_some(new.governance.max_approval_slippage_bps),
+        &mut loosened,
+        &mut tightened,
+    );
+    if new.governance.unknown_metadata_action < old.governance.unknown_metadata_action {
+        loosened.push(format!(
+            "governance.unknown_metadata_action loosened from {} to {}",
+            old.governance.unknown_metadata_action, new.governance.unknown_metadata_action
+        ));
+    } else if new.governance.unknown_metadata_action > old.governance.unknown_metadata_action {
+        tightened.push(format!(
+            "governance.unknown_metadata_action tightened from {} to {}",
+            old.governance.unknown_metadata_action, new.governance.unknown_metadata_action
+        ));
+    }
+    if old.governance.require_explicit_loosen_confirm
+        && !new.governance.require_explicit_loosen_confirm
+    {
+        loosened.push("governance.require_explicit_loosen_confirm disabled".into());
+    } else if !old.governance.require_explicit_loosen_confirm
+        && new.governance.require_explicit_loosen_confirm
+    {
+        tightened.push("governance.require_explicit_loosen_confirm enabled".into());
     }
 
     // 6. Rules: check removed/downgraded strict rules or added/broadened permissive rules
@@ -4481,6 +5310,16 @@ pub fn classify_policy_diff(
         if !old_allow.contains(na) {
             loosened.push(format!("allow/agent rule `{}` ({}) added", na.id, na.action));
         }
+    }
+    for oa in &old_allow {
+        if !new_allow.contains(oa) {
+            tightened.push(format!("allow/agent rule `{}` ({}) removed", oa.id, oa.action));
+        }
+    }
+
+    // Fail closed if the serialized policy hash changed without any provable tightening.
+    if loosened.is_empty() && tightened.is_empty() {
+        loosened.push("policy fingerprint changed without provable tightening".into());
     }
 
     let kind = if !loosened.is_empty() {
@@ -4840,6 +5679,7 @@ mod tests {
                 now_utc: now,
                 equity_nav: fd("100000"),
                 live_4lock_confirmed: true,
+                vix_level: Some(fd("18")),
                 ..RuntimePermissionContext::default()
             },
         };
