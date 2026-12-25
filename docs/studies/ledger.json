@@ -258,5 +258,31 @@
     "news_to_rule": "Cross-repository audit findings motivated uniform paper and live mandate enforcement; issuer disclosure rules are unchanged.",
     "trap_and_tradeoff": "Enforcing card freshness and strict margin-of-safety gates can block timely buys when desk cards are delayed or during sharp market dislocations.",
     "regression": "mandate::audit_tests::mandate_project_and_entry_veto_hardening"
+  },
+  {
+    "id": "tactical-011",
+    "mandate": "short_term",
+    "before_source": "a1e5856b7f60e109feb449e7621145b4dfef3a446a7a223ff93525c2e229419d",
+    "after_source": "b6cda32a57ed6559b7406ccd2a20b361633a89117cd633ab0b43695952dc26ea",
+    "theory": "Blocking deterministic BUY top-ups when a resting opposite-side protective SELL stop is open avoids guaranteed broker wash-trade rejections and preserves deployable cash for unconflicted signals.",
+    "algorithm": "Check check_opposite_side_wash_trade_conflict before emitting a deterministic opening or top-up BUY, standing pat without decrementing remaining cash when a resting SELL stop or crossing SELL limit exists.",
+    "before": "Deterministic tactical cycles proposed BUY top-ups on held positions with active bracket SELL stops, causing repeated WASH_TRADE_OPPOSITE_ORDER_CONFLICT rejections.",
+    "after": "Conflicted BUY top-ups stand pat cleanly while preserving cash for unconflicted symbols and keeping closing EXIT orders permitted in regressions. Unproven / research only; no economic improvement has been established.",
+    "news_to_rule": "Observed repeated paper WASH_TRADE_OPPOSITE_ORDER_CONFLICT rejections on tactical-core motivated pre-filtering conflicting top-ups; news selection is unchanged.",
+    "trap_and_tradeoff": "Standing pat while a protective stop rests prevents scaling into winners unless the bracket is explicitly resized or replaced first.",
+    "regression": "adapters::deterministic::tests::deterministic_adapter_skips_buy_topup_when_resting_sell_stop_or_open_buy_exists"
+  },
+  {
+    "id": "ownership-011",
+    "mandate": "long_term",
+    "before_source": "a1e5856b7f60e109feb449e7621145b4dfef3a446a7a223ff93525c2e229419d",
+    "after_source": "b6cda32a57ed6559b7406ccd2a20b361633a89117cd633ab0b43695952dc26ea",
+    "theory": "Deterministic VOS-1 entries should derive bracket take-profit and stop-loss levels directly from fair_value_base and stop_price while anchoring limits to live spot prices.",
+    "algorithm": "Parse fair_value_base and stop_price in DeterministicAdapter::parse_card and anchor entry limits to live spot when cards omit a stale limit_price, standing pat if live spot breaches stop_price.",
+    "before": "VOS-1 cards exposing fair_value_base without target_price or carrying stale snapshot limit prices could fail mandatory bracket construction or collar checks.",
+    "after": "VOS-1 cards parse fair_value_base and stop_price into valid GTC brackets anchored to live spot and stand pat when stop_price is breached in regressions. Unproven / research only; no paired performance evidence is available.",
+    "news_to_rule": "Observed deterministic VOS-1 card parsing gaps and live-spot drift motivated bracket field support; issuer disclosure and mandate checks remain unchanged.",
+    "trap_and_tradeoff": "Anchoring to live spot without a card limit_price relies on upstream Stage A spread/collar and margin-of-safety checks to prevent chasing sharp intraday moves.",
+    "regression": "adapters::deterministic::tests::deterministic_adapter_parses_vos1_fair_value_base_and_stop_price_for_bracket"
   }
 ]

@@ -1226,9 +1226,15 @@ async fn three_container_architecture_extended_hours_23_5_all_session_phases_e2e
 #[tokio::test]
 async fn embedded_web_ui_exposes_live_market_session_schedule_mode_and_extended_hours_default() {
     let dir = tempfile::tempdir().unwrap();
+    // Deterministic Sunday 21:41 ET (2026-12-07T02:41:50Z) Overnight timestamp so the test
+    // never flakes on weekends or NYSE holidays (e.g., Dec 25).
+    let fixed_overnight_rfc = "2026-12-07T02:41:50Z";
+    let fixed_overnight_dt = chrono::DateTime::parse_from_rfc3339(fixed_overnight_rfc)
+        .unwrap()
+        .with_timezone(&Utc);
     let scenario = Arc::new(Mutex::new(GatewayScenario {
         clock: make_clock_proto(
-            &Utc::now().to_rfc3339(),
+            fixed_overnight_rfc,
             MarketSession::Overnight,
             ScheduleMode::Hours23_5,
         ),
@@ -1254,17 +1260,20 @@ async fn embedded_web_ui_exposes_live_market_session_schedule_mode_and_extended_
         mcp_base_url: "http://127.0.0.1:18501".into(),
         ..Default::default()
     };
-    let ctl = Arc::new(UiControlState::with_stores(
-        cfg,
-        "127.0.0.1:0".into(),
-        false,
-        true,
-        false,
-        secret_store,
-        UiOverridesStore::new(dir.path().join("ui_overrides.json")),
-        UiHistoryStore::new(dir.path().join("ui_history.json")),
-        ApprovalQueue::new(dir.path().join("approvals.json")),
-    ));
+    let ctl = Arc::new(
+        UiControlState::with_stores(
+            cfg,
+            "127.0.0.1:0".into(),
+            false,
+            true,
+            false,
+            secret_store,
+            UiOverridesStore::new(dir.path().join("ui_overrides.json")),
+            UiHistoryStore::new(dir.path().join("ui_history.json")),
+            ApprovalQueue::new(dir.path().join("approvals.json")),
+        )
+        .with_now_override(fixed_overnight_dt),
+    );
     let (tx, rx) = watch::channel(false);
     let server = spawn_ui_server("127.0.0.1:0", ctl, rx).await.unwrap();
     let base = format!("http://{}", server.local_addr);

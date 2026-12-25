@@ -716,7 +716,7 @@ fn collect_study_attribution(
                 continue;
             }
             let avail = parse_rfc3339_utc(&item.available_at_utc, "news.available_at_utc")?;
-            if !(avail < decided_at) || !seen_news.insert((ny_day, item.source_ref.clone())) {
+            if avail >= decided_at || !seen_news.insert((ny_day, item.source_ref.clone())) {
                 continue;
             }
             news.push(json!({
@@ -738,7 +738,7 @@ fn collect_study_attribution(
             .with_context(|| format!("invalid session fill_session `{}`", a_sess.fill_session))?;
         if !study_dates.contains(&dec_date)
             || !study_dates.contains(&fill_date)
-            || !(dec_date < fill_date)
+            || dec_date >= fill_date
         {
             continue;
         }
