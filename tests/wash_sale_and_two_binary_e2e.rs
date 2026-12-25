@@ -659,7 +659,7 @@ impl Broker for WipeRecoveryBroker {
                     bid_price: Some(fd("129.95")),
                     ask_price: Some(fd("130.05")),
                     last_price: Some(fd("130.00")),
-                    timestamp_utc: Some(Utc::now().to_rfc3339()),
+                    timestamp_utc: Some("2026-12-08T15:30:00Z".into()),
                 },
             );
         }
@@ -697,7 +697,10 @@ impl DecisionAdapter for ProposeBuyAdapter {
 #[tokio::test]
 async fn wash_sale_cooldown_recovers_from_broker_fills_after_local_state_db_wipe() {
     let dir = tempdir().unwrap();
-    let recent_loss = Utc::now() - ChronoDuration::days(5);
+    let fixed_rth = chrono::DateTime::parse_from_rfc3339("2026-12-08T15:30:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let recent_loss = fixed_rth - ChronoDuration::days(5);
     let broker = WipeRecoveryBroker::new(vec![
         mk_fill("hist-buy", "ord-hb", "NVDA", OrderSide::Buy, "5", "150", (recent_loss - ChronoDuration::hours(3)).to_rfc3339()),
         mk_fill("hist-sell-loss", "ord-hs", "NVDA", OrderSide::Sell, "5", "125", recent_loss.to_rfc3339()),
@@ -733,7 +736,7 @@ async fn wash_sale_cooldown_recovers_from_broker_fills_after_local_state_db_wipe
         dry_run: false,
         no_telemetry: true,
         allow_live: false,
-        now_override: None,
+        now_override: Some(fixed_rth),
     };
 
     let summary = run_once_cycle(&cfg, &client, broker.as_ref(), &adapter, opts)

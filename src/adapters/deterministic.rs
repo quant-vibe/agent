@@ -89,11 +89,25 @@ fn parse_card(raw_card: &Value, default_model: &str) -> ParsedDeskCard {
         .and_then(|v| FixedDecimal::from_f64_checked(v).ok())
         .filter(|d| d.is_positive());
 
-    let target_price = f64_field(card, &["target_price", "fair_value", "intrinsic_value"])
-        .or_else(|| {
-            plan_obj.and_then(|p| f64_field(p, &["first_target", "target_price", "backstop_target"]))
+    let target_price = f64_field(
+        card,
+        &["target_price", "fair_value", "fair_value_base", "intrinsic_value"],
+    )
+    .or_else(|| {
+        plan_obj.and_then(|p| {
+            f64_field(
+                p,
+                &[
+                    "first_target",
+                    "target_price",
+                    "fair_value",
+                    "fair_value_base",
+                    "backstop_target",
+                ],
+            )
         })
-        .unwrap_or(0.0);
+    })
+    .unwrap_or(0.0);
     let stop_price = f64_field(card, &["stop_price", "stop_loss"])
         .or_else(|| plan_obj.and_then(|p| f64_field(p, &["stop", "stop_price", "stop_loss"])))
         .unwrap_or(0.0);
@@ -232,6 +246,9 @@ impl DecisionAdapter for DeterministicAdapter {
 
         let mut held_qty_by_symbol: BTreeMap<String, FixedDecimal> = BTreeMap::new();
         for pos in &ctx.account.positions {
+            if pos.asset_type != AssetType::Equity {
+                continue;
+            }
             let sym = canonicalize_symbol(&pos.symbol);
             let cur = held_qty_by_symbol
                 .get(&sym)
@@ -241,7 +258,6 @@ impl DecisionAdapter for DeterministicAdapter {
                 held_qty_by_symbol.insert(sym, sum);
             }
         }
-
         let mut pending_buy_qty_by_symbol: BTreeMap<String, FixedDecimal> = BTreeMap::new();
         for o in &ctx.open_orders {
             if o.side != OrderSide::Buy
@@ -661,12 +677,6 @@ impl DecisionAdapter for DeterministicAdapter {
                                         .unwrap_or(FixedDecimal::ZERO);
 
                                     if shares >= FixedDecimal::ONE {
-                                        let est_notional =
-                                            shares.checked_mul(px).unwrap_or(delta_value);
-                                        remaining_cash = remaining_cash
-                                            .checked_sub(est_notional)
-                                            .unwrap_or(FixedDecimal::ZERO);
-                                        outcome = "ORDER_PROPOSED".to_string();
                                         let attach_native_bracket =
                                             ctx.risk_policy.require_bracket_on_entry
                                                 && !use_extended_hours
@@ -692,7 +702,7 @@ impl DecisionAdapter for DeterministicAdapter {
                                             } else {
                                                 (None, tp_opt, sl_opt, None, String::new())
                                             };
-                                        decision_reason = format!(
+                                        let proposed_reason = format!(
                                             "{} BUY {} share(s) of {} @ limit {}{} (target weight {}). {}",
                                             card.model,
                                             shares,
@@ -702,7 +712,7 @@ impl DecisionAdapter for DeterministicAdapter {
                                             desired_ratio,
                                             card.rationale
                                         );
-                                        orders.push(OrderIntent {
+                                        let candidate_order = OrderIntent {
                                             client_order_id: String::new(),
                                             symbol: sym.clone(),
                                             asset_type: AssetType::Equity,
@@ -724,8 +734,31 @@ impl DecisionAdapter for DeterministicAdapter {
                                             stop_loss_limit_price: None,
                                             invalidation_reason: None,
                                             reduce_only: false,
-                                            rationale: decision_reason.clone(),
-                                        });
+                                            rationale: proposed_reason.clone(),
+                                        };
+                                        // Guard against proposing a BUY top-up when a resting
+                                        // protective SELL STOP / crossing SELL LIMIT is already
+                                        // open on the symbol (would always fail Stage A / broker
+                                        // with WASH_TRADE_OPPOSITE_ORDER_CONFLICT).
+                                        if let Some(conflict_reason) =
+                                            crate::wash_sale::check_opposite_side_wash_trade_conflict(
+                                                &candidate_order,
+                                                &ctx.open_orders,
+                                            )
+                                        {
+                                            decision_reason = format!(
+                                                "Standing pat on {sym}: resting opposite-side open order blocks BUY top-up ({conflict_reason})."
+                                            );
+                                        } else {
+                                            let est_notional =
+                                                shares.checked_mul(px).unwrap_or(delta_value);
+                                            remaining_cash = remaining_cash
+                                                .checked_sub(est_notional)
+                                                .unwrap_or(FixedDecimal::ZERO);
+                                            outcome = "ORDER_PROPOSED".to_string();
+                                            decision_reason = proposed_reason;
+                                            orders.push(candidate_order);
+                                        }
                                     } else {
                                         decision_reason = format!(
                                             "Target delta {delta_value} below 1 share at limit {px}; standing pat."
@@ -1288,5 +1321,196 @@ mod tests {
         let dec_core = DeterministicAdapter::new().decide(&ctx_core).await.unwrap();
         assert_eq!(dec_core.orders.len(), 1);
         assert_eq!(dec_core.orders[0].side, OrderSide::Buy);
+    }
+
+    #[tokio::test]
+    async fn deterministic_adapter_skips_buy_topup_when_resting_sell_stop_or_open_buy_exists() {
+        let tos_card = json!({
+            "kind": "tactical",
+            "verdict": "ENTER",
+            "headline": "Enter breakout.",
+            "plan": {
+                "entry_limit": 100.0,
+                "stop": 93.0,
+                "first_target": 115.0,
+                "position_weight_pct": 12.0
+            }
+        });
+
+        // 1. Holding 8 shares of NVDA (below 12-share target) with a resting protective SELL STOP ->
+        //    NVDA sorts before ORCL, so NVDA must STAND_PAT via the opposite-side guard AND
+        //    preserve cash so ORCL receives the full $1,200 allocation!
+        let mut ctx = make_ctx("system-tactical-core", tos_card.clone(), Some("8"));
+        ctx.account.cash = fd("1200");
+        ctx.account.buying_power = fd("1200");
+        ctx.symbols.push("ORCL".to_string());
+        ctx.desk_cards.insert("ORCL".to_string(), tos_card.clone());
+        ctx.ground_truth.insert(
+            "ORCL".to_string(),
+            GroundTruthPackProto {
+                snapshot_id: "gt-orcl-01".to_string(),
+                symbol: "ORCL".to_string(),
+                as_of_utc: "2026-01-01T15:00:00Z".to_string(),
+                snapshot_sha256: "deadbeef".to_string(),
+                spot_price: Some(DecimalValue::from_str_exact("100.00").unwrap()),
+                numeric_ground_truth: BTreeMap::new(),
+                decision_card_json: String::new(),
+                expires_at_utc: "2026-01-01T16:00:00Z".to_string(),
+                hydrated_options: Vec::new(),
+            },
+        );
+        ctx.open_orders.push(crate::broker::OpenOrder {
+            broker_order_ref: "ord-sl-nvda".to_string(),
+            client_order_id: "qv-sl-nvda".to_string(),
+            symbol: "NVDA".to_string(),
+            asset_type: AssetType::Equity,
+            side: OrderSide::Sell,
+            order_type: OrderType::Stop,
+            quantity: fd("8"),
+            filled_quantity: FixedDecimal::ZERO,
+            remaining_quantity: fd("8"),
+            notional: None,
+            limit_price: None,
+            stop_price: Some(fd("93.00")),
+            status: "held".to_string(),
+            order_class: Some("bracket".to_string()),
+            time_in_force: Some("gtc".to_string()),
+            submitted_at_utc: None,
+            parent_order_id: Some("ord-parent-nvda".to_string()),
+        });
+
+        let dec = DeterministicAdapter::new().decide(&ctx).await.unwrap();
+        assert_eq!(dec.orders.len(), 1, "expected only unconflicted ORCL order");
+        assert_eq!(dec.orders[0].symbol, "ORCL");
+        assert_eq!(dec.orders[0].quantity, fd("12"));
+        let nvda_rev = dec
+            .run_analysis
+            .reviewed_investments
+            .iter()
+            .find(|r| r.symbol == "NVDA")
+            .unwrap();
+        assert_eq!(nvda_rev.outcome, "STAND_PAT");
+        assert!(nvda_rev.decision_reason.contains("opposite-side"));
+
+        // 2. Unheld NVDA with a working open BUY LIMIT already covering target weight -> STAND_PAT.
+        let mut ctx_pending = make_ctx("system-tactical-core", tos_card, None);
+        ctx_pending.open_orders.push(crate::broker::OpenOrder {
+            broker_order_ref: "ord-buy-nvda".to_string(),
+            client_order_id: "qv-buy-nvda".to_string(),
+            symbol: "NVDA".to_string(),
+            asset_type: AssetType::Equity,
+            side: OrderSide::Buy,
+            order_type: OrderType::Limit,
+            quantity: fd("12"),
+            filled_quantity: FixedDecimal::ZERO,
+            remaining_quantity: fd("12"),
+            notional: None,
+            limit_price: Some(fd("100.00")),
+            stop_price: None,
+            status: "new".to_string(),
+            order_class: Some("bracket".to_string()),
+            time_in_force: Some("gtc".to_string()),
+            submitted_at_utc: None,
+            parent_order_id: None,
+        });
+        let dec_pending = DeterministicAdapter::new()
+            .decide(&ctx_pending)
+            .await
+            .unwrap();
+        assert!(
+            dec_pending.orders.is_empty(),
+            "pending open BUY already covers target weight"
+        );
+    }
+
+    #[tokio::test]
+    async fn deterministic_adapter_parses_vos1_fair_value_base_and_stop_price_for_bracket() {
+        let vos_card = json!({
+            "policy_id": "vos_core_v1",
+            "verdict": "BUY",
+            "action": "BUY",
+            "conviction": "high",
+            "spot_price": 100.0,
+            "fair_value_base": 145.0,
+            "stop_price": 85.0,
+            "target_weight_pct": 6.0,
+            "margin_of_safety_pct": 31.0,
+            "rationale": "VOS-1 passed all quality and MoS gates."
+        });
+        let ctx = make_ctx("system-value-core-quant", vos_card.clone(), None);
+        let dec = DeterministicAdapter::new().decide(&ctx).await.unwrap();
+        assert_eq!(dec.orders.len(), 1);
+        let ord = &dec.orders[0];
+        assert_eq!(ord.side, OrderSide::Buy);
+        assert_eq!(ord.quantity, fd("6"));
+        assert_eq!(ord.order_class, Some(OrderClass::Bracket));
+        assert_eq!(ord.take_profit_price, Some(fd("145.00")));
+        assert_eq!(ord.stop_loss_price, Some(fd("85.00")));
+        assert_eq!(ord.time_in_force.as_deref(), Some("gtc"));
+        let eval = crate::risk::evaluate_order_batch(
+            &ctx.risk_policy,
+            &ctx.account,
+            &ctx.spot_prices_map(),
+            dec.orders,
+        );
+        assert_eq!(eval.approved.len(), 1, "{:?}", eval.rejected);
+
+        // Live spot moving +6% above the card's snapshot spot_price still anchors entry to live
+        // spot (avoiding stale LIMIT_PRICE_COLLAR rejection) and passes bracket & Stage A risk.
+        let mut ctx_moved = make_ctx("system-value-core-quant", vos_card.clone(), None);
+        ctx_moved.ground_truth.get_mut("NVDA").unwrap().spot_price =
+            Some(DecimalValue::from_str_exact("106.00").unwrap());
+        let dec_moved = DeterministicAdapter::new().decide(&ctx_moved).await.unwrap();
+        assert_eq!(dec_moved.orders.len(), 1);
+        assert_eq!(dec_moved.orders[0].limit_price, Some(fd("106.00")));
+        let eval_moved = crate::risk::evaluate_order_batch(
+            &ctx_moved.risk_policy,
+            &ctx_moved.account,
+            &ctx_moved.spot_prices_map(),
+            dec_moved.orders,
+        );
+        assert_eq!(eval_moved.approved.len(), 1, "{:?}", eval_moved.rejected);
+
+        // If live spot falls below the card's stop_price, adapter stands pat safely (broken bracket).
+        let mut ctx_breached = make_ctx("system-value-core-quant", vos_card, None);
+        ctx_breached.ground_truth.get_mut("NVDA").unwrap().spot_price =
+            Some(DecimalValue::from_str_exact("84.00").unwrap());
+        let dec_breached = DeterministicAdapter::new()
+            .decide(&ctx_breached)
+            .await
+            .unwrap();
+        assert!(dec_breached.orders.is_empty());
+
+        // Closing EXIT on a held position with a resting protective SELL STOP is NOT blocked by
+        // DeterministicAdapter (reconcile_open_orders cancels agent-owned child legs before closing).
+        let exit_card = json!({
+            "kind": "tactical",
+            "verdict": "EXIT",
+            "rationale": "Trend broken; exit full position."
+        });
+        let mut ctx_exit = make_ctx("system-tactical-core", exit_card, Some("8"));
+        ctx_exit.open_orders.push(crate::broker::OpenOrder {
+            broker_order_ref: "ord-sl-exit".to_string(),
+            client_order_id: "qv-sl-exit".to_string(),
+            symbol: "NVDA".to_string(),
+            asset_type: AssetType::Equity,
+            side: OrderSide::Sell,
+            order_type: OrderType::Stop,
+            quantity: fd("8"),
+            filled_quantity: FixedDecimal::ZERO,
+            remaining_quantity: fd("8"),
+            notional: None,
+            limit_price: None,
+            stop_price: Some(fd("93.00")),
+            status: "held".to_string(),
+            order_class: Some("bracket".to_string()),
+            time_in_force: Some("gtc".to_string()),
+            submitted_at_utc: None,
+            parent_order_id: Some("ord-parent-exit".to_string()),
+        });
+        let dec_exit = DeterministicAdapter::new().decide(&ctx_exit).await.unwrap();
+        assert_eq!(dec_exit.orders.len(), 1);
+        assert_eq!(dec_exit.orders[0].side, OrderSide::Sell);
+        assert_eq!(dec_exit.orders[0].quantity, fd("8"));
     }
 }

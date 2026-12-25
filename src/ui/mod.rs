@@ -135,6 +135,8 @@ pub struct UiControlState {
     pub strict_swarm_only: bool,
     /// When `true`, embedded callback and on-demand handlers run in dry-run mode (no live exits/orders).
     pub dry_run: bool,
+    /// Optional deterministic clock override for UI session rendering in tests (`None` uses `Utc::now()`).
+    pub now_override: Option<chrono::DateTime<Utc>>,
     /// Serializes `--no-scheduler` on-demand `POST /api/control/run-now` cycles (`409 Conflict` if busy).
     pub run_now_lock: Arc<Mutex<()>>,
 }
@@ -220,6 +222,7 @@ impl UiControlState {
             sign_out_url,
             strict_swarm_only,
             dry_run: false,
+            now_override: None,
             run_now_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -227,6 +230,12 @@ impl UiControlState {
     /// Configures whether the UI server runs embedded callback and on-demand cycles in dry-run mode.
     pub fn with_dry_run(mut self, dry_run: bool) -> Self {
         self.dry_run = dry_run;
+        self
+    }
+
+    /// Configures a deterministic UTC clock override for UI session queries in tests.
+    pub fn with_now_override(mut self, now_override: chrono::DateTime<Utc>) -> Self {
+        self.now_override = Some(now_override);
         self
     }
 
@@ -261,6 +270,7 @@ impl UiControlState {
             sign_out_url: None,
             strict_swarm_only: read_env_truthy("QUANTVIBE_STRICT_SWARM_ONLY"),
             dry_run: false,
+            now_override: None,
             run_now_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -1111,6 +1121,7 @@ async fn handle_get_state(ctl: Arc<UiControlState>) -> Response<Full<Bytes>> {
             ctl.allow_live,
             &ctl.secret_store,
             effective_risk_policy.allow_extended_hours,
+            ctl.now_override,
         ),
         fetch_ui_gateway_health(&cfg, ctl.allow_live, &ctl.secret_store),
         fetch_ui_gateway_governance(&cfg, ctl.allow_live, &ctl.secret_store),
@@ -1837,14 +1848,15 @@ async fn fetch_ui_market_session(
     allow_live: bool,
     secret_store: &SecretStore,
     allow_extended_hours: bool,
+    now_override: Option<chrono::DateTime<Utc>>,
 ) -> Value {
-    let now = Utc::now();
+    let now = now_override.unwrap_or_else(Utc::now);
     let cfg_mode = cfg.effective_schedule_mode();
     let opts = CycleOptions {
         dry_run: false,
         no_telemetry: true,
         allow_live,
-        now_override: None,
+        now_override,
     };
     let clock_opt = match build_broker_from_config_with_secrets(cfg, opts, secret_store) {
         Ok(broker) => tokio::time::timeout(Duration::from_millis(1500), broker.get_market_clock())

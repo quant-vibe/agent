@@ -2659,7 +2659,7 @@ fn parse_permission_policy_block(
 }
 
 fn parse_conviction_threshold(raw: f64) -> i32 {
-    if !raw.is_finite() || raw < 0.0 || raw > 100.0 {
+    if !raw.is_finite() || !(0.0..=100.0).contains(&raw) {
         return 101;
     }
     // Scale strictly fractional `(0.0, 1.0)` inputs (e.g. `0.75` -> `75`) without turning integer `1` into `100`.
