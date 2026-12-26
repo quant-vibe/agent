@@ -756,9 +756,31 @@ impl AgentConfig {
                         }
                     })?;
                 }
+                "visibility" => {
+                    let raw_val = value.expect_scalar_string(&key)?;
+                    let norm = raw_val.trim().to_ascii_lowercase();
+                    if norm != "public" && norm != "private" {
+                        return Err(ConfigError::InvalidField {
+                            field: key,
+                            value: raw_val,
+                            reason: "visibility must be \"public\" or \"private\"".into(),
+                        });
+                    }
+                }
                 "api_base_url" => cfg.api_base_url = value.expect_string(&key)?,
                 "mcp_base_url" => cfg.mcp_base_url = value.expect_string(&key)?,
                 "alpaca_paper" => cfg.alpaca_paper = value.expect_bool(&key)?,
+                "alpaca_base_url" => {
+                    let raw_val = value.expect_string(&key)?;
+                    let trimmed = raw_val.trim();
+                    if !trimmed.is_empty() && url::Url::parse(trimmed).is_err() {
+                        return Err(ConfigError::InvalidField {
+                            field: key,
+                            value: raw_val,
+                            reason: "alpaca_base_url must be a valid URL".into(),
+                        });
+                    }
+                }
                 "openai_base_url" => {
                     saw_openai_base = true;
                     cfg.openai_base_url = value.expect_string(&key)?;
@@ -4093,5 +4115,82 @@ mod tests {
         let mut bad5 = AgentConfig::default();
         bad5.risk_overrides.max_orders_per_day = Some(0);
         assert!(bad5.validate().is_err());
+    }
+
+    #[test]
+    fn txtpb_accepts_helm_visibility_field_and_rejects_invalid() {
+        let helm_cfg = r#"
+agent_id: "ag_short-term-alpha"
+template_slug: "system-short-term-alpha"
+adapter: "agent_acp"
+interval_seconds: 1800
+execution_env: "paper"
+visibility: "public"
+broker: "trade_gateway"
+api_base_url: "https://api.quantvibe.app"
+mcp_base_url: "https://mcp.quantvibe.app"
+alpaca_paper: true
+require_bracket_on_entry: true
+auto_place_exit_orders: true
+wash_sale_policy: "info"
+exit_monitor_interval_secs: 60
+trade_gateway_url: "http://quantvibe-trade-gateway-short-term-alpha:8788"
+fill_callback_url: "http://quantvibe-trader-short-term-alpha-cb:8789/v1/callbacks/order-filled"
+swarm_endpoint: "http://quantvibe-trader-agy:7777"
+swarm_mcp_url: "http://quantvibe-terminal.quantvibe.svc.cluster.local:8501"
+news_review_poll_seconds: 30
+news_review_material_only: true
+price_review_poll_seconds: 30
+price_review_move_bps: 300
+news_review_cooldown_seconds: 900
+news_review_min_score: 0.60
+"#;
+        let parsed = AgentConfig::parse_txtpb(helm_cfg).expect("Helm config must parse cleanly");
+        assert_eq!(parsed.agent_id, "ag_short-term-alpha");
+        assert_eq!(parsed.interval_seconds, 1800);
+        assert!(parsed.validate().is_ok());
+
+        // `visibility: "private"` is also valid.
+        let priv_cfg = helm_cfg.replace(r#"visibility: "public""#, r#"visibility: "private""#);
+        assert!(AgentConfig::parse_txtpb(&priv_cfg).is_ok());
+
+        // Invalid visibility fails closed.
+        let bad_vis = helm_cfg.replace(r#"visibility: "public""#, r#"visibility: "internal""#);
+        assert!(matches!(
+            AgentConfig::parse_txtpb(&bad_vis),
+            Err(ConfigError::InvalidField { ref field, .. }) if field == "visibility"
+        ));
+    }
+
+    #[test]
+    fn txtpb_accepts_helm_alpaca_base_url_and_rejects_invalid() {
+        let cfg_raw = r#"
+agent_id: "ag_long-term-player"
+template_slug: "system-long-term-player"
+adapter: "agent_codex"
+interval_seconds: 3600
+execution_env: "paper"
+visibility: "public"
+broker: "trade_gateway"
+api_base_url: "https://api.quantvibe.app"
+mcp_base_url: "https://mcp.quantvibe.app"
+alpaca_paper: true
+alpaca_base_url: "https://paper-api.alpaca.markets"
+trade_gateway_url: "http://quantvibe-trade-gateway-long-term-player:8788"
+swarm_endpoint: "http://quantvibe-trader-codex:7778"
+"#;
+        let parsed = AgentConfig::parse_txtpb(cfg_raw).expect("valid alpaca_base_url must parse");
+        assert_eq!(parsed.agent_id, "ag_long-term-player");
+        assert!(parsed.validate().is_ok());
+
+        // Invalid alpaca_base_url fails closed.
+        let bad_url = cfg_raw.replace(
+            r#"alpaca_base_url: "https://paper-api.alpaca.markets""#,
+            r#"alpaca_base_url: "not-a-url""#,
+        );
+        assert!(matches!(
+            AgentConfig::parse_txtpb(&bad_url),
+            Err(ConfigError::InvalidField { ref field, .. }) if field == "alpaca_base_url"
+        ));
     }
 }
