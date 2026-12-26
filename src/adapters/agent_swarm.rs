@@ -1112,23 +1112,24 @@ pub(crate) fn build_swarm_prompt_with_tools(
          This worker container has ZERO broker credentials or execution access.\n\
          {tool_guidance}\n\n\
          Strategy template (`{}`):\n{}\n\n\
-         {}\
-         {}\
-         {}\
-         {}\
-         {}\
-         {}\
-         {}\
-         {}\
-         {}\
-         {}\
-         {}\
-         {}\
-         {}\
          {}\n\n\
+         {}\
+         {}\
+         {}\
+         {}\
+         {}\
+         {}\
+         {}\
+         {}\
+         {}\
+         {}\
+         {}\
+         {}\
+         {}\n\
          Read-only cycle context JSON:\n{}",
         ctx.template.slug,
         ctx.template.body_markdown,
+        decision_output_contract_prompt(decision_mode),
         crate::price_review::guidance(ctx),
         crate::news_review::guidance(&ctx.news_review),
         session_block,
@@ -1142,7 +1143,6 @@ pub(crate) fn build_swarm_prompt_with_tools(
         watchlist_block,
         options_block,
         regime_block,
-        decision_output_contract_prompt(decision_mode),
         context_json
     );
 
@@ -2036,14 +2036,28 @@ mod tests {
             prompt.len()
         );
         let contract_idx = prompt
-            .find("reviewed_investments")
+            .find("OUTPUT CONTRACT (STRICT JSON ONLY):")
             .expect("output contract missing");
+        let dynamic_banner_idx = prompt
+            .find("CAPITAL_PRODUCTIVITY_AND_PROFIT_URGENCY")
+            .expect("capital productivity banner missing");
         let context_idx = prompt
             .find("Read-only cycle context JSON:")
             .expect("context marker missing");
         assert!(
-            contract_idx < context_idx,
-            "output contract must appear before inline context JSON"
+            contract_idx < dynamic_banner_idx && dynamic_banner_idx < context_idx,
+            "static output contract must precede dynamic per-cycle banners and context JSON for KV prefix caching"
+        );
+        assert!(prompt.contains("2.5x ATR_14"));
+        assert!(prompt.contains("2–4% starter-entry sleeve"));
+        assert!(prompt.contains("explicit-null schema hygiene"));
+        let mut ctx2 = ctx.clone();
+        ctx2.run_id = "run-compact-test-2".into();
+        let prompt2 = build_swarm_prompt(&ctx2, "agent_acp").unwrap();
+        assert_eq!(
+            &prompt[..dynamic_banner_idx],
+            &prompt2[..dynamic_banner_idx],
+            "two cycles with different run_id must share a byte-identical static prefix"
         );
         for stripped in [
             "\"card_blob\"",
