@@ -310,5 +310,31 @@
     "news_to_rule": "Cluster rollout startup failure motivated explicit schema support for visibility and alpaca_base_url; ownership rules are unchanged.",
     "trap_and_tradeoff": "Config schema changes remain coupled to deployment templates, requiring parity regression tests.",
     "regression": "config::tests::txtpb_accepts_helm_alpaca_base_url_and_rejects_invalid"
+  },
+  {
+    "id": "tactical-013",
+    "mandate": "short_term",
+    "before_source": "357e89b17a75133c0fe63e6aded3bd4c1baafc70ce9236d4b8889230e7d6bcc8",
+    "after_source": "af32f90b5f28da5e336193f72da0bf7210ebf3452bb623e2c01e4397eea472de",
+    "theory": "Strict-egress traders routing outbound internet traffic via HTTPS_PROXY require QuantVibeClient to honor proxy environment variables for external HTTPS endpoints while bypassing proxies for loopback targets.",
+    "algorithm": "Apply reqwest::ClientBuilder::no_proxy() only when loopback_target is true in QuantVibeClient::new_with_policy so external HTTPS endpoints honor HTTPS_PROXY and NO_PROXY.",
+    "before": "Unconditional .no_proxy() broke platform API reachability on strict-egress pods whose Cilium NetworkPolicy permits external traffic exclusively through the home-egress HTTP proxy.",
+    "after": "External HTTPS platform calls route via HTTPS_PROXY while loopback calls bypass proxy directly in regressions. Unproven / research only; no economic improvement has been established.",
+    "news_to_rule": "Live cluster rollout warnings on proxied short-term-alpha and codex_short-term-alpha pods motivated restoring HTTPS_PROXY support; trading and news logic are unchanged.",
+    "trap_and_tradeoff": "Honoring ambient proxy variables for external HTTPS targets depends on accurate NO_PROXY configuration for in-cluster services.",
+    "regression": "quantvibe_client::tests::external_platform_client_honors_https_proxy_while_loopback_bypasses"
+  },
+  {
+    "id": "ownership-013",
+    "mandate": "long_term",
+    "before_source": "357e89b17a75133c0fe63e6aded3bd4c1baafc70ce9236d4b8889230e7d6bcc8",
+    "after_source": "af32f90b5f28da5e336193f72da0bf7210ebf3452bb623e2c01e4397eea472de",
+    "theory": "Long-term strict-egress traders require both platform API and crowdsourced report HTTP clients to honor HTTPS_PROXY for external endpoints.",
+    "algorithm": "Remove unconditional .no_proxy() from crowdsource_report_guard::build_http_client and scope QuantVibeClient .no_proxy() strictly to loopback targets.",
+    "before": "Unconditional .no_proxy() prevented proxied long-term-player pods from reaching external HTTPS platform and report endpoints through the cluster egress proxy.",
+    "after": "External HTTPS report and platform calls connect through HTTPS_PROXY in regressions while preserving strict redirect and SSRF policies. Unproven / research only; no paired performance evidence is available.",
+    "news_to_rule": "Live cluster rollout transport errors on proxied long-term-player pods motivated restoring proxy routing; ownership valuation rules are unchanged.",
+    "trap_and_tradeoff": "Proxied external requests depend on proxy availability and fail closed on proxy errors.",
+    "regression": "crowdsource_report::guard::guard_cuj_tests::build_http_client_honors_https_proxy_for_external_hosts"
   }
 ]

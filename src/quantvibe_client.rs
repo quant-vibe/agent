@@ -674,13 +674,15 @@ impl QuantVibeClient {
         let parsed = validate_upload_target(&raw, upload_policy, allowed_upload_hosts)?;
         let loopback_target = is_loopback_host(&parsed);
 
-        let http = reqwest::Client::builder()
-            .no_proxy()
+        let mut builder = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
-            .user_agent(format!("quant-agent/{}", env!("CARGO_PKG_VERSION")))
-            .build()?;
+            .user_agent(format!("quant-agent/{}", env!("CARGO_PKG_VERSION")));
+        if loopback_target {
+            builder = builder.no_proxy();
+        }
+        let http = builder.build()?;
         let base = raw.trim().trim_end_matches('/').to_string();
         let cleaned_key = api_key.and_then(|k| {
             let trimmed = k.trim().to_string();
@@ -1619,7 +1621,7 @@ fn encode_segment(raw: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1925,5 +1927,98 @@ mod tests {
         assert!(parsed_legacy.strategy_pool_items.is_empty());
         assert!(parsed_legacy.bound_strategies.is_empty());
         assert_eq!(parsed_legacy.focus_strategy, "short_term_alpha");
+    }
+
+    pub(crate) static HTTPS_PROXY_ENV_TEST_LOCK: tokio::sync::Mutex<()> =
+        tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn external_platform_client_honors_https_proxy_while_loopback_bypasses() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let _env_guard = HTTPS_PROXY_ENV_TEST_LOCK.lock().await;
+
+        struct EnvRestore {
+            prev_upper: Option<String>,
+            prev_lower: Option<String>,
+        }
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                match &self.prev_upper {
+                    Some(v) => std::env::set_var("HTTPS_PROXY", v),
+                    None => std::env::remove_var("HTTPS_PROXY"),
+                }
+                match &self.prev_lower {
+                    Some(v) => std::env::set_var("https_proxy", v),
+                    None => std::env::remove_var("https_proxy"),
+                }
+            }
+        }
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_task = tokio::spawn(async move {
+            let (mut sock, _) = proxy_listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let _ = sock
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                .await;
+            req
+        });
+
+        let _restore = EnvRestore {
+            prev_upper: std::env::var("HTTPS_PROXY").ok(),
+            prev_lower: std::env::var("https_proxy").ok(),
+        };
+        let proxy_url = format!("http://{proxy_addr}");
+        std::env::set_var("HTTPS_PROXY", &proxy_url);
+        std::env::set_var("https_proxy", &proxy_url);
+
+        // External HTTPS client must route through HTTPS_PROXY (CONNECT api.quantvibe.app:443).
+        let ext_client = QuantVibeClient::new_with_policy(
+            "https://api.quantvibe.app",
+            Some("qv_agent_proxy_test_012345".into()),
+            UploadPolicy::Allowlist,
+            &["api.quantvibe.app".to_string()],
+        )
+        .unwrap();
+        let _ = ext_client.get_quotes(&["SPY".to_string()]).await;
+
+        let captured = tokio::time::timeout(Duration::from_secs(5), proxy_task)
+            .await
+            .expect("external client did not contact HTTPS_PROXY")
+            .unwrap();
+        assert!(
+            captured.starts_with("CONNECT api.quantvibe.app:443 HTTP/1.1"),
+            "expected CONNECT api.quantvibe.app:443 via proxy, got: {captured}"
+        );
+
+        // Loopback client must still bypass proxy directly.
+        let local_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = local_listener.local_addr().unwrap();
+        let local_task = tokio::spawn(async move {
+            let (mut sock, _) = local_listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"quotes":{}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        let local_client = QuantVibeClient::new_with_policy(
+            format!("http://{local_addr}"),
+            None,
+            UploadPolicy::LocalOnly,
+            &[],
+        )
+        .unwrap();
+        assert!(local_client.get_quotes(&["SPY".to_string()]).await.is_ok());
+        local_task.await.unwrap();
     }
 }

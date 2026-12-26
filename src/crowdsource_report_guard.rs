@@ -631,7 +631,6 @@ pub(super) fn encode_path_segment(seg: &str) -> String {
 
 pub(crate) fn build_http_client(timeout: Duration) -> Result<Client> {
     Client::builder()
-        .no_proxy()
         .connect_timeout(Duration::from_secs(10))
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
@@ -765,7 +764,8 @@ pub(super) async fn poll_round_until(
 
 #[cfg(test)]
 mod guard_cuj_tests {
-    use super::{encode_path_segment, validate_symbol};
+    use super::{build_http_client, encode_path_segment, validate_symbol};
+    use std::time::Duration;
 
     #[test]
     fn guard_rejects_unsafe_symbols_and_encodes_dot_segments() {
@@ -776,6 +776,66 @@ mod guard_cuj_tests {
         assert_eq!(encode_path_segment("."), "%2E");
         assert_eq!(encode_path_segment(".."), "%2E%2E");
         assert_eq!(encode_path_segment("NVDA"), "NVDA");
+    }
+
+    #[tokio::test]
+    async fn build_http_client_honors_https_proxy_for_external_hosts() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let _env_guard = crate::quantvibe_client::tests::HTTPS_PROXY_ENV_TEST_LOCK
+            .lock()
+            .await;
+
+        struct EnvRestore {
+            prev_upper: Option<String>,
+            prev_lower: Option<String>,
+        }
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                match &self.prev_upper {
+                    Some(v) => std::env::set_var("HTTPS_PROXY", v),
+                    None => std::env::remove_var("HTTPS_PROXY"),
+                }
+                match &self.prev_lower {
+                    Some(v) => std::env::set_var("https_proxy", v),
+                    None => std::env::remove_var("https_proxy"),
+                }
+            }
+        }
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_task = tokio::spawn(async move {
+            let (mut sock, _) = proxy_listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let _ = sock
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                .await;
+            req
+        });
+
+        let _restore = EnvRestore {
+            prev_upper: std::env::var("HTTPS_PROXY").ok(),
+            prev_lower: std::env::var("https_proxy").ok(),
+        };
+        let proxy_url = format!("http://{proxy_addr}");
+        std::env::set_var("HTTPS_PROXY", &proxy_url);
+        std::env::set_var("https_proxy", &proxy_url);
+
+        let http = build_http_client(Duration::from_secs(5)).unwrap();
+        let _ = http.get("https://agent-room.omnisolo.co/healthz").send().await;
+
+        let captured = tokio::time::timeout(Duration::from_secs(5), proxy_task)
+            .await
+            .expect("crowdsource HTTP client did not contact HTTPS_PROXY")
+            .unwrap();
+        assert!(
+            captured.starts_with("CONNECT agent-room.omnisolo.co:443 HTTP/1.1"),
+            "expected CONNECT agent-room.omnisolo.co:443 via proxy, got: {captured}"
+        );
     }
 }
 
