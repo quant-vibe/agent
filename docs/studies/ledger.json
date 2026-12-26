@@ -5,9 +5,9 @@
     "before_source": "1e051f58d0a8673894771e7507935750492f41786b9a41f435cb0bbd5b3f659e",
     "after_source": "8eee1c56ac5867f6ba4cff4e60f98a1a9a27f2e729257a25efe32c6870109f4e",
     "theory": "Momentum and market microstructure: trading costs erode small edges.",
-    "algorithm": "Tactical evidence only. Require (reward − spread) / (risk + spread) ≥ the configured hurdle.",
-    "before": "Gross 1.5× could pass; the trader requested a value card.",
-    "after": "At 1.5×, rejected 528 additional below-hurdle plans on a 9,600-case arithmetic grid. No change at zero spread.",
+    "algorithm": "Tactical evidence only. Require (reward \u2212 spread) / (risk + spread) \u2265 the configured hurdle.",
+    "before": "Gross 1.5\u00d7 could pass; the trader requested a value card.",
+    "after": "At 1.5\u00d7, rejected 528 additional below-hurdle plans on a 9,600-case arithmetic grid. No change at zero spread.",
     "news_to_rule": "No article drove this fix. A dated catalyst needs independent price or volume confirmation.",
     "trap_and_tradeoff": "Targets that look profitable before costs.",
     "regression": "mandate::tests::tactical_spread_hurdle_is_stricter_than_gross_payoff_on_the_exact_grid"
@@ -31,7 +31,7 @@
     "before_source": "153ae5958123ee0342e9b93e0b317155596825a19ac49f6add83d7c7b0089224",
     "after_source": "2b333015e511c2d6b19deefd10e7b3b98835685dd6987fe6b4b44ea3d3a79ccf",
     "theory": "Momentum and market microstructure: trading costs erode small edges.",
-    "algorithm": "Tactical evidence only. Require (reward − spread) / (risk + spread) ≥ the configured hurdle.",
+    "algorithm": "Tactical evidence only. Require (reward \u2212 spread) / (risk + spread) \u2265 the configured hurdle.",
     "before": "News could trigger a review without a tactical-only decision view.",
     "after": "News remains untrusted data. Tactical evidence and risk policy stay unchanged at all three tested scores.",
     "news_to_rule": "No article was used for tuning. An alert prompts review, not an order.",
@@ -57,7 +57,7 @@
     "before_source": "17762a1fdb631a3d799ae729916b835489cc753833470b6c15efdb99028441c9",
     "after_source": "fb0993b90a0aa70a7a10fc937068d34c41ab9ff928f9b21c3c8d3d19d5d5a9bb",
     "theory": "Momentum and market microstructure: trading costs erode small edges.",
-    "algorithm": "Tactical evidence only. Require (reward − spread) / (risk + spread) ≥ the configured hurdle.",
+    "algorithm": "Tactical evidence only. Require (reward \u2212 spread) / (risk + spread) \u2265 the configured hurdle.",
     "before": "Quote timestamps were checked without the mandate-specific spread hurdle.",
     "after": "The payoff hurdle distinguishes one cent at the boundary. Expired and future books cannot supply a spread.",
     "news_to_rule": "No news-derived signal. Integration with the broker quote freshness rule only.",
@@ -284,5 +284,31 @@
     "news_to_rule": "Observed deterministic VOS-1 card parsing gaps and live-spot drift motivated bracket field support; issuer disclosure and mandate checks remain unchanged.",
     "trap_and_tradeoff": "Anchoring to live spot without a card limit_price relies on upstream Stage A spread/collar and margin-of-safety checks to prevent chasing sharp intraday moves.",
     "regression": "adapters::deterministic::tests::deterministic_adapter_parses_vos1_fair_value_base_and_stop_price_for_bracket"
+  },
+  {
+    "id": "tactical-012",
+    "mandate": "short_term",
+    "before_source": "b6cda32a57ed6559b7406ccd2a20b361633a89117cd633ab0b43695952dc26ea",
+    "after_source": "357e89b17a75133c0fe63e6aded3bd4c1baafc70ce9236d4b8889230e7d6bcc8",
+    "theory": "Strict agent_config.txtpb parsing must accept validated Helm-rendered visibility and alpaca_base_url fields so cluster traders start cleanly while still failing closed on unknown or malformed fields.",
+    "algorithm": "Validate visibility against public/private and alpaca_base_url via URL parsing in AgentConfig::parse_txtpb while keeping unknown-field rejection enabled.",
+    "before": "Unknown-field rejection introduced in strict txtpb parsing rejected Helm-rendered visibility and alpaca_base_url fields at daemon startup.",
+    "after": "Helm-rendered agent_config.txtpb configs with visibility and alpaca_base_url parse cleanly while invalid values still fail closed in regressions. Unproven / research only; no economic improvement has been established.",
+    "news_to_rule": "Live cluster rollout startup errors on visibility field motivated explicit schema validation; trading and news logic are unchanged.",
+    "trap_and_tradeoff": "Explicitly whitelisting metadata fields requires keeping txtpb parser rules aligned with Helm chart fields.",
+    "regression": "config::tests::txtpb_accepts_helm_visibility_field_and_rejects_invalid"
+  },
+  {
+    "id": "ownership-012",
+    "mandate": "long_term",
+    "before_source": "b6cda32a57ed6559b7406ccd2a20b361633a89117cd633ab0b43695952dc26ea",
+    "after_source": "357e89b17a75133c0fe63e6aded3bd4c1baafc70ce9236d4b8889230e7d6bcc8",
+    "theory": "Long-term cluster traders using Helm-rendered agent_config.txtpb require validated visibility and alpaca_base_url parsing without weakening unknown-field fail-closed checks.",
+    "algorithm": "Accept validated public/private visibility and URL-validated alpaca_base_url fields in AgentConfig::parse_txtpb while preserving all valuation, risk, and unknown-field guards.",
+    "before": "Helm-rendered visibility fields caused startup parse failures across all system traders after strict unknown-field checks landed.",
+    "after": "System trader configs parse cleanly and invalid visibility or URL inputs fail closed in regressions. Unproven / research only; no paired performance evidence is available.",
+    "news_to_rule": "Cluster rollout startup failure motivated explicit schema support for visibility and alpaca_base_url; ownership rules are unchanged.",
+    "trap_and_tradeoff": "Config schema changes remain coupled to deployment templates, requiring parity regression tests.",
+    "regression": "config::tests::txtpb_accepts_helm_alpaca_base_url_and_rejects_invalid"
   }
 ]
