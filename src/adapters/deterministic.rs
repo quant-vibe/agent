@@ -430,9 +430,9 @@ impl DecisionAdapter for DeterministicAdapter {
             let mut key_metrics = Vec::new();
             let sym_cited = per_symbol_cited.entry(sym.clone()).or_default();
             let sym_broker_fallback = per_symbol_broker_fallback.entry(sym.clone()).or_default();
-            let mut is_platform_pack = false;
             if let Some(pack) = gt_pack {
-                is_platform_pack = !pack.snapshot_id.trim().starts_with("broker-quote-");
+                let is_platform_pack =
+                    !crate::adapters::is_synthetic_ground_truth_snapshot_id(&pack.snapshot_id);
                 // Only cite a spot the platform actually verified (`spot_price: null` -> none).
                 if let Some(spot_f64) = pack.spot_fixed().map(FixedDecimal::to_f64) {
                     let spot_key = if single_symbol {
@@ -474,8 +474,11 @@ impl DecisionAdapter for DeterministicAdapter {
                             label: "hydrated_options_count".to_string(),
                             value: count.to_string(),
                         });
-                        let cite_options = is_platform_pack
-                            || gt_pack.is_some_and(|p| !p.hydrated_options.is_empty());
+                        // Surface hydrated option chain snapshots in review `key_metrics` for UI
+                        // visibility, but do NOT cite `{occ_symbol}.mark` into `cited_metrics`:
+                        // `DeterministicAdapter` proposes equity-only orders, and citing non-ordered
+                        // option marks risks server-side `MAX_CHAINS` cutoffs, volatile mark drift,
+                        // or leaking synthetic `broker-quote-*`/`opt-chain-*` packs into citations.
                         if let Some(call) = chain.calls.first() {
                             key_metrics.push(AutoTradeInvestmentMetricProto {
                                 label: "hydrated_call".to_string(),
@@ -488,9 +491,6 @@ impl DecisionAdapter for DeterministicAdapter {
                                     call.mark
                                 ),
                             });
-                            if cite_options && call.mark.is_finite() && call.mark > 0.0 {
-                                sym_cited.push((format!("{}.mark", call.occ_symbol), call.mark));
-                            }
                         }
                         if let Some(put) = chain.puts.first() {
                             key_metrics.push(AutoTradeInvestmentMetricProto {
@@ -504,9 +504,6 @@ impl DecisionAdapter for DeterministicAdapter {
                                     put.mark
                                 ),
                             });
-                            if cite_options && put.mark.is_finite() && put.mark > 0.0 {
-                                sym_cited.push((format!("{}.mark", put.occ_symbol), put.mark));
-                            }
                         }
                     }
                 }
@@ -1881,5 +1878,140 @@ mod tests {
             "single-symbol standalone broker-quote order must pass execution grounding: {:?}",
             single_report.mismatches
         );
+    }
+
+    #[tokio::test]
+    async fn deterministic_never_cites_non_ordered_option_marks_or_leaks_synthetic_option_packs() {
+        use crate::wire::{HydratedOptionChain, HydratedOptionContract};
+
+        let mut ctx = make_ctx("system-value-core-quant", json!({}), None);
+        ctx.risk_policy.allow_options = true;
+        ctx.ground_truth.clear();
+        ctx.desk_cards.clear();
+        ctx.symbols.clear();
+
+        let now = Utc::now().to_rfc3339();
+        let exp = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let synth_call = HydratedOptionContract {
+            occ_symbol: "SYNTH261231C00055000".to_string(),
+            option_type: "CALL".to_string(),
+            strike: 55.0,
+            expiration: "2026-12-31".to_string(),
+            dte: 14,
+            bid: Some(2.10),
+            ask: Some(2.20),
+            mark: 2.15,
+            iv: Some(0.45),
+            delta: Some(0.50),
+            volume: Some(120),
+            open_interest: Some(500),
+        };
+        let msft_call = HydratedOptionContract {
+            occ_symbol: "MSFT261231C00420000".to_string(),
+            option_type: "CALL".to_string(),
+            strike: 420.0,
+            expiration: "2026-12-31".to_string(),
+            dte: 14,
+            bid: Some(10.00),
+            ask: Some(10.40),
+            mark: 10.20,
+            iv: Some(0.30),
+            delta: Some(0.52),
+            volume: Some(800),
+            open_interest: Some(2500),
+        };
+
+        // Synthetic broker-quote pack with hydrated_options attached + synthetic opt-chain pack + real gt pack.
+        ctx.ground_truth.insert(
+            "SYNTH".to_string(),
+            GroundTruthPackProto {
+                snapshot_id: "broker-quote-SYNTH-1".to_string(),
+                symbol: "SYNTH".to_string(),
+                as_of_utc: now.clone(),
+                snapshot_sha256: String::new(),
+                spot_price: Some(DecimalValue::from_str_exact("55.00").unwrap()),
+                numeric_ground_truth: BTreeMap::from([("spot_price".to_string(), 55.0)]),
+                decision_card_json: String::new(),
+                expires_at_utc: exp.clone(),
+                hydrated_options: vec![synth_call.clone()],
+            },
+        );
+        ctx.ground_truth.insert(
+            "AOPT".to_string(),
+            GroundTruthPackProto {
+                snapshot_id: "opt-chain-AOPT-1".to_string(),
+                symbol: "AOPT".to_string(),
+                as_of_utc: now.clone(),
+                snapshot_sha256: String::new(),
+                spot_price: Some(DecimalValue::from_str_exact("95.00").unwrap()),
+                numeric_ground_truth: BTreeMap::from([("spot_price".to_string(), 95.0)]),
+                decision_card_json: String::new(),
+                expires_at_utc: exp.clone(),
+                hydrated_options: vec![],
+            },
+        );
+        ctx.ground_truth.insert(
+            "MSFT".to_string(),
+            GroundTruthPackProto {
+                snapshot_id: "gt_msft_real".to_string(),
+                symbol: "MSFT".to_string(),
+                as_of_utc: now.clone(),
+                snapshot_sha256: "sha".to_string(),
+                spot_price: Some(DecimalValue::from_str_exact("420.00").unwrap()),
+                numeric_ground_truth: BTreeMap::from([
+                    ("spot_price".to_string(), 420.0),
+                    ("roic_5y_median".to_string(), 29.0),
+                ]),
+                decision_card_json: String::new(),
+                expires_at_utc: exp.clone(),
+                hydrated_options: vec![msft_call.clone()],
+            },
+        );
+        ctx.option_chains.insert(
+            "SYNTH".to_string(),
+            HydratedOptionChain {
+                underlying: "SYNTH".to_string(),
+                spot_price: 55.0,
+                as_of_utc: now.clone(),
+                pricing_source: "broker".to_string(),
+                calls: vec![synth_call],
+                puts: vec![],
+            },
+        );
+        ctx.option_chains.insert(
+            "MSFT".to_string(),
+            HydratedOptionChain {
+                underlying: "MSFT".to_string(),
+                spot_price: 420.0,
+                as_of_utc: now,
+                pricing_source: "platform".to_string(),
+                calls: vec![msft_call],
+                puts: vec![],
+            },
+        );
+        ctx.symbols = vec!["AOPT".to_string(), "MSFT".to_string(), "SYNTH".to_string()];
+
+        let decision = DeterministicAdapter::new().decide(&ctx).await.unwrap();
+        assert_eq!(decision.ground_truth_snapshot_id, "gt_msft_real");
+        assert!(decision.cited_metrics.contains_key("MSFT.spot_price"));
+        assert!(
+            !decision
+                .cited_metrics
+                .keys()
+                .any(|k| k.ends_with(".mark") || k.starts_with("SYNTH.") || k.starts_with("AOPT.")),
+            "non-ordered option marks and synthetic packs must not leak into cited_metrics: {:?}",
+            decision.cited_metrics
+        );
+        // UI key_metrics still surfaces hydrated option call details for review visibility.
+        let msft_rev = decision
+            .run_analysis
+            .reviewed_investments
+            .iter()
+            .find(|r| r.symbol == "MSFT")
+            .unwrap();
+        assert!(msft_rev
+            .key_metrics
+            .iter()
+            .any(|m| m.label == "hydrated_call" && m.value.contains("MSFT261231C00420000")));
     }
 }

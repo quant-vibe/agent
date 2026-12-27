@@ -388,5 +388,31 @@
     "news_to_rule": "Observed live cluster deterministic grounding mismatches on volatile change_pct rollovers and closed-session grounding failures on all five system traders motivated this fix; valuation and trading rules are unchanged.",
     "trap_and_tradeoff": "Bounding cited_metrics to ordered and top five symbols reduces per-run metric breadth in telemetry while preserving full reviewed_investments metrics for auditability.",
     "regression": "adapters::deterministic::tests::deterministic_cited_metrics_excludes_volatile_intraday_keys_and_bounds_multi_symbol_count"
+  },
+  {
+    "id": "tactical-015",
+    "mandate": "short_term",
+    "before_source": "1af5eaa0ba7ae0d8f15dd0a1c588f223fe2c2def78659fe924b12d4daa27f8e3",
+    "after_source": "148acfb40a4c77cd8689d022819ec4e301a62e07f0ce732aba719b110e46f412",
+    "theory": "LLM and stand-pat cycles should never allow synthetic broker-quote or opt-chain snapshot IDs or placeholder strings to shadow verified platform ground-truth snapshots.",
+    "algorithm": "Classify both broker-quote- and opt-chain- snapshot IDs as synthetic via is_synthetic_ground_truth_snapshot_id, upgrade empty, placeholder, or synthetic LLM ground_truth_snapshot_id values to ctx.primary_ground_truth_snapshot_id when a platform snapshot exists while preserving MCP-fetched gt snapshots, skip synthetic packs during POST ground-truth persistence, and stabilize test-only tracing and timeout flakes.",
+    "before": "Synthetic opt-chain packs could win primary_ground_truth_snapshot_id and stand-pat baseline selection, and LLM decisions echoing synthetic or placeholder snapshot IDs failed server grounding with ground_truth_snapshot_not_found.",
+    "after": "Platform gt snapshots take precedence over both broker-quote and opt-chain synthetic packs across primary selection, LLM decision parsing, stand-pat baselines, and post-DLP persistence in unit regressions. Unproven / research only; no economic improvement has been established.",
+    "news_to_rule": "No headline motivated this change; audit of all AI trader adapters and ground-truth snapshot precedence surfaced synthetic opt-chain and LLM placeholder snapshot ID edge cases; trading and news rules are unchanged.",
+    "trap_and_tradeoff": "Upgrading synthetic or placeholder LLM snapshot IDs to the primary platform snapshot assumes the server verifies cited metrics against the turn primary and secondary snapshots.",
+    "regression": "adapters::tests::primary_ground_truth_snapshot_id_prefers_platform_pack_over_earlier_broker_quote"
+  },
+  {
+    "id": "ownership-015",
+    "mandate": "long_term",
+    "before_source": "1af5eaa0ba7ae0d8f15dd0a1c588f223fe2c2def78659fe924b12d4daa27f8e3",
+    "after_source": "148acfb40a4c77cd8689d022819ec4e301a62e07f0ce732aba719b110e46f412",
+    "theory": "Equity-only deterministic cycles should surface hydrated option chains in review key_metrics for UI transparency without citing non-ordered option marks or leaking synthetic packs into cited_metrics.",
+    "algorithm": "Exclude both broker-quote- and opt-chain- synthetic packs from deterministic platform citations and stop pushing non-ordered hydrated option marks into cited_metrics while preserving hydrated_options_count, hydrated_call, and hydrated_put in reviewed_investments key_metrics.",
+    "before": "Deterministic cycles with allow_options enabled cited non-ordered option marks and could leak broker-quote or opt-chain synthetic packs into per_symbol_cited when hydrated_options was non-empty, risking server MAX_CHAINS cutoffs and volatile option mark drift.",
+    "after": "Deterministic cycles keep hydrated option summaries in review key_metrics while restricting cited_metrics to stable verified equity ground-truth metrics and ordered broker fallbacks in unit regressions. Unproven / research only; no economic improvement has been established.",
+    "news_to_rule": "No headline motivated this change; end-to-end audit of deterministic adapter option citation paths and server option verification caps motivated removing non-ordered option mark citations; valuation and trading rules are unchanged.",
+    "trap_and_tradeoff": "Omitting non-ordered option marks from deterministic cited_metrics removes unused option quotes from Dexter telemetry verification while retaining full option details in reviewed_investments.",
+    "regression": "adapters::deterministic::tests::deterministic_never_cites_non_ordered_option_marks_or_leaks_synthetic_option_packs"
   }
 ]

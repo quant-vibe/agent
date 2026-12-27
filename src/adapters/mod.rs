@@ -427,13 +427,13 @@ impl CycleContext {
     }
 
     /// Selects the best primary `GroundTruthPack.snapshot_id`: prefers a verified platform
-    /// pack (non-`broker-quote-*`) with numeric data (positive `spot_price` or non-empty
-    /// `numeric_ground_truth`), then any non-`broker-quote-*` non-empty `snapshot_id`,
-    /// falling back to synthetic `broker-quote-*` packs only when no platform pack exists.
+    /// pack (non-`broker-quote-*` and non-`opt-chain-*`) with numeric data (positive `spot_price`
+    /// or non-empty `numeric_ground_truth`), then any non-synthetic non-empty `snapshot_id`,
+    /// falling back to synthetic packs only when no platform pack exists.
     pub fn primary_ground_truth_snapshot_id(&self) -> String {
         let is_platform = |p: &&GroundTruthPackProto| {
             let id = p.snapshot_id.trim();
-            !id.is_empty() && !id.starts_with("broker-quote-")
+            !id.is_empty() && !is_synthetic_ground_truth_snapshot_id(id)
         };
         let has_data = |p: &&GroundTruthPackProto| {
             p.spot_fixed().is_some() || !p.numeric_ground_truth.is_empty()
@@ -461,6 +461,43 @@ impl CycleContext {
             .map(|p| p.snapshot_id.clone())
             .unwrap_or_default()
     }
+}
+
+/// Returns true when a `GroundTruthPack.snapshot_id` is synthesized locally by the agent
+/// (broker quote fallback or option-chain fallback) rather than issued by the platform server.
+pub fn is_synthetic_ground_truth_snapshot_id(snapshot_id: &str) -> bool {
+    let clean = snapshot_id.trim();
+    clean.starts_with("broker-quote-") || clean.starts_with("opt-chain-")
+}
+
+/// Resolves the effective `ground_truth_snapshot_id` from an adapter/LLM candidate:
+/// replaces empty, placeholder (`<...>`, `none`, `null`, `n/a`, `unknown`), or synthetic
+/// (`broker-quote-*`, `opt-chain-*`) IDs with `ctx.primary_ground_truth_snapshot_id()` whenever
+/// a non-synthetic platform snapshot exists, while preserving valid LLM/MCP-fetched `gt_*` IDs.
+pub(crate) fn resolve_effective_ground_truth_snapshot_id(
+    candidate: Option<&str>,
+    ctx: &CycleContext,
+) -> String {
+    let primary = ctx.primary_ground_truth_snapshot_id();
+    let Some(raw) = candidate.map(str::trim).filter(|s| !s.is_empty()) else {
+        return primary;
+    };
+    let is_placeholder = raw.contains('<')
+        || raw.contains('>')
+        || matches!(
+            raw.to_ascii_lowercase().as_str(),
+            "none" | "null" | "n/a" | "na" | "unknown"
+        );
+    if is_placeholder {
+        return primary;
+    }
+    if is_synthetic_ground_truth_snapshot_id(raw)
+        && !primary.is_empty()
+        && !is_synthetic_ground_truth_snapshot_id(&primary)
+    {
+        return primary;
+    }
+    raw.to_string()
 }
 
 pub fn extract_quote_price(v: &Value) -> Option<FixedDecimal> {
@@ -1908,10 +1945,10 @@ pub fn parse_adapter_decision_json(
         });
     }
 
-    let snapshot_id = parsed
-        .ground_truth_snapshot_id
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| ctx.primary_ground_truth_snapshot_id());
+    let snapshot_id = resolve_effective_ground_truth_snapshot_id(
+        parsed.ground_truth_snapshot_id.as_deref(),
+        ctx,
+    );
 
     Ok(AdapterDecision {
         orders,
@@ -3530,6 +3567,46 @@ Note an illustrative trailing example:
             },
         );
         assert_eq!(ctx.primary_ground_truth_snapshot_id(), "gt_msft_abc123");
+
+        // Lexicographically earlier `opt-chain-*` synthetic pack must also yield to `gt_*`.
+        ctx.ground_truth.insert(
+            "AOPT".to_string(),
+            GroundTruthPackProto {
+                snapshot_id: "opt-chain-AOPT-1735200000".to_string(),
+                symbol: "AOPT".to_string(),
+                as_of_utc: Utc::now().to_rfc3339(),
+                snapshot_sha256: String::new(),
+                spot_price: Some(DecimalValue::from_str_exact("95.00").unwrap()),
+                numeric_ground_truth: BTreeMap::from([("spot_price".to_string(), 95.00)]),
+                decision_card_json: String::new(),
+                expires_at_utc: (Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+                hydrated_options: Vec::new(),
+            },
+        );
+        assert_eq!(ctx.primary_ground_truth_snapshot_id(), "gt_msft_abc123");
+
+        // LLM responses citing synthetic or placeholder snapshot IDs upgrade to the platform `gt_*` ID,
+        // while valid MCP-fetched `gt_*` IDs are preserved verbatim.
+        for bad_id in [
+            "broker-quote-AA-1735200000",
+            "opt-chain-AOPT-1735200000",
+            "<snapshot_id from ground_truth>",
+            "none",
+            "null",
+            "N/A",
+        ] {
+            let raw = format!(
+                r#"{{"orders":[],"cited_metrics":{{"MSFT.spot_price":420.0}},"ground_truth_snapshot_id":"{bad_id}"}}"#
+            );
+            let dec = parse_adapter_decision_json(&raw, &ctx, "openai_compatible").unwrap();
+            assert_eq!(
+                dec.ground_truth_snapshot_id, "gt_msft_abc123",
+                "candidate `{bad_id}` must upgrade to platform primary snapshot_id"
+            );
+        }
+        let mcp_raw = r#"{"orders":[],"cited_metrics":{"NVDA.spot_price":130.0},"ground_truth_snapshot_id":"gt_nvda_mcp999"}"#;
+        let mcp_dec = parse_adapter_decision_json(mcp_raw, &ctx, "agent_codex").unwrap();
+        assert_eq!(mcp_dec.ground_truth_snapshot_id, "gt_nvda_mcp999");
     }
 }
 

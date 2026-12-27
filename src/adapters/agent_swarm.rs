@@ -2439,7 +2439,7 @@ mod tests {
             Some(secret_tok.to_string()),
         )
         .unwrap()
-        .with_timeout(Duration::from_millis(60))
+        .with_timeout(Duration::from_secs(5))
         .with_poll_interval(Duration::from_millis(10));
 
         // 1. Protobuf ApiError redacts token and preserves code: message formatting.
@@ -2467,7 +2467,8 @@ mod tests {
 
         // 3. Timed-out task issues CancelTask before returning AdapterError::Timeout.
         *mode.lock().unwrap() = "timeout";
-        let timeout_err = adapter.decide(&ctx).await.unwrap_err();
+        let timeout_adapter = adapter.with_timeout(Duration::from_millis(150));
+        let timeout_err = timeout_adapter.decide(&ctx).await.unwrap_err();
         assert!(matches!(timeout_err, AdapterError::Timeout(_)));
         assert_eq!(cancelled_tasks.lock().unwrap().as_slice(), ["tsk_timeout"]);
     }

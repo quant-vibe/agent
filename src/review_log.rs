@@ -102,13 +102,18 @@ pub(crate) mod tests {
     use tokio::sync::{watch, Notify};
 
     pub(crate) fn capture(run: impl FnOnce()) -> String {
+        static CAPTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut file = tempfile::tempfile().unwrap();
         let sub = tracing_subscriber::fmt()
             .with_ansi(false)
             .without_time()
             .with_writer(std::sync::Mutex::new(file.try_clone().unwrap()))
             .finish();
-        tracing::subscriber::with_default(sub, run);
+        tracing::subscriber::with_default(sub, || {
+            tracing::callsite::rebuild_interest_cache();
+            run();
+        });
         std::io::Seek::rewind(&mut file).unwrap();
         let mut text = String::new();
         file.read_to_string(&mut text).unwrap();

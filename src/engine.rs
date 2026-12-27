@@ -3794,9 +3794,17 @@ pub(crate) async fn run_cycle_with_events(
         .collect();
 
     // Ensure valid ground_truth_snapshot_id & verified baseline cited_metrics on pure stand-pat
-    // cycles so deterministic / stand-pat runs never land with empty snapshot_id and 0.0 grounding.
-    if decision.ground_truth_snapshot_id.trim().is_empty() && !packs_vec.is_empty() {
-        decision.ground_truth_snapshot_id = temp_ctx.primary_ground_truth_snapshot_id();
+    // cycles so deterministic / stand-pat runs never land with empty/synthetic snapshot_id and 0.0 grounding.
+    if !packs_vec.is_empty() {
+        let primary_id = temp_ctx.primary_ground_truth_snapshot_id();
+        let cur_id = decision.ground_truth_snapshot_id.trim();
+        if cur_id.is_empty()
+            || (crate::adapters::is_synthetic_ground_truth_snapshot_id(cur_id)
+                && !primary_id.is_empty()
+                && !crate::adapters::is_synthetic_ground_truth_snapshot_id(&primary_id))
+        {
+            decision.ground_truth_snapshot_id = primary_id;
+        }
     }
     let mut telemetry_cited_metrics = if packs_vec.is_empty() {
         decision.cited_metrics.clone()
@@ -3902,6 +3910,11 @@ pub(crate) async fn run_cycle_with_events(
                         crate::symbols::split_cited_metric_key(metric_key)
                     {
                         for (gt_key, pack) in &temp_ctx.ground_truth {
+                            if crate::adapters::is_synthetic_ground_truth_snapshot_id(
+                                &pack.snapshot_id,
+                            ) {
+                                continue;
+                            }
                             let pack_sym = if !pack.symbol.trim().is_empty() {
                                 canonicalize_symbol(&pack.symbol)
                             } else {
@@ -4522,8 +4535,16 @@ async fn evaluate_decision_pipeline(
             Some(&newly_fetched_gt_syms),
         );
     }
-    if decision.ground_truth_snapshot_id.trim().is_empty() {
-        decision.ground_truth_snapshot_id = temp_ctx.primary_ground_truth_snapshot_id();
+    {
+        let primary_id = temp_ctx.primary_ground_truth_snapshot_id();
+        let cur_id = decision.ground_truth_snapshot_id.trim();
+        if cur_id.is_empty()
+            || (crate::adapters::is_synthetic_ground_truth_snapshot_id(cur_id)
+                && !primary_id.is_empty()
+                && !crate::adapters::is_synthetic_ground_truth_snapshot_id(&primary_id))
+        {
+            decision.ground_truth_snapshot_id = primary_id;
+        }
     }
     let mut spot_prices = temp_ctx.spot_prices_map();
 
@@ -7440,14 +7461,14 @@ fn build_stand_pat_baseline_cited_metrics(
     let single = packs.len() == 1;
     let has_platform = packs.iter().any(|p| {
         let id = p.snapshot_id.trim();
-        !id.is_empty() && !id.starts_with("broker-quote-")
+        !id.is_empty() && !crate::adapters::is_synthetic_ground_truth_snapshot_id(id)
     });
     for pack in packs
         .iter()
         .filter(|p| {
             if has_platform {
                 let id = p.snapshot_id.trim();
-                !id.is_empty() && !id.starts_with("broker-quote-")
+                !id.is_empty() && !crate::adapters::is_synthetic_ground_truth_snapshot_id(id)
             } else {
                 true
             }
@@ -11739,6 +11760,17 @@ mod tests {
             expires_at_utc: exp.clone(),
             hydrated_options: Vec::new(),
         };
+        let opt_chain_pack = GroundTruthPackProto {
+            snapshot_id: "opt-chain-AOPT-1".to_string(),
+            symbol: "AOPT".to_string(),
+            as_of_utc: Utc::now().to_rfc3339(),
+            snapshot_sha256: String::new(),
+            spot_price: Some(DecimalValue::from_str_exact("95.00").unwrap()),
+            numeric_ground_truth: BTreeMap::from([("spot_price".to_string(), 95.0)]),
+            decision_card_json: String::new(),
+            expires_at_utc: exp.clone(),
+            hydrated_options: Vec::new(),
+        };
         let platform_pack = GroundTruthPackProto {
             snapshot_id: "gt_msft_real".to_string(),
             symbol: "MSFT".to_string(),
@@ -11755,9 +11787,13 @@ mod tests {
             hydrated_options: Vec::new(),
         };
 
-        // Mixed packs: must exclude synthetic `broker-quote-*` and pick stable `close` over volatile `ask_price`.
-        let mixed = build_stand_pat_baseline_cited_metrics(&[broker_pack.clone(), platform_pack]);
-        assert!(!mixed.keys().any(|k| k.starts_with("AA.")));
+        // Mixed packs: must exclude synthetic `broker-quote-*` & `opt-chain-*` and pick stable `close` over volatile `ask_price`.
+        let mixed = build_stand_pat_baseline_cited_metrics(&[
+            broker_pack.clone(),
+            opt_chain_pack,
+            platform_pack,
+        ]);
+        assert!(!mixed.keys().any(|k| k.starts_with("AA.") || k.starts_with("AOPT.")));
         assert_eq!(mixed.get("MSFT.close"), Some(&420.0));
 
         // Standalone broker-only fallback still works cleanly.
