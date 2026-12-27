@@ -13,7 +13,7 @@
 //!    + `quantvibe-agent` (`TradeGatewayBroker` + `spawn_callback_listener`) over loopback HTTP/Protobuf!
 
 use async_trait::async_trait;
-use chrono::{Datelike, Duration as ChronoDuration, TimeZone, Utc};
+use chrono::{Duration as ChronoDuration, TimeZone, Utc};
 use http::StatusCode;
 use quant_agent::adapters::agent_swarm::build_swarm_prompt;
 use quant_agent::adapters::codex::build_codex_prompt;
@@ -1132,10 +1132,11 @@ async fn real_two_binary_e2e_gateway_and_agent_callbacks_replace_cross_guard_and
         .unwrap();
     let cb_url = format!("http://{cb_addr}/v1/callbacks/order-filled");
 
-    // Compute a deterministic recent weekday Regular Trading Hours UTC timestamp (<= Utc::now())
-    // so PaperSim executes both RTH options and wash-sale losses identically regardless of host wall clock.
+    // Compute a deterministic recent NYSE trading day Regular Trading Hours UTC timestamp
+    // (<= Utc::now()) so PaperSim executes both RTH options and wash-sale losses identically
+    // regardless of host wall clock (including weekends and NYSE holidays).
     let mut rth_day = Utc::now().date_naive() - ChronoDuration::days(1);
-    while matches!(rth_day.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun) {
+    while !quant_agent::permission::is_xnys_trading_day(rth_day) {
         rth_day -= ChronoDuration::days(1);
     }
     let sim_rth_utc = format!("{rth_day}T15:30:00Z");
@@ -1360,26 +1361,28 @@ async fn real_two_binary_e2e_gateway_and_agent_callbacks_replace_cross_guard_and
         "expected AMD in gateway wash-sale cooldowns: {gw_cd:?}"
     );
 
-    // Re-buying AMD shares OR AMD call option MUST be rejected by gateway with WASH_SALE_COOLDOWN_ACTIVE!
+    // Under the advisory-only IRS 30-day wash-sale guideline (even when legacy `block` is set),
+    // `GET /v1/wash-sales` surfaces the active AMD cooldown above, while re-buying AMD shares or
+    // an AMD call option is permitted with advisory warning rather than hard-rejected.
     let mut rebuy_amd = buy_amd.clone();
     rebuy_amd.client_order_id = "e2e-amd-rebuy".into();
-    let ws_err = broker
+    let rebuy_res = broker
         .submit_order(&rebuy_amd, Some(fd("125")))
         .await
-        .expect_err("re-buying AMD within 30d of loss MUST be blocked by gateway");
+        .expect("re-buying AMD within 30d of loss should be allowed under advisory wash-sale policy");
     assert!(
-        ws_err.to_string().contains("WASH_SALE_COOLDOWN_ACTIVE"),
-        "expected WASH_SALE_COOLDOWN_ACTIVE, got: {ws_err}"
+        matches!(rebuy_res, OrderSubmission::Filled(_)),
+        "expected filled re-buy under advisory wash-sale policy, got: {rebuy_res:?}"
     );
 
     let rebuy_amd_call = make_long_call("e2e-amd-call-rebuy", "AMD261218C00150000", "1", "8.00", "12.00");
-    let ws_call_err = broker
+    let rebuy_call_res = broker
         .submit_order(&rebuy_amd_call, Some(fd("8.00")))
         .await
-        .expect_err("buying AMD call within 30d of AMD equity loss MUST be blocked by gateway");
+        .expect("buying AMD call within 30d of AMD equity loss should be allowed under advisory wash-sale policy");
     assert!(
-        ws_call_err.to_string().contains("WASH_SALE_COOLDOWN_ACTIVE"),
-        "expected WASH_SALE_COOLDOWN_ACTIVE for call option, got: {ws_call_err}"
+        matches!(rebuy_call_res, OrderSubmission::Filled(_)),
+        "expected filled call re-buy under advisory wash-sale policy, got: {rebuy_call_res:?}"
     );
 
     let _ = cb_tx.send(true);

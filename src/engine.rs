@@ -1202,11 +1202,25 @@ pub async fn resolve_template(
                                 }
                             }
                             Err(parse_err) => {
-                                tracing::warn!(
-                                    slug = %normalized_slug,
-                                    error = %parse_err,
-                                    "remote template markdown failed frontmatter validation; rejecting remote template"
-                                );
+                                let is_legacy_unparsed_same_version = pinned_version.is_none()
+                                    && matches!(parse_err, TemplateError::MissingFrontmatter)
+                                    && bundled.as_ref().is_some_and(|b| {
+                                        !bundled_semver_is_newer(&remote_version, &b.version)
+                                    });
+                                if is_legacy_unparsed_same_version {
+                                    tracing::debug!(
+                                        slug = %normalized_slug,
+                                        remote_version = %remote_version,
+                                        error = %parse_err,
+                                        "remote system template lacks YAML frontmatter; using verified bundled template"
+                                    );
+                                } else {
+                                    tracing::warn!(
+                                        slug = %normalized_slug,
+                                        error = %parse_err,
+                                        "remote template markdown failed frontmatter validation; rejecting remote template"
+                                    );
+                                }
                             }
                         }
                     }
@@ -3853,102 +3867,115 @@ pub(crate) async fn run_cycle_with_events(
 
         sanitize_run_analysis_floats(&mut decision.run_analysis);
 
-        // Best-effort cross-replica ground-truth persistence strictly AFTER DLP and ONLY when
-        // telemetry is enabled: ensures server-side ingest on another replica can verify any `gt_`
-        // snapshot ID or cited ground-truth metrics without altering `snapshot_id` or failing
-        // the cycle on older replicas that return 403/404/405/501/503.
-        if platform_enabled && !platform_unreachable {
-            let mut persist_syms: BTreeSet<String> = BTreeSet::new();
-            let snap_id = decision.ground_truth_snapshot_id.trim();
-            if snap_id.starts_with("gt_") {
-                for (gt_key, pack) in &temp_ctx.ground_truth {
-                    if pack.snapshot_id.trim() == snap_id {
-                        let sym = if !pack.symbol.trim().is_empty() {
-                            canonicalize_symbol(&pack.symbol)
-                        } else {
-                            canonicalize_symbol(gt_key)
-                        };
-                        if !sym.is_empty() {
-                            persist_syms.insert(sym);
-                        }
-                    }
-                }
-            }
-            for metric_key in telemetry_cited_metrics.keys() {
-                if let Some((canon_prefix, _)) = crate::symbols::split_cited_metric_key(metric_key) {
+        let skip_closed_run_telemetry =
+            skip_non_tradeable_llm && orders_proposed == 0 && fills_executed.is_empty();
+        if skip_closed_run_telemetry {
+            tracing::info!(
+                run_id = %run_id,
+                session = %active_session,
+                "skipping telemetry/runs push outside tradeable market session (snapshot & config heartbeat pushed)"
+            );
+        } else {
+            // Best-effort cross-replica ground-truth persistence strictly AFTER DLP and ONLY when
+            // telemetry is enabled: ensures server-side ingest on another replica can verify any `gt_`
+            // snapshot ID or cited ground-truth metrics without altering `snapshot_id` or failing
+            // the cycle on older replicas that return 403/404/405/501/503.
+            if platform_enabled && !platform_unreachable {
+                let mut persist_syms: BTreeSet<String> = BTreeSet::new();
+                let snap_id = decision.ground_truth_snapshot_id.trim();
+                if snap_id.starts_with("gt_") {
                     for (gt_key, pack) in &temp_ctx.ground_truth {
-                        let pack_sym = if !pack.symbol.trim().is_empty() {
-                            canonicalize_symbol(&pack.symbol)
-                        } else {
-                            canonicalize_symbol(gt_key)
-                        };
-                        if !pack_sym.is_empty()
-                            && (pack_sym == canon_prefix || canonicalize_symbol(gt_key) == canon_prefix)
-                        {
-                            persist_syms.insert(pack_sym);
+                        if pack.snapshot_id.trim() == snap_id {
+                            let sym = if !pack.symbol.trim().is_empty() {
+                                canonicalize_symbol(&pack.symbol)
+                            } else {
+                                canonicalize_symbol(gt_key)
+                            };
+                            if !sym.is_empty() {
+                                persist_syms.insert(sym);
+                            }
+                        }
+                    }
+                }
+                for metric_key in telemetry_cited_metrics.keys() {
+                    if let Some((canon_prefix, _)) =
+                        crate::symbols::split_cited_metric_key(metric_key)
+                    {
+                        for (gt_key, pack) in &temp_ctx.ground_truth {
+                            let pack_sym = if !pack.symbol.trim().is_empty() {
+                                canonicalize_symbol(&pack.symbol)
+                            } else {
+                                canonicalize_symbol(gt_key)
+                            };
+                            if !pack_sym.is_empty()
+                                && (pack_sym == canon_prefix
+                                    || canonicalize_symbol(gt_key) == canon_prefix)
+                            {
+                                persist_syms.insert(pack_sym);
+                            }
+                        }
+                    }
+                }
+                for sym in persist_syms {
+                    if let Err(err) = client.persist_ground_truth(&sym).await {
+                        match err {
+                            QuantVibeClientError::HttpStatus {
+                                status: 403 | 405 | 501 | 503,
+                                ..
+                            } => {
+                                tracing::debug!(
+                                    symbol = %sym,
+                                    error = %err,
+                                    "platform POST ground-truth persistence unsupported/unavailable on replica; skipping remaining persistence calls"
+                                );
+                                break;
+                            }
+                            QuantVibeClientError::HttpStatus { status: 404, .. } => {
+                                tracing::debug!(
+                                    symbol = %sym,
+                                    "ground-truth symbol not found during best-effort POST persistence; continuing"
+                                );
+                            }
+                            other => {
+                                let msg = redact_secrets(&other.to_string(), &[]);
+                                tracing::warn!(
+                                    symbol = %sym,
+                                    error = %msg,
+                                    "best-effort ground-truth POST persistence failed; continuing"
+                                );
+                            }
                         }
                     }
                 }
             }
-            for sym in persist_syms {
-                if let Err(err) = client.persist_ground_truth(&sym).await {
-                    match err {
-                        QuantVibeClientError::HttpStatus {
-                            status: 403 | 405 | 501 | 503,
-                            ..
-                        } => {
-                            tracing::debug!(
-                                symbol = %sym,
-                                error = %err,
-                                "platform POST ground-truth persistence unsupported/unavailable on replica; skipping remaining persistence calls"
-                            );
-                            break;
-                        }
-                        QuantVibeClientError::HttpStatus { status: 404, .. } => {
-                            tracing::debug!(
-                                symbol = %sym,
-                                "ground-truth symbol not found during best-effort POST persistence; continuing"
-                            );
-                        }
-                        other => {
-                            let msg = redact_secrets(&other.to_string(), &[]);
-                            tracing::warn!(
-                                symbol = %sym,
-                                error = %msg,
-                                "best-effort ground-truth POST persistence failed; continuing"
-                            );
-                        }
-                    }
-                }
-            }
-        }
 
-        let extra_secrets = collect_telemetry_extra_secrets();
-        let extra_refs: Vec<&str> = extra_secrets.iter().map(String::as_str).collect();
-        let bounded_tool_names = build_telemetry_tool_names(&tool_names, &extra_refs);
-        let bounded_trajectory_json = build_telemetry_trajectory_json(&trajectory, &extra_refs);
-        let run_req = TelemetryRunRequest {
-            agent_id: config.agent_id.clone(),
-            idempotency_key: format!("run-{run_id}"),
-            run_id: run_id.clone(),
-            execution_env: execution_env_wire,
-            run_analysis: decision.run_analysis,
-            template_id: template.slug.clone(),
-            template_version: template.version.clone(),
-            template_sha256: template.content_sha256.clone(),
-            ground_truth_snapshot_id: decision.ground_truth_snapshot_id,
-            cited_metrics: telemetry_cited_metrics,
-            started_at_utc,
-            completed_at_utc,
-            tool_calls_count,
-            tool_names: bounded_tool_names,
-            web_searches_count,
-            trajectory_json: bounded_trajectory_json,
-        };
-        if let Err(err) = client.push_run(&config.agent_id, &run_req).await {
-            let msg = redact_secrets(&err.to_string(), &[]);
-            tracing::warn!(error = %msg, "run telemetry push failed; continuing");
-            telemetry_errors.push(format!("run push failed: {msg}"));
+            let extra_secrets = collect_telemetry_extra_secrets();
+            let extra_refs: Vec<&str> = extra_secrets.iter().map(String::as_str).collect();
+            let bounded_tool_names = build_telemetry_tool_names(&tool_names, &extra_refs);
+            let bounded_trajectory_json = build_telemetry_trajectory_json(&trajectory, &extra_refs);
+            let run_req = TelemetryRunRequest {
+                agent_id: config.agent_id.clone(),
+                idempotency_key: format!("run-{run_id}"),
+                run_id: run_id.clone(),
+                execution_env: execution_env_wire,
+                run_analysis: decision.run_analysis,
+                template_id: template.slug.clone(),
+                template_version: template.version.clone(),
+                template_sha256: template.content_sha256.clone(),
+                ground_truth_snapshot_id: decision.ground_truth_snapshot_id,
+                cited_metrics: telemetry_cited_metrics,
+                started_at_utc,
+                completed_at_utc,
+                tool_calls_count,
+                tool_names: bounded_tool_names,
+                web_searches_count,
+                trajectory_json: bounded_trajectory_json,
+            };
+            if let Err(err) = client.push_run(&config.agent_id, &run_req).await {
+                let msg = redact_secrets(&err.to_string(), &[]);
+                tracing::warn!(error = %msg, "run telemetry push failed; continuing");
+                telemetry_errors.push(format!("run push failed: {msg}"));
+            }
         }
 
         // Sync active non-secret local configuration snapshot to Cloud UI on every cycle.
@@ -7411,7 +7438,22 @@ fn build_stand_pat_baseline_cited_metrics(
 ) -> BTreeMap<String, f64> {
     let mut out = BTreeMap::new();
     let single = packs.len() == 1;
-    for pack in packs.iter().take(5) {
+    let has_platform = packs.iter().any(|p| {
+        let id = p.snapshot_id.trim();
+        !id.is_empty() && !id.starts_with("broker-quote-")
+    });
+    for pack in packs
+        .iter()
+        .filter(|p| {
+            if has_platform {
+                let id = p.snapshot_id.trim();
+                !id.is_empty() && !id.starts_with("broker-quote-")
+            } else {
+                true
+            }
+        })
+        .take(5)
+    {
         let sym = canonicalize_symbol(&pack.symbol);
         if sym.is_empty() {
             continue;
@@ -7429,7 +7471,35 @@ fn build_stand_pat_baseline_cited_metrics(
         } else if let Some((mk, &mv)) = pack
             .numeric_ground_truth
             .iter()
-            .find(|(_, v)| v.is_finite())
+            .find(|(k, v)| {
+                v.is_finite()
+                    && !k.contains('.')
+                    && !matches!(
+                        k.as_str(),
+                        "change_pct"
+                            | "return_1d_pct"
+                            | "return_5d_pct"
+                            | "return_20d_pct"
+                            | "rel_volume"
+                            | "intraday_rvol"
+                            | "volume"
+                            | "avg_volume_20d"
+                            | "bid_price"
+                            | "ask_price"
+                            | "bid"
+                            | "ask"
+                            | "price"
+                            | "open"
+                            | "high"
+                            | "low"
+                            | "bar_count"
+                    )
+            })
+            .or_else(|| {
+                pack.numeric_ground_truth
+                    .iter()
+                    .find(|(_, v)| v.is_finite())
+            })
         {
             if single {
                 out.insert(mk.clone(), mv);
@@ -11458,5 +11528,240 @@ mod tests {
             PendingExitPlanStatus::AwaitingEntryFill
         );
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn closed_session_pushes_snapshot_and_config_heartbeat_without_empty_run_telemetry() {
+        use bytes::Bytes;
+        use http_body_util::Full;
+        use hyper::service::service_fn;
+        use hyper::{Request, Response, StatusCode};
+        use hyper_util::rt::TokioIo;
+        use std::convert::Infallible;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+
+        let api_hits: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let api_hits_srv = Arc::clone(&api_hits);
+        let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_port = api_listener.local_addr().unwrap().port();
+        let api_srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = api_listener.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&api_hits_srv);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                        let hits = Arc::clone(&hits);
+                        async move {
+                            let method = req.method().as_str().to_string();
+                            let path = req.uri().path().to_string();
+                            hits.lock().unwrap().push((method.clone(), path.clone()));
+                            let (code, body) = if method == "POST"
+                                && (path.ends_with("/telemetry/snapshots")
+                                    || path.ends_with("/telemetry/config")
+                                    || path.ends_with("/telemetry/runs"))
+                            {
+                                (200u16, r#"{"ok":true}"#)
+                            } else if path.ends_with("/watchlist") {
+                                (200u16, r#"{"symbols":["QQQ"]}"#)
+                            } else {
+                                (404u16, r#"{"error":"not_found"}"#)
+                            };
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::from_u16(code).unwrap())
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, svc)
+                        .await;
+                });
+            }
+        });
+
+        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_port = gw_listener.local_addr().unwrap().port();
+        let gw_srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = gw_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(|req: Request<hyper::body::Incoming>| async move {
+                        let (code, body) = match req.uri().path() {
+                            "/v1/account" => (
+                                200u16,
+                                r#"{"plugin_id":"alpaca","environment":"paper","account_id":"acct-1","account_label":"paper","status":"ACTIVE","currency":"USD","cash":"100000","buying_power":"100000","equity":"100000","last_equity":"100000"}"#,
+                            ),
+                            "/v1/positions" => (200u16, r#"{"positions":[]}"#),
+                            "/v1/orders" => (200u16, r#"{"orders":[]}"#),
+                            "/v1/capabilities" => (200u16, r#"{"supports_oco_orders":true}"#),
+                            "/v1/clock" => (
+                                200u16,
+                                r#"{"timestamp":"2026-12-26T20:00:00Z","is_open":false,"session_phase":"closed","next_open":"2026-12-28T14:30:00Z","next_close":"2026-12-24T18:00:00Z"}"#,
+                            ),
+                            "/v1/fills" => (200u16, r#"{"fills":[]}"#),
+                            "/v1/wash-sales" => (200u16, r#"{"cooldowns":[]}"#),
+                            _ => (200u16, "{}"),
+                        };
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::from_u16(code).unwrap())
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(body)))
+                                .unwrap(),
+                        )
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, svc)
+                        .await;
+                });
+            }
+        });
+
+        struct CountingGuardAdapter(Arc<AtomicUsize>);
+        #[async_trait::async_trait]
+        impl DecisionAdapter for CountingGuardAdapter {
+            async fn decide(&self, _ctx: &CycleContext) -> Result<AdapterDecision, crate::adapters::AdapterError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                unreachable!("closed session must never invoke adapter.decide");
+            }
+            fn name(&self) -> &'static str {
+                "counting_guard"
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let api_url = format!("http://127.0.0.1:{api_port}");
+        let gw_url = format!("http://127.0.0.1:{gw_port}");
+        let broker = crate::broker::gateway::TradeGatewayBroker::new(
+            gw_url.clone(),
+            Some("gw-tok".into()),
+            ExecutionEnv::Paper,
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        let client = QuantVibeClient::new_with_policy(
+            api_url.clone(),
+            Some("qv_test_closed_heartbeat_token".into()),
+            crate::config::UploadPolicy::Allowlist,
+            &[],
+        )
+        .unwrap()
+        .with_retry_config(0, 1);
+
+        for slug in ["system-short-term-alpha", "system-long-term-player"] {
+            api_hits.lock().unwrap().clear();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let adapter = CountingGuardAdapter(Arc::clone(&calls));
+            let mut cfg = AgentConfig {
+                agent_id: format!("ag-closed-{slug}"),
+                template_slug: slug.to_string(),
+                execution_env: ExecutionEnv::Paper,
+                api_base_url: api_url.clone(),
+                mcp_base_url: api_url.clone(),
+                broker: Some(crate::config::BrokerKind::TradeGateway),
+                trade_gateway_url: Some(gw_url.clone()),
+                push_telemetry: true,
+                commit_intents: false,
+                approval_queue_path: Some(tmp.path().join(format!("{slug}.appr.json")).to_string_lossy().into()),
+                velocity_ledger_path: Some(tmp.path().join(format!("{slug}.vel.json")).to_string_lossy().into()),
+                ..AgentConfig::default()
+            };
+            cfg.risk_overrides.allow_off_hours_paper_orders = Some(false);
+
+            let summary = run_once_cycle(
+                &cfg,
+                &client,
+                &broker,
+                &adapter,
+                CycleOptions {
+                    dry_run: false,
+                    no_telemetry: false,
+                    allow_live: false,
+                    now_override: Some("2026-12-26T20:00:00Z".parse().unwrap()),
+                },
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(summary.telemetry_pushed, "snapshot/config heartbeat must mark telemetry_pushed=true");
+            assert!(summary.telemetry_errors.is_empty(), "{:?}", summary.telemetry_errors);
+            let hits = api_hits.lock().unwrap().clone();
+            assert_eq!(
+                hits.iter().filter(|(m, p)| m == "POST" && p.ends_with("/telemetry/snapshots")).count(),
+                1,
+                "closed session must still push NAV snapshot heartbeat: {hits:?}"
+            );
+            assert_eq!(
+                hits.iter().filter(|(m, p)| m == "POST" && p.ends_with("/telemetry/config")).count(),
+                1,
+                "closed session must still push config heartbeat: {hits:?}"
+            );
+            assert_eq!(
+                hits.iter().filter(|(m, p)| m == "POST" && p.ends_with("/telemetry/runs")).count(),
+                0,
+                "closed session must NOT push empty-grounding telemetry/runs: {hits:?}"
+            );
+            assert!(
+                !hits.iter().any(|(_, p)| p.contains("/ground-truth") || p.contains("/discover") || p.contains("/quotes")),
+                "closed session must skip expensive platform fetches: {hits:?}"
+            );
+        }
+
+        api_srv.abort();
+        gw_srv.abort();
+    }
+
+    #[test]
+    fn stand_pat_baseline_cited_metrics_prefers_platform_packs_and_stable_keys() {
+        let exp = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let broker_pack = GroundTruthPackProto {
+            snapshot_id: "broker-quote-AA-1".to_string(),
+            symbol: "AA".to_string(),
+            as_of_utc: Utc::now().to_rfc3339(),
+            snapshot_sha256: String::new(),
+            spot_price: Some(DecimalValue::from_str_exact("38.50").unwrap()),
+            numeric_ground_truth: BTreeMap::from([("spot_price".to_string(), 38.50)]),
+            decision_card_json: String::new(),
+            expires_at_utc: exp.clone(),
+            hydrated_options: Vec::new(),
+        };
+        let platform_pack = GroundTruthPackProto {
+            snapshot_id: "gt_msft_real".to_string(),
+            symbol: "MSFT".to_string(),
+            as_of_utc: Utc::now().to_rfc3339(),
+            snapshot_sha256: "sha".to_string(),
+            spot_price: None,
+            numeric_ground_truth: BTreeMap::from([
+                ("ask_price".to_string(), 421.0),
+                ("change_pct".to_string(), 1.25),
+                ("close".to_string(), 420.0),
+            ]),
+            decision_card_json: String::new(),
+            expires_at_utc: exp,
+            hydrated_options: Vec::new(),
+        };
+
+        // Mixed packs: must exclude synthetic `broker-quote-*` and pick stable `close` over volatile `ask_price`.
+        let mixed = build_stand_pat_baseline_cited_metrics(&[broker_pack.clone(), platform_pack]);
+        assert!(!mixed.keys().any(|k| k.starts_with("AA.")));
+        assert_eq!(mixed.get("MSFT.close"), Some(&420.0));
+
+        // Standalone broker-only fallback still works cleanly.
+        let standalone = build_stand_pat_baseline_cited_metrics(&[broker_pack]);
+        assert_eq!(standalone.get("spot_price"), Some(&38.50));
     }
 }

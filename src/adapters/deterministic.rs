@@ -232,6 +232,36 @@ fn is_active_open_order_status(status: &str) -> bool {
     )
 }
 
+/// Excludes nested duplicate aliases (`price_metrics.*`, `quote.*`) and volatile intraday /
+/// UTC-rollover fields that drift >1% between cycle start and server-side grounding ingest.
+fn is_stable_deterministic_cited_metric(key: &str) -> bool {
+    if key.is_empty() || key.contains('.') {
+        return false;
+    }
+    !matches!(
+        key,
+        "change_pct"
+            | "return_1d_pct"
+            | "return_5d_pct"
+            | "return_20d_pct"
+            | "rel_volume"
+            | "intraday_rvol"
+            | "volume"
+            | "avg_volume_20d"
+            | "bid_price"
+            | "ask_price"
+            | "bid"
+            | "ask"
+            | "price"
+            | "open"
+            | "high"
+            | "low"
+            | "bar_count"
+    )
+}
+
+const MAX_MULTI_SYMBOL_DETERMINISTIC_CITED_SYMBOLS: usize = 5;
+
 #[async_trait]
 impl DecisionAdapter for DeterministicAdapter {
     async fn decide(&self, ctx: &CycleContext) -> Result<AdapterDecision, AdapterError> {
@@ -373,7 +403,8 @@ impl DecisionAdapter for DeterministicAdapter {
 
         let mut orders = Vec::new();
         let mut reviewed_investments = Vec::new();
-        let mut cited_metrics: BTreeMap<String, f64> = BTreeMap::new();
+        let mut per_symbol_cited: BTreeMap<String, Vec<(String, f64)>> = BTreeMap::new();
+        let mut per_symbol_broker_fallback: BTreeMap<String, Vec<(String, f64)>> = BTreeMap::new();
         let single_symbol = ctx.ground_truth.len() == 1;
 
         let active_session = ctx.market_session.as_ref().map(|m| m.session);
@@ -393,15 +424,26 @@ impl DecisionAdapter for DeterministicAdapter {
                     .and_then(|d| ctx.ground_truth.get(d))
             });
 
-            // Cite ground-truth metrics verbatim (0.0% Dexter grounding error)
+            // Cite stable platform ground-truth metrics verbatim (0.0% Dexter grounding error),
+            // skipping volatile intraday/rollover fields and keeping synthetic broker-quote packs
+            // strictly as an execution-grounding fallback for ordered symbols (never filler).
             let mut key_metrics = Vec::new();
+            let sym_cited = per_symbol_cited.entry(sym.clone()).or_default();
+            let sym_broker_fallback = per_symbol_broker_fallback.entry(sym.clone()).or_default();
+            let mut is_platform_pack = false;
             if let Some(pack) = gt_pack {
+                is_platform_pack = !pack.snapshot_id.trim().starts_with("broker-quote-");
                 // Only cite a spot the platform actually verified (`spot_price: null` -> none).
                 if let Some(spot_f64) = pack.spot_fixed().map(FixedDecimal::to_f64) {
-                    if single_symbol {
-                        cited_metrics.insert("spot_price".to_string(), spot_f64);
+                    let spot_key = if single_symbol {
+                        "spot_price".to_string()
                     } else {
-                        cited_metrics.insert(format!("{sym}.spot_price"), spot_f64);
+                        format!("{sym}.spot_price")
+                    };
+                    if is_platform_pack {
+                        sym_cited.push((spot_key, spot_f64));
+                    } else {
+                        sym_broker_fallback.push((spot_key, spot_f64));
                     }
                     key_metrics.push(AutoTradeInvestmentMetricProto {
                         label: "spot_price".to_string(),
@@ -410,10 +452,12 @@ impl DecisionAdapter for DeterministicAdapter {
                 }
                 for (mk, &mv) in &pack.numeric_ground_truth {
                     if mv.is_finite() {
-                        if single_symbol {
-                            cited_metrics.insert(mk.clone(), mv);
-                        } else {
-                            cited_metrics.insert(format!("{sym}.{mk}"), mv);
+                        if is_platform_pack && is_stable_deterministic_cited_metric(mk) {
+                            if single_symbol {
+                                sym_cited.push((mk.clone(), mv));
+                            } else {
+                                sym_cited.push((format!("{sym}.{mk}"), mv));
+                            }
                         }
                         key_metrics.push(AutoTradeInvestmentMetricProto {
                             label: mk.clone(),
@@ -430,6 +474,8 @@ impl DecisionAdapter for DeterministicAdapter {
                             label: "hydrated_options_count".to_string(),
                             value: count.to_string(),
                         });
+                        let cite_options = is_platform_pack
+                            || gt_pack.is_some_and(|p| !p.hydrated_options.is_empty());
                         if let Some(call) = chain.calls.first() {
                             key_metrics.push(AutoTradeInvestmentMetricProto {
                                 label: "hydrated_call".to_string(),
@@ -442,8 +488,8 @@ impl DecisionAdapter for DeterministicAdapter {
                                     call.mark
                                 ),
                             });
-                            if call.mark.is_finite() && call.mark > 0.0 {
-                                cited_metrics.insert(format!("{}.mark", call.occ_symbol), call.mark);
+                            if cite_options && call.mark.is_finite() && call.mark > 0.0 {
+                                sym_cited.push((format!("{}.mark", call.occ_symbol), call.mark));
                             }
                         }
                         if let Some(put) = chain.puts.first() {
@@ -458,8 +504,8 @@ impl DecisionAdapter for DeterministicAdapter {
                                     put.mark
                                 ),
                             });
-                            if put.mark.is_finite() && put.mark > 0.0 {
-                                cited_metrics.insert(format!("{}.mark", put.occ_symbol), put.mark);
+                            if cite_options && put.mark.is_finite() && put.mark > 0.0 {
+                                sym_cited.push((format!("{}.mark", put.occ_symbol), put.mark));
                             }
                         }
                     }
@@ -899,6 +945,92 @@ impl DecisionAdapter for DeterministicAdapter {
             });
         }
 
+        let primary_snapshot_id = ctx.primary_ground_truth_snapshot_id();
+        let mut cited_metrics: BTreeMap<String, f64> = BTreeMap::new();
+        if single_symbol {
+            for pairs in per_symbol_cited.into_values() {
+                for (k, v) in pairs {
+                    cited_metrics.insert(k, v);
+                }
+            }
+            if cited_metrics.is_empty() && !orders.is_empty() {
+                for ord in &orders {
+                    let s = canonicalize_symbol(&ord.symbol);
+                    let root = crate::risk::symbol_underlying_root(&s);
+                    for cand in [&s, &root] {
+                        if let Some(pairs) = per_symbol_broker_fallback.get(cand) {
+                            for (k, v) in pairs {
+                                cited_metrics.insert(k.clone(), *v);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut selected_syms: Vec<String> = Vec::new();
+            for ord in &orders {
+                let s = canonicalize_symbol(&ord.symbol);
+                let root = crate::risk::symbol_underlying_root(&s);
+                let matched_platform = [&s, &root]
+                    .into_iter()
+                    .find(|cand| {
+                        !cand.is_empty()
+                            && per_symbol_cited.get(*cand).is_some_and(|v| !v.is_empty())
+                    })
+                    .cloned();
+                if let Some(sym_key) = matched_platform {
+                    if !selected_syms.contains(&sym_key) {
+                        selected_syms.push(sym_key);
+                    }
+                } else {
+                    // Preserve local Dexter execution grounding for traded symbols backed only by
+                    // synthetic `broker-quote-*` packs (e.g. standalone mode or exiting a holding
+                    // when platform ground truth was temporarily unavailable).
+                    for cand in [&s, &root] {
+                        if let Some(pairs) = per_symbol_broker_fallback.get(cand) {
+                            for (k, v) in pairs {
+                                cited_metrics.insert(k.clone(), *v);
+                            }
+                        }
+                    }
+                }
+            }
+            if !primary_snapshot_id.is_empty() {
+                if let Some((gt_key, pack)) = ctx
+                    .ground_truth
+                    .iter()
+                    .find(|(_, p)| p.snapshot_id.trim() == primary_snapshot_id)
+                {
+                    let ps = if !pack.symbol.trim().is_empty() {
+                        canonicalize_symbol(&pack.symbol)
+                    } else {
+                        canonicalize_symbol(gt_key)
+                    };
+                    if !ps.is_empty()
+                        && per_symbol_cited.get(&ps).is_some_and(|v| !v.is_empty())
+                        && !selected_syms.contains(&ps)
+                    {
+                        selected_syms.push(ps);
+                    }
+                }
+            }
+            for (sym, pairs) in &per_symbol_cited {
+                if selected_syms.len() >= MAX_MULTI_SYMBOL_DETERMINISTIC_CITED_SYMBOLS {
+                    break;
+                }
+                if !pairs.is_empty() && !selected_syms.contains(sym) {
+                    selected_syms.push(sym.clone());
+                }
+            }
+            for sym in selected_syms {
+                if let Some(pairs) = per_symbol_cited.get(&sym) {
+                    for (k, v) in pairs {
+                        cited_metrics.insert(k.clone(), *v);
+                    }
+                }
+            }
+        }
+
         let capital_deployment = Some(build_capital_deployment(&ctx.account, &orders));
         let thinking_process = vec![
             AutoTradeThinkingStepProto {
@@ -949,7 +1081,7 @@ impl DecisionAdapter for DeterministicAdapter {
             order_adjustments: Vec::new(),
             run_analysis,
             cited_metrics,
-            ground_truth_snapshot_id: ctx.primary_ground_truth_snapshot_id(),
+            ground_truth_snapshot_id: primary_snapshot_id,
             tool_calls_count: 0,
             tool_names: Vec::new(),
             web_searches_count: 0,
@@ -1512,5 +1644,242 @@ mod tests {
         assert_eq!(dec_exit.orders.len(), 1);
         assert_eq!(dec_exit.orders[0].side, OrderSide::Sell);
         assert_eq!(dec_exit.orders[0].quantity, fd("8"));
+    }
+
+    #[tokio::test]
+    async fn deterministic_cited_metrics_excludes_volatile_intraday_keys_and_bounds_multi_symbol_count() {
+        let mut ctx = make_ctx(
+            "system-value-core-quant",
+            json!({"model": "VOS-1", "action": "HOLD", "rationale": "Hold NVDA"}),
+            None,
+        );
+        ctx.ground_truth.clear();
+        ctx.desk_cards.clear();
+        ctx.symbols.clear();
+
+        let syms = [
+            "AAPL", "ADBE", "AMGN", "ANET", "APA", "COP", "CRM", "EOG", "MSFT", "NVDA", "OXY",
+            "XOM",
+        ];
+        for (idx, sym) in syms.iter().enumerate() {
+            let mut numeric = BTreeMap::new();
+            numeric.insert("spot_price".to_string(), 100.0 + idx as f64);
+            numeric.insert("close".to_string(), 99.5 + idx as f64);
+            numeric.insert("roic_5y_median".to_string(), 22.0);
+            // Volatile intraday / rollover / nested keys that must be excluded from cited_metrics
+            numeric.insert("change_pct".to_string(), -0.04);
+            numeric.insert("quote.change_pct".to_string(), -0.04);
+            numeric.insert("price_metrics.return_1d_pct".to_string(), -0.04);
+            numeric.insert("rel_volume".to_string(), 0.35);
+            numeric.insert("volume".to_string(), 1_250_000.0);
+            numeric.insert("bid_price".to_string(), 99.9);
+            numeric.insert("ask_price".to_string(), 100.1);
+            numeric.insert("bar_count".to_string(), 1750.0);
+            ctx.ground_truth.insert(
+                (*sym).to_string(),
+                GroundTruthPackProto {
+                    snapshot_id: format!("gt_{}_abc123", sym.to_ascii_lowercase()),
+                    symbol: (*sym).to_string(),
+                    as_of_utc: Utc::now().to_rfc3339(),
+                    snapshot_sha256: "abc123".to_string(),
+                    spot_price: Some(DecimalValue::from_f64_checked(100.0 + idx as f64).unwrap()),
+                    numeric_ground_truth: numeric,
+                    decision_card_json: String::new(),
+                    expires_at_utc: (Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+                    hydrated_options: Vec::new(),
+                },
+            );
+            let card = if *sym == "MSFT" {
+                json!({
+                    "model": "VOS-1",
+                    "action": "BUY",
+                    "target_weight_pct": 6.0,
+                    "fair_value_base": 150.0,
+                    "stop_price": 90.0,
+                    "rationale": "VOS-1 BUY MSFT"
+                })
+            } else {
+                json!({"model": "VOS-1", "action": "WATCH", "rationale": "Stand pat"})
+            };
+            ctx.desk_cards.insert((*sym).to_string(), card);
+            ctx.symbols.push((*sym).to_string());
+        }
+
+        // Synthetic broker-quote pack must never leak into cited_metrics.
+        let mut synth_num = BTreeMap::new();
+        synth_num.insert("spot_price".to_string(), 55.0);
+        ctx.ground_truth.insert(
+            "SYNTH".to_string(),
+            GroundTruthPackProto {
+                snapshot_id: "broker-quote-SYNTH-12345".to_string(),
+                symbol: "SYNTH".to_string(),
+                as_of_utc: Utc::now().to_rfc3339(),
+                snapshot_sha256: String::new(),
+                spot_price: Some(DecimalValue::from_str_exact("55.00").unwrap()),
+                numeric_ground_truth: synth_num,
+                decision_card_json: String::new(),
+                expires_at_utc: (Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+                hydrated_options: Vec::new(),
+            },
+        );
+        ctx.desk_cards.insert(
+            "SYNTH".to_string(),
+            json!({"model": "VOS-1", "action": "WATCH", "rationale": "Synthetic only"}),
+        );
+        ctx.symbols.push("SYNTH".to_string());
+
+        let decision = DeterministicAdapter::new().decide(&ctx).await.unwrap();
+        assert_eq!(decision.orders.len(), 1);
+        assert_eq!(decision.orders[0].symbol, "MSFT");
+        assert!(decision.cited_metrics.contains_key("MSFT.spot_price"));
+        assert!(decision.cited_metrics.contains_key("MSFT.roic_5y_median"));
+        assert!(decision.cited_metrics.contains_key("MSFT.close"));
+        assert!(
+            !decision.cited_metrics.keys().any(|k| k.starts_with("SYNTH.")),
+            "synthetic broker-quote pack must not be cited: {:?}",
+            decision.cited_metrics
+        );
+        for forbidden in [
+            "change_pct",
+            "rel_volume",
+            "volume",
+            "bid_price",
+            "ask_price",
+            "bar_count",
+            "price_metrics.",
+            "quote.",
+        ] {
+            assert!(
+                !decision.cited_metrics.keys().any(|k| k.contains(forbidden)),
+                "volatile/nested key `{forbidden}` must not appear in cited_metrics: {:?}",
+                decision.cited_metrics.keys().collect::<Vec<_>>()
+            );
+        }
+        let cited_syms: std::collections::BTreeSet<&str> = decision
+            .cited_metrics
+            .keys()
+            .filter_map(|k| k.split('.').next())
+            .collect();
+        assert!(
+            cited_syms.len() <= MAX_MULTI_SYMBOL_DETERMINISTIC_CITED_SYMBOLS,
+            "multi-symbol cited_metrics must stay bounded <= {MAX_MULTI_SYMBOL_DETERMINISTIC_CITED_SYMBOLS}, got {cited_syms:?}"
+        );
+        assert!(cited_syms.contains("MSFT"));
+    }
+
+    #[tokio::test]
+    async fn deterministic_ordered_broker_quote_symbol_passes_execution_grounding() {
+        // Multi-symbol: SYNTH has only a `broker-quote-*` pack and is ordered (EXIT a held
+        // position), while MSFT has a real `gt_*` pack (WATCH) and WATCHSYNTH has a
+        // `broker-quote-*` pack (WATCH). Ordered SYNTH MUST be cited so execution grounding
+        // passes, while non-ordered WATCHSYNTH stays excluded and primary_snapshot_id stays `gt_msft_*`.
+        let mut ctx = make_ctx(
+            "system-value-core-quant",
+            json!({"model": "VOS-1", "action": "WATCH", "rationale": "Watch"}),
+            None,
+        );
+        ctx.ground_truth.clear();
+        ctx.desk_cards.clear();
+        ctx.symbols.clear();
+        ctx.account.positions.push(PositionSnapshot {
+            symbol: "SYNTH".to_string(),
+            asset_type: AssetType::Equity,
+            quantity: fd("10"),
+            avg_cost: fd("50.00"),
+            mark_price: fd("55.00"),
+            market_value: fd("550.00"),
+            unrealized_pnl: fd("50.00"),
+            option_type: None,
+            strike: None,
+            expiration: None,
+        });
+        let exp = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        for (sym, snap_id, px, card) in [
+            (
+                "ASYNTH",
+                "broker-quote-ASYNTH-1",
+                40.0,
+                json!({"model": "VOS-1", "action": "WATCH", "rationale": "Unordered synthetic"}),
+            ),
+            (
+                "MSFT",
+                "gt_msft_real",
+                420.0,
+                json!({"model": "VOS-1", "action": "WATCH", "rationale": "Platform watch"}),
+            ),
+            (
+                "SYNTH",
+                "broker-quote-SYNTH-2",
+                55.0,
+                json!({"model": "VOS-1", "action": "EXIT", "rationale": "Exit held synthetic"}),
+            ),
+        ] {
+            ctx.ground_truth.insert(
+                sym.to_string(),
+                GroundTruthPackProto {
+                    snapshot_id: snap_id.to_string(),
+                    symbol: sym.to_string(),
+                    as_of_utc: Utc::now().to_rfc3339(),
+                    snapshot_sha256: if snap_id.starts_with("gt_") {
+                        "sha".to_string()
+                    } else {
+                        String::new()
+                    },
+                    spot_price: Some(DecimalValue::from_f64_checked(px).unwrap()),
+                    numeric_ground_truth: BTreeMap::from([("spot_price".to_string(), px)]),
+                    decision_card_json: String::new(),
+                    expires_at_utc: exp.clone(),
+                    hydrated_options: Vec::new(),
+                },
+            );
+            ctx.desk_cards.insert(sym.to_string(), card);
+            ctx.symbols.push(sym.to_string());
+        }
+
+        let decision = DeterministicAdapter::new().decide(&ctx).await.unwrap();
+        assert_eq!(decision.ground_truth_snapshot_id, "gt_msft_real");
+        assert_eq!(decision.orders.len(), 1);
+        assert_eq!(decision.orders[0].symbol, "SYNTH");
+        assert_eq!(decision.orders[0].side, OrderSide::Sell);
+        assert_eq!(decision.cited_metrics.get("SYNTH.spot_price"), Some(&55.0));
+        assert!(
+            !decision.cited_metrics.keys().any(|k| k.starts_with("ASYNTH.")),
+            "non-ordered synthetic broker-quote pack must stay excluded: {:?}",
+            decision.cited_metrics
+        );
+        let packs: Vec<GroundTruthPackProto> = ctx.ground_truth.values().cloned().collect();
+        let report = crate::dexter::verify_execution_grounding(
+            &decision.cited_metrics,
+            &packs,
+            &["SYNTH".to_string()],
+            &decision.run_analysis.reviewed_investments,
+            Utc::now(),
+        );
+        assert!(
+            report.passed,
+            "ordered broker-quote symbol must pass execution grounding: {:?}",
+            report.mismatches
+        );
+
+        // Single-symbol standalone broker-quote order must also pass execution grounding.
+        ctx.ground_truth.retain(|k, _| k == "SYNTH");
+        ctx.desk_cards.retain(|k, _| k == "SYNTH");
+        ctx.symbols = vec!["SYNTH".to_string()];
+        let single_dec = DeterministicAdapter::new().decide(&ctx).await.unwrap();
+        assert_eq!(single_dec.orders.len(), 1);
+        assert_eq!(single_dec.cited_metrics.get("spot_price"), Some(&55.0));
+        let single_packs: Vec<GroundTruthPackProto> = ctx.ground_truth.values().cloned().collect();
+        let single_report = crate::dexter::verify_execution_grounding(
+            &single_dec.cited_metrics,
+            &single_packs,
+            &["SYNTH".to_string()],
+            &single_dec.run_analysis.reviewed_investments,
+            Utc::now(),
+        );
+        assert!(
+            single_report.passed,
+            "single-symbol standalone broker-quote order must pass execution grounding: {:?}",
+            single_report.mismatches
+        );
     }
 }

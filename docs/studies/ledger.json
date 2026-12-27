@@ -362,5 +362,31 @@
     "news_to_rule": "No headline motivated the change. Existing news isolation is retained.",
     "trap_and_tradeoff": "More compact decisions may omit useful explanations. Actual cache behavior depends on the model service.",
     "regression": "adapters::tests::prompt_order::ownership_contract_extends_common_prefix_without_new_sizing"
+  },
+  {
+    "id": "tactical-014",
+    "mandate": "short_term",
+    "before_source": "1af5eaa0ba7ae0d8f15dd0a1c588f223fe2c2def78659fe924b12d4daa27f8e3",
+    "after_source": "713e2c42eca9b924d9fa5f75aded14546ac7151d2e9c8fd081ae9caf45da2c3f",
+    "theory": "Closed-market heartbeat cycles should preserve live NAV and config telemetry without uploading ungrounded empty decision runs, and primary ground-truth selection should never let synthetic broker-quote packs shadow verified platform snapshots.",
+    "algorithm": "Skip POST /telemetry/runs and ground-truth persistence when skip_non_tradeable_llm is true with zero orders and zero fills while still pushing snapshot and config heartbeats; prefer verified platform snapshots over synthetic broker-quote packs in primary_ground_truth_snapshot_id and stand-pat baselines.",
+    "before": "Closed-session cycles skipped ground-truth fetches yet still posted empty-grounding runs, causing 100 percent closed-session grounding failures and false grounding alerts across system traders, and lexicographically earlier broker-quote packs could shadow real gt snapshots.",
+    "after": "Closed-session cycles push snapshot and config heartbeats while omitting empty run records, and platform snapshots take precedence over synthetic broker-quote packs in loopback and unit regressions. Unproven / research only; no economic improvement has been established.",
+    "news_to_rule": "Observed 147 consecutive closed-session empty-grounding failures on live cluster system traders after PR #59 motivated skipping empty run uploads outside tradeable sessions and hardening ground-truth snapshot precedence; trading and news rules are unchanged.",
+    "trap_and_tradeoff": "Omitting closed-session run rows reduces closed-market run counts in arena_runs while relying on snapshot and config heartbeats for liveness tracking.",
+    "regression": "engine::tests::closed_session_pushes_snapshot_and_config_heartbeat_without_empty_run_telemetry"
+  },
+  {
+    "id": "ownership-014",
+    "mandate": "long_term",
+    "before_source": "1af5eaa0ba7ae0d8f15dd0a1c588f223fe2c2def78659fe924b12d4daa27f8e3",
+    "after_source": "713e2c42eca9b924d9fa5f75aded14546ac7151d2e9c8fd081ae9caf45da2c3f",
+    "theory": "Deterministic fundamental and tactical cycles should cite only stable platform ground-truth metrics for traded and primary symbols while preserving execution grounding when an ordered symbol relies on a broker-quote fallback.",
+    "algorithm": "Exclude nested duplicates, non-ordered synthetic broker-quote packs, and volatile intraday or rollover keys from deterministic cited_metrics while preserving broker-quote spot fallback for ordered symbols, capping multi-symbol citations to ordered plus primary and top symbols up to five; skip empty closed-session run uploads and silence legacy same-version frontmatterless template fallback warnings.",
+    "before": "Deterministic cycles dumped up to 914 volatile keys across 25 symbols including change_pct and rel_volume, causing spurious rollover grounding failures, and closed-session cycles uploaded empty-grounding runs.",
+    "after": "Deterministic cycles cite stable platform metrics for bounded primary symbols plus ordered broker-quote fallbacks without blocking execution grounding, and closed-session cycles push snapshot and config heartbeats without empty run uploads in regressions. Unproven / research only; no economic improvement has been established.",
+    "news_to_rule": "Observed live cluster deterministic grounding mismatches on volatile change_pct rollovers and closed-session grounding failures on all five system traders motivated this fix; valuation and trading rules are unchanged.",
+    "trap_and_tradeoff": "Bounding cited_metrics to ordered and top five symbols reduces per-run metric breadth in telemetry while preserving full reviewed_investments metrics for auditability.",
+    "regression": "adapters::deterministic::tests::deterministic_cited_metrics_excludes_volatile_intraday_keys_and_bounds_multi_symbol_count"
   }
 ]

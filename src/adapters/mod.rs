@@ -426,14 +426,33 @@ impl CycleContext {
         self.invested_cap_state_with_spots(&spots)
     }
 
-    /// Selects the best primary `GroundTruthPack.snapshot_id`: prefers a pack with a
-    /// non-empty `snapshot_id` AND verified numeric data (positive `spot_price` or
-    /// non-empty `numeric_ground_truth`), falling back to any non-empty `snapshot_id`.
+    /// Selects the best primary `GroundTruthPack.snapshot_id`: prefers a verified platform
+    /// pack (non-`broker-quote-*`) with numeric data (positive `spot_price` or non-empty
+    /// `numeric_ground_truth`), then any non-`broker-quote-*` non-empty `snapshot_id`,
+    /// falling back to synthetic `broker-quote-*` packs only when no platform pack exists.
     pub fn primary_ground_truth_snapshot_id(&self) -> String {
-        if let Some(pack) = self.ground_truth.values().find(|p| {
-            !p.snapshot_id.trim().is_empty()
-                && (p.spot_fixed().is_some() || !p.numeric_ground_truth.is_empty())
-        }) {
+        let is_platform = |p: &&GroundTruthPackProto| {
+            let id = p.snapshot_id.trim();
+            !id.is_empty() && !id.starts_with("broker-quote-")
+        };
+        let has_data = |p: &&GroundTruthPackProto| {
+            p.spot_fixed().is_some() || !p.numeric_ground_truth.is_empty()
+        };
+        if let Some(pack) = self
+            .ground_truth
+            .values()
+            .find(|p| is_platform(p) && has_data(p))
+        {
+            return pack.snapshot_id.clone();
+        }
+        if let Some(pack) = self.ground_truth.values().find(is_platform) {
+            return pack.snapshot_id.clone();
+        }
+        if let Some(pack) = self
+            .ground_truth
+            .values()
+            .find(|p| !p.snapshot_id.trim().is_empty() && has_data(p))
+        {
             return pack.snapshot_id.clone();
         }
         self.ground_truth
@@ -3470,6 +3489,47 @@ Note an illustrative trailing example:
         assert!(prompt.contains("Tool budget (strict quota discipline)"));
         assert!(prompt.contains("Target <= 6 tool calls per cycle"));
         assert!(prompt.contains("target a compact total JSON response under ~1,500 tokens"));
+    }
+
+    #[test]
+    fn primary_ground_truth_snapshot_id_prefers_platform_pack_over_earlier_broker_quote() {
+        let mut ctx = sample_cycle_ctx();
+        ctx.ground_truth.clear();
+        ctx.ground_truth.insert(
+            "AA".to_string(),
+            GroundTruthPackProto {
+                snapshot_id: "broker-quote-AA-1735200000".to_string(),
+                symbol: "AA".to_string(),
+                as_of_utc: Utc::now().to_rfc3339(),
+                snapshot_sha256: String::new(),
+                spot_price: Some(DecimalValue::from_str_exact("38.50").unwrap()),
+                numeric_ground_truth: BTreeMap::from([("spot_price".to_string(), 38.50)]),
+                decision_card_json: String::new(),
+                expires_at_utc: (Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+                hydrated_options: Vec::new(),
+            },
+        );
+        // Standalone broker-only still returns the synthetic snapshot_id.
+        assert_eq!(
+            ctx.primary_ground_truth_snapshot_id(),
+            "broker-quote-AA-1735200000"
+        );
+        // Once any platform `gt_*` pack exists, it MUST take precedence over lexicographically earlier `broker-quote-*`.
+        ctx.ground_truth.insert(
+            "MSFT".to_string(),
+            GroundTruthPackProto {
+                snapshot_id: "gt_msft_abc123".to_string(),
+                symbol: "MSFT".to_string(),
+                as_of_utc: Utc::now().to_rfc3339(),
+                snapshot_sha256: "abc123".to_string(),
+                spot_price: Some(DecimalValue::from_str_exact("420.00").unwrap()),
+                numeric_ground_truth: BTreeMap::from([("spot_price".to_string(), 420.00)]),
+                decision_card_json: String::new(),
+                expires_at_utc: (Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+                hydrated_options: Vec::new(),
+            },
+        );
+        assert_eq!(ctx.primary_ground_truth_snapshot_id(), "gt_msft_abc123");
     }
 }
 
