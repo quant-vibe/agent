@@ -851,7 +851,8 @@ fn alpaca_order_to_status_snapshot(o: Order) -> Result<OrderStatusSnapshot, Brok
         "order.filled_avg_price",
         o.filled_avg_price.as_deref(),
     )?;
-    Ok(OrderStatusSnapshot {
+    let reported = o.filled_qty.as_deref().is_some_and(|v| !v.trim().is_empty());
+    OrderStatusSnapshot {
         broker_order_ref: o.id,
         client_order_id: o.client_order_id,
         symbol: canonicalize_symbol(&o.symbol),
@@ -860,7 +861,7 @@ fn alpaca_order_to_status_snapshot(o: Order) -> Result<OrderStatusSnapshot, Brok
         filled_quantity,
         filled_avg_price,
         filled_at_utc: format_opt_dt(o.filled_at),
-    })
+    }.checked(reported)
 }
 
 fn resolve_option_metadata(
@@ -1177,6 +1178,15 @@ impl Broker for AlpacaBroker {
             .await
             .map_err(map_alpaca_error)?;
         alpaca_order_to_status_snapshot(replaced)
+    }
+
+    async fn lookup_submission(
+        &self,
+        client_order_id: &str,
+    ) -> Result<(OrderStatusSnapshot, OrderSide), BrokerError> {
+        let order = self.get_order_by_client_order_id(client_order_id).await?;
+        let side = parse_alpaca_side(&order.side).ok_or_else(|| BrokerError::OrderRejected("missing order side".into()))?;
+        Ok((alpaca_order_to_status_snapshot(order)?, side))
     }
 
     async fn get_order_status(
@@ -1664,7 +1674,7 @@ impl Broker for AlpacaBroker {
             prediction_market: false,
         };
 
-        // P1-7: On POST 429/5xx or transport error, probe by_client_order_id before retrying or failing.
+        // Only an explicit rate limit allows a retry. A lookup can lag an accepted POST.
         let created: Order = match self.client.submit_order(&req).await {
             Ok(resp) => resp,
             Err(err @ AlpacaError::RateLimited { .. }) => {
@@ -1679,7 +1689,10 @@ impl Broker for AlpacaBroker {
                         .client
                         .submit_order(&req)
                         .await
-                        .map_err(map_alpaca_error)?,
+                        .map_err(|err| match err {
+                            AlpacaError::Parse(_) => BrokerError::SubmissionUnknown,
+                            other => map_alpaca_error(other),
+                        })?,
                     Err(_) => return Err(map_alpaca_error(err)),
                 }
             }
@@ -1692,14 +1705,10 @@ impl Broker for AlpacaBroker {
                 tokio::time::sleep(self.retry_backoff(0, None)).await;
                 match self.get_order_by_client_order_id(cid).await {
                     Ok(recovered) => recovered,
-                    Err(BrokerError::HttpStatus { status: 404, .. }) => self
-                        .client
-                        .submit_order(&req)
-                        .await
-                        .map_err(map_alpaca_error)?,
                     Err(_) => return Err(map_alpaca_error(AlpacaError::Http(msg))),
                 }
             }
+            Err(AlpacaError::Parse(_)) => return Err(BrokerError::SubmissionUnknown),
             Err(other) => return Err(map_alpaca_error(other)),
         };
 
@@ -1721,6 +1730,9 @@ impl Broker for AlpacaBroker {
             created
         };
 
+        let verified = alpaca_order_to_status_snapshot(final_order.clone())
+            .map_err(|_| BrokerError::SubmissionUnknown)?;
+        verified.verified_submission()?;
         let status_lower = final_order.status.trim().to_ascii_lowercase();
         let is_final_terminal = matches!(
             status_lower.as_str(),
@@ -1732,10 +1744,7 @@ impl Broker for AlpacaBroker {
                 | "suspended"
                 | "done_for_day"
         );
-        let filled_qty = parse_alpaca_decimal(
-            "order.filled_qty",
-            final_order.filled_qty.as_deref().unwrap_or(""),
-        )?;
+        let filled_qty = verified.filled_quantity;
         let client_id = if final_order.client_order_id.is_empty() {
             order.client_order_id.clone()
         } else {
@@ -1757,20 +1766,11 @@ impl Broker for AlpacaBroker {
             )));
         }
 
-        let fill_price = parse_optional_positive_decimal(
-            "order.filled_avg_price",
-            final_order.filled_avg_price.as_deref(),
-        )?
-        .ok_or_else(|| {
-            BrokerError::OrderRejected(format!(
-                "Alpaca order {} reported terminal status `{}` and filled_qty={} without positive filled_avg_price",
-                final_order.id, final_order.status, filled_qty
-            ))
-        })?;
-
+        let fill_price = verified.filled_avg_price.ok_or(BrokerError::SubmissionUnknown)?;
         let notional = filled_qty
-            .checked_mul(fill_price)?
-            .checked_mul(order.asset_type.contract_multiplier())?;
+            .checked_mul(fill_price)
+            .and_then(|amount| amount.checked_mul(order.asset_type.contract_multiplier()))
+            .map_err(|_| BrokerError::SubmissionUnknown)?;
 
         let client_fill_id = if final_order.id.trim().is_empty() {
             client_id
@@ -1929,6 +1929,30 @@ impl Broker for AlpacaBroker {
 mod tests {
     use super::*;
     use alpaca_markets::Clock;
+
+    #[test]
+    fn canceled_order_requires_explicit_cumulative_fill() {
+        let mut data = serde_json::json!({
+            "id":"order", "client_order_id":"entry", "symbol":"SPY", "status":"canceled", "qty":"3"
+        });
+        let decode = |v: &serde_json::Value| {
+            alpaca_order_to_status_snapshot(serde_json::from_value(v.clone()).unwrap())
+        };
+        assert!(decode(&data).is_err());
+        data["filled_qty"] = " ".into();
+        assert!(decode(&data).is_err());
+        data["filled_qty"] = "0".into();
+        assert!(decode(&data).unwrap().filled_quantity.is_zero());
+        data["filled_at"] = "2026-12-01T19:00:00Z".into();
+        assert!(decode(&data).is_err());
+        data["filled_qty"] = "1".into();
+        let status = decode(&data).unwrap();
+        assert_eq!(status.filled_quantity, FixedDecimal::ONE);
+        let unknown = status.verified_submission().unwrap_err();
+        assert!(!crate::approvals::is_definitive_broker_rejection(&unknown));
+        data["filled_avg_price"] = "100".into();
+        decode(&data).unwrap().verified_submission().unwrap();
+    }
 
     #[test]
     fn live_safety_four_lock_gate_covers_all_combinations() {

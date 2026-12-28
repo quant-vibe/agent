@@ -619,29 +619,32 @@ async fn e2e_options_prehydration_prompt_adapters_dexter_grounding_and_graceful_
                     }),
                 )
             }
-            "/api/v1/platform/options/NVDA/chain" => (
+            "/api/v1/platform/options/NVDA/chain" => {
+                let received = Utc::now().to_rfc3339();
+                (
                 200,
                 json!({
                     "status": "ok",
                     "symbol": "NVDA",
                     "spot_price": 148.50,
-                    "as_of_utc": as_of_c,
+                    "as_of_utc": received,
                     "pricing_source": "live_option_chain",
                     "contracts": [
                         // 0-DTE must be stripped!
-                        {"expiration": exp_0dte_c, "option_type": "CALL", "strike": 150.0, "bid": 1.10, "ask": 1.20, "mark_price": 1.15, "dte": 0.1, "is_0dte": true, "volume": 5000, "open_interest": 9000},
+                        {"quote_as_of_utc": received, "expiration": exp_0dte_c, "option_type": "CALL", "strike": 150.0, "bid": 1.10, "ask": 1.20, "mark_price": 1.15, "dte": 0.1, "is_0dte": true, "volume": 5000, "open_interest": 9000},
                         // >35 DTE must be stripped!
-                        {"expiration": exp_60d_c, "option_type": "CALL", "strike": 150.0, "bid": 11.0, "ask": 11.4, "mark_price": 11.2, "dte": 60.0, "volume": 500, "open_interest": 1000},
+                        {"quote_as_of_utc": received, "expiration": exp_60d_c, "option_type": "CALL", "strike": 150.0, "bid": 11.0, "ask": 11.4, "mark_price": 11.2, "dte": 60.0, "volume": 500, "open_interest": 1000},
                         // Wide illiquid spread (>25%) must be stripped!
-                        {"expiration": exp_14d_c, "option_type": "CALL", "strike": 152.5, "bid": 1.00, "ask": 2.00, "mark_price": 1.50, "dte": 14.0, "volume": 200, "open_interest": 400},
+                        {"quote_as_of_utc": received, "expiration": exp_14d_c, "option_type": "CALL", "strike": 152.5, "bid": 1.00, "ask": 2.00, "mark_price": 1.50, "dte": 14.0, "volume": 200, "open_interest": 400},
                         // Zero volume + zero OI illiquid contract must be stripped!
-                        {"expiration": exp_14d_c, "option_type": "PUT", "strike": 142.5, "bid": 2.40, "ask": 2.50, "mark_price": 2.45, "dte": 14.0, "volume": 0, "open_interest": 0},
+                        {"quote_as_of_utc": received, "expiration": exp_14d_c, "option_type": "PUT", "strike": 142.5, "bid": 2.40, "ask": 2.50, "mark_price": 2.45, "dte": 14.0, "volume": 0, "open_interest": 0},
                         // Valid liquid >= 1 DTE ATM/near-OTM CALL & PUT
-                        {"expiration": exp_14d_c, "option_type": "CALL", "strike": 150.0, "bid": 5.10, "ask": 5.30, "mark_price": 5.20, "dte": 14.0, "delta": 0.49, "iv": 0.54, "volume": 1200, "open_interest": 4500},
-                        {"expiration": exp_14d_c, "option_type": "PUT", "strike": 145.0, "bid": 3.80, "ask": 4.00, "mark_price": 3.90, "dte": 14.0, "delta": -0.41, "iv": 0.56, "volume": 850, "open_interest": 3200}
+                        {"quote_as_of_utc": received, "expiration": exp_14d_c, "option_type": "CALL", "strike": 150.0, "bid": 5.10, "ask": 5.30, "mark_price": 5.20, "dte": 14.0, "delta": 0.49, "iv": 0.54, "volume": 1200, "open_interest": 4500},
+                        {"quote_as_of_utc": received, "expiration": exp_14d_c, "option_type": "PUT", "strike": 145.0, "bid": 3.80, "ask": 4.00, "mark_price": 3.90, "dte": 14.0, "delta": -0.41, "iv": 0.56, "volume": 850, "open_interest": 3200}
                     ]
                 }),
-            ),
+                )
+            },
             "/api/v1/platform/options/NOOPT/chain" => (
                 404,
                 json!({"error": "no listed options for NOOPT"}),

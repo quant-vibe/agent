@@ -200,9 +200,9 @@ fn latest_plan_for_position(
         .pending_exit_plans
         .iter()
         .filter(|(_, p)| {
-            symbols_equal(&p.symbol, sym)
+            state.can_reconcile_plan(p)
+                && symbols_equal(&p.symbol, sym)
                 && p.side == entry_side
-                && !p.status.is_terminal()
                 && (p.take_profit_price.is_some() || p.stop_loss_price.is_some())
         })
         .max_by(|(_, a), (_, b)| {

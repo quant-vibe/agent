@@ -1372,7 +1372,7 @@ pub(crate) fn is_platform_unreachable(err: &QuantVibeClientError) -> bool {
     )
 }
 
-fn clamp_quote_age_secs(secs: u64) -> i64 {
+pub(crate) fn clamp_quote_age_secs(secs: u64) -> i64 {
     let max_chrono = chrono::TimeDelta::MAX.num_seconds();
     i64::try_from(secs).unwrap_or(i64::MAX).min(max_chrono)
 }
@@ -1402,7 +1402,7 @@ pub(crate) fn quote_needs_broker_refresh(
     !quote_time_is_fresh(ts_raw, now_utc, max_quote_age_secs)
 }
 
-fn quote_time_is_fresh(raw: &str, now: DateTime<Utc>, max_age_secs: i64) -> bool {
+pub(crate) fn quote_time_is_fresh(raw: &str, now: DateTime<Utc>, max_age_secs: i64) -> bool {
     let Some(limit) = chrono::Duration::try_seconds(max_age_secs) else {
         return false;
     };
@@ -1887,13 +1887,6 @@ pub(crate) async fn run_cycle_with_events(
         apply_gateway_risk_clamp(&mut risk_policy, &gw_clamp);
     }
 
-    // 2. Fetch local broker snapshot, clock, capabilities, and open orders
-    let mut pre_snapshot = broker.get_account_snapshot().await?;
-    let mut open_orders = broker.list_open_orders().await?;
-    let market_clock = broker.get_market_clock().await?;
-    let broker_caps = broker.fetch_active_capabilities().await;
-    let execution_env_wire = config.execution_env.to_wire();
-
     // 2b. Persistent runtime state (fill-sync cursor, resting-order commits, pending exit plans,
     //     streak counters). Corrupt files are atomically quarantined (`*.corrupt.<ts>`) so the
     //     agent recovers cleanly from broker truth without crash-looping or blindly selling; in
@@ -1924,6 +1917,18 @@ pub(crate) async fn run_cycle_with_events(
     }
     runtime_state.prune(Utc::now());
     let state_writable = !opts.dry_run;
+    let velocity_ledger = VelocityLedger::from_config(config);
+    if state_writable {
+        submission_recovery::recover(broker, &state_store, &mut runtime_state, &velocity_ledger)
+            .await.map_err(EngineError::Io)?;
+    }
+    // 2. Fetch local broker snapshot, clock, capabilities, and open orders
+    let mut pre_snapshot = broker.get_account_snapshot().await?;
+    let mut open_orders = broker.list_open_orders().await?;
+    let market_clock = broker.get_market_clock().await?;
+    let broker_caps = broker.fetch_active_capabilities().await;
+    let execution_env_wire = config.execution_env.to_wire();
+
     if pre_snapshot.realized_pnl.is_zero() && !runtime_state.cumulative_realized_pnl().is_zero() {
         pre_snapshot.realized_pnl = runtime_state.cumulative_realized_pnl();
     }
@@ -2462,7 +2467,6 @@ pub(crate) async fn run_cycle_with_events(
             &mut platform_unreachable,
             max_option_contract_notional,
             clamped_max_quote_age_secs,
-            Utc::now(),
         )
         .await
     } else {
@@ -2470,7 +2474,6 @@ pub(crate) async fn run_cycle_with_events(
     };
 
     let approval_queue = ApprovalQueue::from_config(config);
-    let velocity_ledger = VelocityLedger::from_config(config);
     let turbo_revoked = is_turbo_revoked(config) || state_corrupt;
 
     // 3b. Stale unfilled opening entry limit cleanup: cancel passive agent-owned opening BUY /
@@ -3106,6 +3109,7 @@ pub(crate) async fn run_cycle_with_events(
     let mut orders_pending: usize = 0;
     let mut telemetry_errors: Vec<String> = Vec::new();
     let mut submit_attempts: usize = 0;
+    let mut journal_failure = None;
 
     let mut completed_pending_refs: BTreeSet<String> = BTreeSet::new();
     let mut removed_exit_plan_keys: BTreeSet<String> = BTreeSet::new();
@@ -3121,6 +3125,19 @@ pub(crate) async fn run_cycle_with_events(
                         .1
                 });
 
+            let wa_coid = order.client_order_id.trim().to_string();
+            if wa_coid.is_empty() || !runtime_state.can_journal_order()
+                || runtime_state.pending_orders.contains_key(&wa_coid)
+                || (risk_effect != PermissionRiskEffect::RiskReducing
+                    && submission_recovery::unresolved(&runtime_state, &order.symbol, None))
+            {
+                rejected_orders.push(RejectedOrder {
+                    order: order.clone(),
+                    code: "UNRESOLVED_SUBMISSION".into(),
+                    reason: "full journal, conflicting client ID or prior submission awaiting broker confirmation".into(),
+                });
+                continue;
+            }
             // P1-2: check kill switch & Turbo revocation before writing ledger or committing intent.
             if is_kill_switch_active(config)
                 && !(config.kill_switch_allow_risk_reducing
@@ -3297,8 +3314,7 @@ pub(crate) async fn run_cycle_with_events(
             let is_opening_entry = risk_effect != PermissionRiskEffect::RiskReducing;
             let has_explicit_exit_plan =
                 order.take_profit_price.is_some() || order.stop_loss_price.is_some();
-            let wa_coid = order.client_order_id.trim().to_string();
-            let wrote_ahead_order = state_writable && !wa_coid.is_empty();
+            let wrote_ahead_order = state_writable;
             let wrote_ahead_plan = wrote_ahead_order && is_opening_entry && has_explicit_exit_plan;
             if wrote_ahead_order {
                 let (wa_commit_id, wa_nonce) = order_commit_pair.clone().unwrap_or_default();
@@ -3339,17 +3355,25 @@ pub(crate) async fn run_cycle_with_events(
                         updated_at_utc: wa_now,
                     });
                 }
-                persist_runtime_state_with_removals(
-                    &state_store,
-                    &runtime_state,
-                    &completed_pending_refs,
-                    &removed_exit_plan_keys,
-                    state_writable,
-                );
             }
+            let submission = match submission_recovery::journal_then_submit(
+                &state_store, &mut runtime_state, &completed_pending_refs, &removed_exit_plan_keys,
+                &wa_coid, ledger_persisted.then_some(&velocity_ledger),
+                broker.submit_order(order, spot),
+            ).await {
+                Ok(result) => result,
+                Err(error) => {
+                    rejected_orders.push(RejectedOrder {
+                        order: order.clone(), code: "JOURNAL_WRITE_FAILED".into(),
+                        reason: "unable to persist order, stopping submissions".into(),
+                    });
+                    journal_failure = Some(error);
+                    break;
+                }
+            };
 
             submit_attempts += 1;
-            match broker.submit_order(order, spot).await {
+            match submission {
                 Ok(OrderSubmission::Filled(mut fill)) => {
                     if wrote_ahead_order {
                         runtime_state.pending_orders.remove(&wa_coid);
@@ -3506,6 +3530,17 @@ pub(crate) async fn run_cycle_with_events(
                     ..
                 }) => {
                     orders_pending += 1;
+                    // A queue ticket is not a broker order. Preserve the durable client-only record.
+                    if status.eq_ignore_ascii_case("pending_approval")
+                        || broker_order_ref.trim().is_empty() || broker_order_ref.trim() == wa_coid
+                    {
+                        if !broker_order_ref.trim().is_empty() && broker_order_ref.trim() != wa_coid {
+                            runtime_state.pending_gateway_tickets.insert(wa_coid, broker_order_ref);
+                            persist_runtime_state_with_removals(&state_store, &runtime_state,
+                                &completed_pending_refs,&removed_exit_plan_keys,state_writable);
+                        }
+                        continue;
+                    }
                     // P1-10: persist the commit/reveal pair + AI rationale so a delayed fill on a
                     // later cycle reveals the exact intent commit, preserves the AI reasoning, and
                     // updates the loss streak once.
@@ -3692,6 +3727,14 @@ pub(crate) async fn run_cycle_with_events(
             runtime_state.merge_external_pending_orders(&disk_state, &completed_pending_refs);
         }
     }
+    if state_writable {
+        if let Err(error) = submission_recovery::recover(
+            broker, &state_store, &mut runtime_state, &velocity_ledger,
+        ).await {
+            tracing::error!(%error, "unable to persist delayed acknowledgment");
+            journal_failure.get_or_insert(error);
+        }
+    }
     let mut fresh_delayed_fills: Vec<BrokerFill> = Vec::new();
     if !opts.dry_run && (telemetry_enabled || runtime_state.has_active_pending_orders()) {
         let fill_prefix = if config.sync_all_account_fills {
@@ -3701,6 +3744,7 @@ pub(crate) async fn run_cycle_with_events(
         };
         match broker.list_recent_fills(fill_prefix).await {
             Ok(recent_fills) => {
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
                 for mut f in recent_fills {
                     if fill_ids_this_cycle.contains(&f.client_fill_id)
                         || runtime_state.is_fill_known(&f.client_fill_id)
@@ -3708,6 +3752,18 @@ pub(crate) async fn run_cycle_with_events(
                             && runtime_state.is_fill_locally_recorded(&f.client_fill_id))
                     {
                         continue;
+                    }
+                    if !runtime_state.pending_orders.contains_key(&f.broker_order_ref)
+                        && submission_recovery::unresolved(&runtime_state, &f.symbol, Some(f.side))
+                    {
+                        let lookup = broker.get_order_status(&f.broker_order_ref);
+                        let status = tokio::time::timeout_at(deadline, lookup).await;
+                        if !matches!(status, Ok(Ok(ref s)) if submission_recovery::independent_fill(
+                            &runtime_state, s, &f.broker_order_ref, &f.symbol))
+                        {
+                            tracing::warn!("deferring fill until broker order identity is known");
+                            continue;
+                        }
                     }
                     if is_generic_or_empty_fill_rationale(&f.rationale) {
                         if let Some(saved_rationale) = runtime_state.rationale_for_fill(&f) {
@@ -3881,7 +3937,7 @@ pub(crate) async fn run_cycle_with_events(
             tracing::info!(
                 run_id = %run_id,
                 session = %active_session,
-                "skipping telemetry/runs push outside tradeable market session (snapshot & config heartbeat pushed)"
+                "skipping telemetry/runs push outside tradeable market session (snapshot and config delivery tracked separately)"
             );
         } else {
             // Best-effort cross-replica ground-truth persistence strictly AFTER DLP and ONLY when
@@ -4165,6 +4221,9 @@ pub(crate) async fn run_cycle_with_events(
         crate::notify::notify_cycle_summary(config, &summary).await;
     }
 
+    if let Some(error) = journal_failure {
+        return Err(EngineError::Io(error));
+    }
     Ok(summary)
 }
 
@@ -4270,6 +4329,22 @@ fn persist_runtime_state(
     );
 }
 
+fn write_runtime_state(
+    store: &RuntimeStateStore,
+    state: &AgentRuntimeState,
+    completed_pending_refs: &BTreeSet<String>,
+    removed_exit_plan_keys: &BTreeSet<String>,
+) -> std::io::Result<()> {
+    store.update(|disk| {
+        for key in removed_exit_plan_keys {
+            disk.pending_exit_plans.remove(key);
+        }
+        let mut merged = state.clone();
+        merged.merge_external_pending_orders(disk, completed_pending_refs);
+        *disk = merged;
+    }).map(|_| ())
+}
+
 fn persist_runtime_state_with_removals(
     store: &RuntimeStateStore,
     state: &AgentRuntimeState,
@@ -4280,14 +4355,7 @@ fn persist_runtime_state_with_removals(
     if !writable {
         return;
     }
-    let res = store.update(|disk| {
-        for k in removed_exit_plan_keys {
-            disk.pending_exit_plans.remove(k);
-        }
-        let mut merged = state.clone();
-        merged.merge_external_pending_orders(disk, completed_pending_refs);
-        *disk = merged;
-    });
+    let res = write_runtime_state(store, state, completed_pending_refs, removed_exit_plan_keys);
     if let Err(err) = res {
         tracing::warn!(
             path = %store.path().display(),
@@ -4727,8 +4795,10 @@ async fn evaluate_decision_pipeline(
             .await;
     let now_utc = rt.now_override.unwrap_or_else(Utc::now);
     for chain in temp_ctx.option_chains.values() {
-        let ts = (!chain.as_of_utc.trim().is_empty()).then(|| chain.as_of_utc.clone());
         for opt in chain.all_contracts() {
+            let Some(ts) = opt.quote_as_of_utc.as_deref().filter(|ts| {
+                quote_time_is_fresh(ts, now_utc, clamped_quote_age_secs)
+            }) else { continue };
             let key = canonicalize_symbol(&opt.occ_symbol);
             let existing_has_two_sided = live_quotes.get(&key).is_some_and(|q| {
                 q.bid_price.is_some_and(|p| p.is_positive())
@@ -4756,7 +4826,7 @@ async fn evaluate_decision_pipeline(
                         bid_price,
                         ask_price,
                         last_price,
-                        timestamp_utc: ts.clone(),
+                        timestamp_utc: Some(ts.to_owned()),
                     },
                 );
             }
@@ -5281,6 +5351,9 @@ fn is_matching_resting_order(open: &OpenOrder, intent: &OrderIntent) -> bool {
 }
 
 mod order_context;
+pub(crate) mod submission_recovery;
+#[cfg(test)]
+mod recovery_tests;
 pub(crate) use order_context::decision_input;
 
 fn is_foreign_order_conflict(
@@ -8104,6 +8177,7 @@ fn parse_option_contract_from_raw(
     .filter(|&v| v >= 0.0);
 
     Some(HydratedOptionContract {
+        quote_as_of_utc: item.get("quote_as_of_utc").and_then(Value::as_str).map(str::to_owned),
         occ_symbol,
         option_type,
         strike,
@@ -8279,7 +8353,7 @@ pub fn filter_and_curate_option_chain_with_budget(
     )
 }
 
-fn filter_and_curate_option_chain_inner(
+pub(crate) fn filter_and_curate_option_chain_inner(
     raw: &Value,
     underlying: &str,
     fallback_spot: Option<f64>,
@@ -8318,7 +8392,7 @@ fn filter_and_curate_option_chain_inner(
         .unwrap_or("")
         .trim()
         .to_string();
-    if let (Some((now_utc, max_age_secs)), false) = (freshness, as_of_utc.is_empty()) {
+    if let Some((now_utc, max_age_secs)) = freshness {
         if !quote_time_is_fresh(&as_of_utc, now_utc, max_age_secs) {
             tracing::debug!(
                 symbol = %canon_underlying,
@@ -8350,6 +8424,13 @@ fn filter_and_curate_option_chain_inner(
 
     if allow_new_entries {
         for item in raw_contracts {
+            if let Some((received, max_age)) = freshness {
+                if !item.get("quote_as_of_utc").and_then(Value::as_str)
+                    .is_some_and(|ts| quote_time_is_fresh(ts, received, max_age))
+                {
+                    continue;
+                }
+            }
             let Some(contract) =
                 parse_option_contract_from_raw(item, &canon_underlying, today_et, true)
             else {
@@ -8421,7 +8502,6 @@ async fn hydrate_option_chains(
     platform_unreachable: &mut bool,
     max_contract_notional: Option<f64>,
     max_quote_age_secs: i64,
-    now_utc: DateTime<Utc>,
 ) -> BTreeMap<String, HydratedOptionChain> {
     let mut held_occ_by_underlying: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for pos in positions {
@@ -8459,8 +8539,7 @@ async fn hydrate_option_chains(
             }
         }
     }
-    let today_et = now_utc.with_timezone(&New_York).date_naive();
-    let expires_at_utc = (now_utc + chrono::Duration::minutes(15)).to_rfc3339();
+
     let mut hydrated: BTreeMap<String, HydratedOptionChain> = BTreeMap::new();
     let max_total_chains = MAX_HYDRATED_OPTION_CHAINS.max(held_occ_by_underlying.len());
 
@@ -8483,6 +8562,10 @@ async fn hydrate_option_chains(
 
         match client.get_options_chain(&sym, None).await {
             Ok(raw) => {
+                // A chain stamped while the request was in flight must be compared at receipt.
+                let now_utc = Utc::now();
+                let today_et = now_utc.with_timezone(&New_York).date_naive();
+                let expires_at_utc = (now_utc + chrono::Duration::minutes(15)).to_rfc3339();
                 if let Some(chain) = filter_and_curate_option_chain_inner(
                     &raw,
                     &sym,

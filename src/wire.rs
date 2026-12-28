@@ -910,6 +910,9 @@ pub struct TelemetryConfigSyncResponse {
 /// deterministic Dexter `<= 1.0%` numerical grounding.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct HydratedOptionContract {
+    /// Exchange quote time. Chain publication time cannot substitute for this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote_as_of_utc: Option<String>,
     pub occ_symbol: String,
     /// `"CALL"` or `"PUT"`.
     pub option_type: String,

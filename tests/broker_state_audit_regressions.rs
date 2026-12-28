@@ -393,6 +393,20 @@ async fn gateway_kill_switch_orders_quotes_fills_and_submit_guards() {
                 &json!({ "id": "gw-short-1", "client_order_id": "qv-12345678-sh", "symbol": "TSLA", "side": "sell", "order_type": "limit", "qty": "5", "filled_qty": "0", "status": "new" }),
             ),
         );
+        g.push(
+            "POST",
+            "/v1/orders",
+            LoopbackReply::json(502, &json!({ "error": "upstream" })),
+        );
+        g.push(
+            "GET",
+            "/v1/orders/by-client-id/qv-12345678-delay",
+            LoopbackReply::json(404, &json!({ "error": "unknown" })),
+        );
+        g.push("POST", "/v1/orders", LoopbackReply::json(200, &json!({
+            "id": "gw-partial", "client_order_id": "qv-12345678-partial", "symbol": "TSLA",
+            "side": "sell", "order_type": "limit", "qty": "5", "filled_qty": null, "status": "canceled"
+        })));
         // Quote batches (115 symbols -> 3 chunks of <=50)
         g.push(
             "GET",
@@ -521,6 +535,34 @@ async fn gateway_kill_switch_orders_quotes_fills_and_submit_guards() {
     assert!(short_wire.take_profit.is_some());
     assert!(short_wire.stop_loss.is_some());
 
+    short_ord.client_order_id = "qv-12345678-delay".into();
+    let error = broker
+        .submit_order(&short_ord, Some(fd("100")))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, BrokerError::HttpStatus { status: 502, .. }));
+    assert!(!quant_agent::approvals::is_definitive_broker_rejection(
+        &error
+    ));
+    {
+        let g = st.lock().unwrap();
+        assert_eq!(
+            g.count("GET", "/v1/orders/by-client-id/qv-12345678-delay"),
+            1
+        );
+        assert_eq!(g.count("POST", "/v1/orders"), 3);
+    }
+    short_ord.client_order_id = "qv-12345678-partial".into();
+    let error = broker
+        .submit_order(&short_ord, Some(fd("100")))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, BrokerError::SubmissionUnknown));
+    assert!(!quant_agent::approvals::is_definitive_broker_rejection(
+        &error
+    ));
+    assert_eq!(st.lock().unwrap().count("POST", "/v1/orders"), 4);
+
     // 115 symbols chunked into 3 batches of <=50
     let syms: Vec<String> = (0..115).map(|i| format!("S{i}")).collect();
     let quotes = broker.get_latest_quotes(&syms).await.unwrap();
@@ -632,6 +674,27 @@ async fn alpaca_replace_order_dual_type_fields_after_validation_and_ownership() 
     )
     .unwrap();
     assert!(broker.capabilities().supports_replace);
+    {
+        let mut g = st.lock().unwrap();
+        for status in [503, 429, 200] {
+            g.push("POST", "/v2/orders", LoopbackReply::json(status, &json!({})));
+        }
+        for _ in 0..3 {
+            g.push("GET", "/v2/orders:by_client_order_id", LoopbackReply::json(404, &json!({})));
+        }
+    }
+    let mut intent = sample_order_intent("BRK.B", OrderSide::Buy);
+    let err = broker.submit_order(&intent, None).await.unwrap_err();
+    assert!(matches!(err, BrokerError::HttpStatus { status: 503, .. }), "{err:?}");
+    assert_eq!(st.lock().unwrap().count("POST", "/v2/orders"), 1);
+    // Both the SDK and the adapter probe the 503. Neither may repeat the POST.
+    assert_eq!(st.lock().unwrap().count("GET", "/v2/orders:by_client_order_id"), 2);
+    intent.client_order_id = "qv-12345678-retry".into();
+    let err = broker.submit_order(&intent, None).await.unwrap_err();
+    assert!(matches!(err, BrokerError::SubmissionUnknown), "{err:?}");
+    assert!(!quant_agent::approvals::is_definitive_broker_rejection(&err));
+    assert_eq!(st.lock().unwrap().count("GET", "/v2/orders:by_client_order_id"), 3);
+    assert_eq!(st.lock().unwrap().count("POST", "/v2/orders"), 3);
 
     // Valid replace_order mapping stop_limit_price -> limit_price
     let snap = broker

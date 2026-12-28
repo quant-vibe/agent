@@ -1478,7 +1478,16 @@ fn underlying_spot_for_root(
     None
 }
 
+fn option_metadata_current(
+    contract: &HydratedOptionContract, ctx: &RiskEvalContext<'_>, max_age: u64,
+) -> bool {
+    !ctx.require_live_option_quotes || contract.quote_as_of_utc.as_deref().is_some_and(|ts| {
+        crate::engine::quote_time_is_fresh(ts, ctx.now_utc, crate::engine::clamp_quote_age_secs(max_age))
+    })
+}
+
 fn compute_underlying_net_delta_usd(
+    max_age: u64,
     order_root: &str,
     order_sym: &str,
     symbol_qty: &BTreeMap<String, FixedDecimal>,
@@ -1497,7 +1506,8 @@ fn compute_underlying_net_delta_usd(
             continue;
         }
         let delta_usd = if let Some((_, _, _, _)) = parse_occ_option_symbol_full(sym) {
-            let contract = ctx.option_contracts.get(sym).ok_or_else(|| {
+            let contract = ctx.option_contracts.get(sym)
+                .filter(|c| option_metadata_current(c, ctx, max_age)).ok_or_else(|| {
                 (
                     "MISSING_OPTION_DELTA",
                     format!("missing option contract metadata for held option {sym}"),
@@ -1603,7 +1613,8 @@ fn compute_underlying_net_delta_usd(
         let open_delta_usd = if open.asset_type == AssetType::Option
             || parse_occ_option_symbol_full(&open_sym).is_some()
         {
-            let contract = ctx.option_contracts.get(&open_sym).ok_or_else(|| {
+            let contract = ctx.option_contracts.get(&open_sym)
+                .filter(|c| option_metadata_current(c, ctx, max_age)).ok_or_else(|| {
                 (
                     "MISSING_OPTION_DELTA",
                     format!("missing option contract metadata for resting open option {open_sym}"),
@@ -1635,6 +1646,7 @@ fn compute_underlying_net_delta_usd(
 }
 
 fn check_single_underlying_delta_cap(
+    max_age: u64,
     cap: FixedDecimal,
     equity_nav: FixedDecimal,
     order: &OrderIntent,
@@ -1644,7 +1656,7 @@ fn check_single_underlying_delta_cap(
 ) -> Result<(), (&'static str, String)> {
     let order_root = symbol_underlying_root(&order.symbol);
     let existing_delta_usd =
-        compute_underlying_net_delta_usd(&order_root, &order.symbol, symbol_qty, spot_prices, ctx)?;
+        compute_underlying_net_delta_usd(max_age, &order_root, &order.symbol, symbol_qty, spot_prices, ctx)?;
     let spot = underlying_spot_for_root(&order_root, spot_prices, ctx).ok_or_else(|| {
         (
             "MISSING_UNDERLYING_SPOT",
@@ -3882,6 +3894,13 @@ pub(crate) fn evaluate_for_mandate(
             && order.asset_type == AssetType::Option
             && !is_risk_reducing
         {
+            if ctx.option_contracts.get(&order.symbol)
+                .is_some_and(|c| !option_metadata_current(c, ctx, policy.max_quote_age_seconds))
+            {
+                rejected.push(reject(order, "STALE_OPTION_METADATA",
+                    "option metadata requires a fresh contract quote timestamp"));
+                continue;
+            }
             let has_two_sided_live = live_q_opt.is_some_and(|q| {
                 q.bid_price.is_some_and(|p| p.is_positive())
                     && q.ask_price.is_some_and(|p| p.is_positive())
@@ -5682,6 +5701,7 @@ pub(crate) fn evaluate_for_mandate(
                             m
                         };
                         if let Err(e) = check_single_underlying_delta_cap(
+                            policy.max_quote_age_seconds,
                             delta_cap,
                             equity_nav,
                             &order,

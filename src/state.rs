@@ -945,6 +945,9 @@ pub struct AgentRuntimeState {
     pub locally_recorded_fill_ids: Vec<String>,
     #[serde(default)]
     pub pending_orders: BTreeMap<String, PendingOrderRecord>,
+    /// Gateway queue tickets are never used as broker order references.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending_gateway_tickets: BTreeMap<String, String>,
     /// Durable post-fill exit plans keyed by `entry_order_id`.
     #[serde(default)]
     pub pending_exit_plans: BTreeMap<String, PendingExitPlan>,
@@ -1068,6 +1071,16 @@ impl AgentRuntimeState {
         }
     }
 
+    /// An order acknowledgment alone cannot authorize an exit against existing shares.
+    /// Standalone plans for settled holdings may outlive their completed order record.
+    pub(crate) fn can_reconcile_plan(&self, plan: &PendingExitPlan) -> bool {
+        if plan.entry_order_id.trim().is_empty() || plan.status.is_terminal() {
+            return false;
+        }
+        plan.status != PendingExitPlanStatus::AwaitingEntryFill
+            || self.pending_orders.get(&plan.entry_order_id).is_none_or(|r| r.completed)
+    }
+
     pub fn record_pending_exit_plan(&mut self, plan: PendingExitPlan) {
         let oid = plan.entry_order_id.trim().to_string();
         let cid = plan.client_order_id.trim().to_string();
@@ -1083,17 +1096,16 @@ impl AgentRuntimeState {
             self.pending_exit_plans.remove(&cid);
         }
         self.pending_exit_plans.insert(key, plan);
+        self.prune_terminal_plans();
+    }
+
+    fn prune_terminal_plans(&mut self) {
         while self.pending_exit_plans.len() > MAX_PENDING_ORDER_RECORDS {
             let oldest = self
                 .pending_exit_plans
                 .iter()
                 .filter(|(_, p)| p.status.is_terminal())
                 .min_by(|a, b| cmp_rfc3339_opt(&a.1.created_at_utc, &b.1.created_at_utc))
-                .or_else(|| {
-                    self.pending_exit_plans
-                        .iter()
-                        .min_by(|a, b| cmp_rfc3339_opt(&a.1.created_at_utc, &b.1.created_at_utc))
-                })
                 .map(|(k, _)| k.clone());
             match oldest {
                 Some(k) => {
@@ -1208,6 +1220,11 @@ impl AgentRuntimeState {
             }
             self.record_pending_order(key, rec.clone());
         }
+        for (cid, ticket) in &disk.pending_gateway_tickets {
+            if self.pending_orders.contains_key(cid) {
+                self.pending_gateway_tickets.entry(cid.clone()).or_insert_with(||ticket.clone());
+            }
+        }
         push_bounded_unique(&mut self.synced_fill_ids, &disk.synced_fill_ids);
         push_bounded_unique(&mut self.unverifiable_fill_ids, &disk.unverifiable_fill_ids);
         push_bounded_unique(
@@ -1277,10 +1294,34 @@ impl AgentRuntimeState {
         }
     }
 
+    /// Enforce both limits under the writer lock, including cross-process merges.
+    /// Reject the whole transaction if it would discard active recovery data.
+    fn check_capacity(&mut self) -> std::io::Result<()> {
+        self.prune_terminal_plans();
+        if self.pending_orders.len() > MAX_PENDING_ORDER_RECORDS
+            || self.pending_exit_plans.len() > MAX_PENDING_ORDER_RECORDS
+        {
+            return Err(std::io::Error::other("pending journal has no free slot"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn can_journal_order(&self) -> bool {
+        self.pending_orders.len() < MAX_PENDING_ORDER_RECORDS
+            || self.pending_orders.values().any(|r| r.completed)
+    }
+
     pub fn record_pending_order(&mut self, broker_order_ref: &str, record: PendingOrderRecord) {
         let key = broker_order_ref.trim();
         if key.is_empty() {
             return;
+        }
+        if !record.client_order_id.is_empty() && record.client_order_id != key {
+            let cid = &record.client_order_id;
+            if self.pending_orders.get(cid).is_some_and(|r| r.client_order_id == *cid) {
+                self.pending_orders.remove(cid);
+                self.pending_gateway_tickets.remove(cid);
+            }
         }
         self.pending_orders.insert(key.to_string(), record);
         while self.pending_orders.len() > MAX_PENDING_ORDER_RECORDS {
@@ -1289,15 +1330,11 @@ impl AgentRuntimeState {
                 .iter()
                 .filter(|(_, r)| r.completed)
                 .min_by(|a, b| cmp_rfc3339_opt(&a.1.created_at_utc, &b.1.created_at_utc))
-                .or_else(|| {
-                    self.pending_orders
-                        .iter()
-                        .min_by(|a, b| cmp_rfc3339_opt(&a.1.created_at_utc, &b.1.created_at_utc))
-                })
                 .map(|(k, _)| k.clone());
             match oldest {
                 Some(k) => {
                     self.pending_orders.remove(&k);
+                    self.pending_gateway_tickets.remove(&k);
                 }
                 None => break,
             }
@@ -1678,6 +1715,7 @@ impl RuntimeStateStore {
     pub fn save(&self, state: &AgentRuntimeState) -> std::io::Result<()> {
         let _guard = acquire_exclusive_lock(&self.path, STATE_LOCK_TIMEOUT)?;
         let mut copy = state.clone();
+        copy.check_capacity()?;
         copy.sanitize_for_persistence();
         copy.updated_at_utc = Utc::now().to_rfc3339();
         atomic_write_json_0600(&self.path, &copy)
@@ -1693,6 +1731,7 @@ impl RuntimeStateStore {
         let _guard = acquire_exclusive_lock(&self.path, STATE_LOCK_TIMEOUT)?;
         let mut state: AgentRuntimeState = read_json_or_default(&self.path)?;
         mutate(&mut state);
+        state.check_capacity()?;
         state.sanitize_for_persistence();
         state.updated_at_utc = Utc::now().to_rfc3339();
         atomic_write_json_0600(&self.path, &state)?;

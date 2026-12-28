@@ -1379,6 +1379,16 @@ async fn p1_4_p1_5_approve_rechecks_real_side_sector_velocity_locks_and_shared_l
     ));
     assert_eq!(alpaca.order_posts().len(), 1);
 
+    let cid = &buy_rec.order.client_order_id;
+    assert_eq!(cid, &quant_agent::engine::compute_agent_client_order_id(
+        "ag-appr-real", &buy_rec.intent_id, 0, &buy_rec.order,
+    ));
+    let posted: Value = serde_json::from_str(&alpaca.order_posts()[0].body).unwrap();
+    assert_eq!(posted["client_order_id"].as_str(), Some(cid.as_str()));
+    let saved = RuntimeStateStore::from_config(&cfg).load().unwrap();
+    assert!(!saved.pending_orders.contains_key(cid));
+    assert!(saved.pending_orders.values().any(|r| r.client_order_id == *cid));
+
     // 4. Shared velocity ledger path: the approved $625 fill MUST now be visible to the engine's
     //    rolling 24h velocity budget ($650 cap -> another $625 BUY breaches and escalates/denies)!
     cfg.permission_policy = Some(PermissionPolicyConfig {
