@@ -404,7 +404,7 @@ Pick **one** of these two ways to set permissions cleanly:
          restart: unless-stopped
 
        quantvibe-trade-gateway:
-         image: ${TRADE_GATEWAY_IMAGE:-docker.io/quantvibe/quantvibe-trade-gateway:sha-6d1c624@sha256:83e0e411dfa08dc25774c666d60e65f3c42e9e9e70405941975a8243d36987c9}
+         image: ${TRADE_GATEWAY_IMAGE:-docker.io/quantvibe/quantvibe-trade-gateway:sha-cdd35e6@sha256:e4e0b5a30db1acf86c4f541530faf88b615f2f665e1c89f0ddf1215db7ea19e7}
          container_name: quantvibe-trade-gateway
          user: "1000:1000"
          command: ["serve", "--allow-non-loopback"]
