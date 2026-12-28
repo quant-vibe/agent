@@ -4,6 +4,14 @@ on:
   push:
     branches: ["main"]
     tags: ["v*"]
+    # A distribution-only merge must not republish the trader from main.
+    paths-ignore:
+      - "README.md"
+      - "docs/synology-nas-setup.md"
+      - "docker-compose*.yml"
+      - ".env.example"
+      - "scripts/check-compose.sh"
+      - ".github/workflows/publish-image.yml"
   pull_request:
     branches: ["main"]
   workflow_dispatch:
@@ -28,6 +36,9 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Check the published Compose configurations
+        run: bash scripts/check-compose.sh
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
