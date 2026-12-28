@@ -142,9 +142,34 @@ CONTROLLED_MCP_TOKEN="$(openssl rand -hex 24)" \
 
 > **Synology DSM UI & Socketless `agent-swarm` + ACP OAuth Guide:** For the complete step-by-step walkthrough — including **Synology DSM Container Manager UI (clickable GUI)**, **Docker Compose via SSH**, **ACP CLI OAuth session transfer & rotation** (no paid LLM API key needed), Synology `uid=1000:1000` / ACL troubleshooting, and the **ZERO `/var/run/docker.sock` guarantee** (`agent-swarmd` in `local_process` / `os_sandbox` tier) — see **[`docs/synology-nas-setup.md`](docs/synology-nas-setup.md)** and the ready-to-use Compose overlay **[`docker-compose.swarm-acp.yml`](docker-compose.swarm-acp.yml)** (+ [`agent-swarm.config.example.json`](agent-swarm.config.example.json)).
 
-Follow these 6 steps to run the complete, zero-custody QuantVibe trading suite (`quant-agent` + `quantvibe-trade-gateway` + optional socketless `agent-swarm` AI sidecar) on any Linux server or NAS (Synology, TrueNAS, Unraid, Raspberry Pi/ARM64, or x86_64 host). Both `docker.io/quantvibe/quant-agent:latest` and `docker.io/quantvibe/quantvibe-trade-gateway:latest` are public multi-arch (`linux/amd64` + `linux/arm64`) images. **No container ever mounts `/var/run/docker.sock`.**
+Follow these 6 steps to run the complete, zero-custody QuantVibe trading suite (`quant-agent` + `quantvibe-trade-gateway` + optional socketless `agent-swarm` AI sidecar) on any Linux server or NAS (Synology, TrueNAS, Unraid, Raspberry Pi/ARM64, or x86_64 host). Both `docker.io/quantvibe/quant-agent:sha-41b2502` and `docker.io/quantvibe/quantvibe-trade-gateway:sha-74cbb64` are public multi-arch (`linux/amd64` + `linux/arm64`) images. **No container ever mounts `/var/run/docker.sock`.**
 
 **Prerequisites on your NAS:** Docker Engine, Docker Compose v2 (`docker compose`), `openssl`, and `git`.
+
+#### Upgrade an existing installation
+
+Both Compose files pin the paper agent and gateway by digest. Preserve your
+project name, volumes, vault key, overlays and approved `QUANT_AGENT_IMAGE`
+on live installations. Check for an old `TRADE_GATEWAY_IMAGE` override in
+`.env`. Keep the shared `TRADE_GATEWAY_TOKEN` there and broker keys only in
+the gateway vault or `.env.gateway`. Do not rerun the new-install secret generator.
+
+Before the first upgrade to persistent daily counts, reconcile today's orders
+and active exits. Orders sent by older versions are absent from the counter.
+If necessary, wait for a new New York trading date before resuming entries.
+Use the same Compose files as your original installation. For example, to
+update only the gateway in a two-container installation, run
+
+```bash
+docker compose -f docker-compose.byoa.yml config --images
+docker compose -f docker-compose.byoa.yml pull quantvibe-trade-gateway
+docker compose -f docker-compose.byoa.yml up -d --no-deps --no-build quantvibe-trade-gateway
+docker compose -f docker-compose.byoa.yml ps
+```
+
+Check `/healthz` for liveness and `/readyz` for broker availability on the
+gateway's bound host and port. A 503 requires attention before trading.
+Never remove the state volumes during an upgrade.
 
 ### Step 1 — Get Your QuantVibe Platform API Key (`qv_agent_*`)
 
@@ -349,7 +374,7 @@ cp .env.example .env
 
 ## Embedded Local Web UI & Zero-Custody Container Isolation
 
-`quant-agent` ships as a zero-shell pure-Rust **Distroless** multi-arch (`linux/amd64` + `linux/arm64`) image (`docker.io/quantvibe/quant-agent:latest`) with an embedded localhost-only Web UI (`http://127.0.0.1:8787`):
+`quant-agent` ships as a zero-shell pure-Rust **Distroless** multi-arch (`linux/amd64` + `linux/arm64`) image (`docker.io/quantvibe/quant-agent:sha-41b2502`) with an embedded localhost-only Web UI (`http://127.0.0.1:8787`):
 
 - **Self-Contained 2-Container Docker Compose (`docker-compose.yml` / `docker-compose.byoa.yml`):**
   - **`quant-agent` (Control UI `http://127.0.0.1:8787`):** Holds ONLY your optional `QUANTVIBE_API_KEY`, `TRADE_GATEWAY_TOKEN`, optional `QUANTVIBE_SWARM_TOKEN`, and optional `AGENT_AI_API_KEY` (**only** needed for `openai_compatible` BYOK or `agent-codex` — **not** needed for `$0` `deterministic` or an OAuth-authenticated `agent-acp` sidecar) in a write-only `0600` local vault. **Broker API keys (`ALPACA_*`, Robinhood, IBKR) are strictly rejected and never stored in `quant-agent`!** Defaults to `$0` `deterministic` mode with `interval_seconds: 900`, mandatory broker-native GTC brackets (`require_bracket_on_entry: true`), automatic post-fill exits (`auto_place_exit_orders: true`), and 30-day IRS wash-sale protection (`wash_sale_policy: "block"`).
@@ -657,7 +682,7 @@ When `--config` is omitted, `quant-agent` resolves configuration in this exact o
 
 ## Docker, Distroless Runtime & gVisor (`runsc`) Deployment
 
-- `quant-agent` and `quantvibe-trade-gateway` run as zero-shell pure-Rust **Distroless** multi-arch (`linux/amd64`, `linux/arm64`) containers (`docker.io/quantvibe/quant-agent:latest`, `docker.io/quantvibe/quantvibe-trade-gateway:latest`, `USER 1000:1000`, `read_only: true`, `cap_drop: [ALL]`).
+- `quant-agent` and `quantvibe-trade-gateway` run as zero-shell pure-Rust **Distroless** multi-arch (`linux/amd64`, `linux/arm64`) containers (`docker.io/quantvibe/quant-agent:sha-41b2502`, `docker.io/quantvibe/quantvibe-trade-gateway:sha-74cbb64`, `USER 1000:1000`, `read_only: true`, `cap_drop: [ALL]`).
 - Broker credentials live exclusively in `quantvibe-trade-gateway` (`http://127.0.0.1:8788`), while `quant-agent` (`http://127.0.0.1:8787`) holds ONLY optional `QUANTVIBE_API_KEY`, `TRADE_GATEWAY_TOKEN`, optional `QUANTVIBE_SWARM_TOKEN`, and optional `AGENT_AI_API_KEY` (only needed for `openai_compatible` or `agent-codex`, **not** for `$0` `deterministic` or OAuth-backed `agent-acp`).
 - For advanced 3-container clusters with a dedicated `agent-acp` (authenticated via mounted/secret-staged OAuth session JSON — no API key needed) or `agent-codex` (`OPENAI_API_KEY`) Protobuf sidecar on `agent-llm-net`, set `QUANTVIBE_STRICT_SWARM_ONLY=1` and point `QUANTVIBE_SWARM_ENDPOINT` at your internal sidecar.
 

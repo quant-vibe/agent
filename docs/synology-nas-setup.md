@@ -119,6 +119,8 @@ sudo chmod 0700 "${STACK_DIR}/acp-auth"
 > - `agent-swarm.config.example.json`
 > - `.env.example`
 
+For existing installations, [upgrade the gateway separately](../README.md#upgrade-an-existing-installation) and keep your existing secrets and approved trader digest.
+
 ### Step 1.2 — Generate Secrets, `.env`, `.env.gateway` & `agent_config.txtpb`
 
 Edit ONLY the first 5 variables below:
@@ -139,7 +141,7 @@ ADAPTER="agent_acp"                            # deterministic | openai_compatib
 TEMPLATE_SLUG="system-long-term-player"        # system-long-term-player | system-short-term-alpha | system-value-core-quant | system-tactical-core
 
 # Only needed when ADAPTER="agent_acp" (see Section 4 to build/tag your local ACP sidecar image):
-AGENT_ACP_IMAGE="local/agent-swarm-acp:latest"
+AGENT_ACP_IMAGE="local/agent-swarm-acp:operator"
 
 # 2. Write non-secret agent_config.txtpb (chmod 0444; NEVER put API keys in this file)
 cat > agent_config.txtpb <<EOF
@@ -304,7 +306,7 @@ Prepare these files locally on your laptop/desktop (using any plain-text editor)
    QUANTVIBE_SWARM_TOKEN=REPLACE_WITH_48_HEX_CHAR_RANDOM_TOKEN_2
    QUANTVIBE_SWARM_ISOLATION_POLICY=shared_sandbox
    QUANTVIBE_STRICT_SWARM_ONLY=1
-   AGENT_ACP_IMAGE=local/agent-swarm-acp:latest
+   AGENT_ACP_IMAGE=local/agent-swarm-acp:operator
    QUANTVIBE_UI_BIND_HOST=192.168.1.50
    QUANTVIBE_UI_ALLOWED_HOST=192.168.1.50
    QUANTVIBE_GATEWAY_BIND_HOST=192.168.1.50
@@ -353,7 +355,7 @@ Pick **one** of these two ways to set permissions cleanly:
      ```yaml
      services:
        quant-agent:
-         image: docker.io/quantvibe/quant-agent:latest
+         image: ${QUANT_AGENT_IMAGE:-docker.io/quantvibe/quant-agent:sha-41b2502@sha256:cf962a4d4e2026ef5c02e8241bfaeb7b8b0ed179b267b17e81aecc03a2959fe4}
          container_name: quant-agent
          user: "1000:1000"
          depends_on:
@@ -402,7 +404,7 @@ Pick **one** of these two ways to set permissions cleanly:
          restart: unless-stopped
 
        quantvibe-trade-gateway:
-         image: docker.io/quantvibe/quantvibe-trade-gateway:latest
+         image: ${TRADE_GATEWAY_IMAGE:-docker.io/quantvibe/quantvibe-trade-gateway:sha-74cbb64@sha256:a67eaf0ae78bbab3fcdb4cdab4a179710f45ada3f6af0ce5980c30228409339b}
          container_name: quantvibe-trade-gateway
          user: "1000:1000"
          command: ["serve", "--allow-non-loopback"]
@@ -436,7 +438,7 @@ Pick **one** of these two ways to set permissions cleanly:
          restart: unless-stopped
 
        agent-acp:
-         image: ${AGENT_ACP_IMAGE:-docker.io/omnisolo/agent-swarmd:latest}
+         image: ${AGENT_ACP_IMAGE:?Set AGENT_ACP_IMAGE to the prepared operator image}
          container_name: agent-acp
          user: "1000:1000"
          command:
@@ -559,7 +561,7 @@ USER 1000:1000
 ENTRYPOINT ["/usr/local/bin/agent-swarmd"]
 ```
 
-Build and load the image onto your NAS (either directly on the NAS, via your private registry, or `docker save local/agent-swarm-acp:latest | ssh user@<NAS_LAN_IP> 'docker load'`, or **Container Manager -> Image -> Add -> Add from file** in the Synology UI).
+Build and load the image onto your NAS (either directly on the NAS, via your private registry, or `docker save local/agent-swarm-acp:operator | ssh user@<NAS_LAN_IP> 'docker load'`, or **Container Manager -> Image -> Add -> Add from file** in the Synology UI).
 
 ### Step 4.3 — Transfer ONLY the OAuth Session JSON to Your NAS
 
