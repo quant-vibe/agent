@@ -26,7 +26,7 @@
 
 services:
   quant-agent:
-    image: ${QUANT_AGENT_IMAGE:-docker.io/quantvibe/quant-agent:sha-41b2502@sha256:cf962a4d4e2026ef5c02e8241bfaeb7b8b0ed179b267b17e81aecc03a2959fe4}
+    image: ${QUANT_AGENT_IMAGE:-docker.io/quantvibe/quant-agent:sha-faf13da@sha256:9a4494a2cac7f256db633d488e38ddc4a77553a6b78369c0f453097167682bc5}
     container_name: quant-agent
     user: "1000:1000"
     # STRICT BROKER ISOLATION: Broker API keys (`ALPACA_*`, Robinhood, IBKR) are NEVER passed to quant-agent!
