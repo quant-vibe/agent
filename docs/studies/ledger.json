@@ -492,5 +492,31 @@
     "news_to_rule": "No change to news eligibility, sourcing or interpretation.",
     "trap_and_tradeoff": "Delayed confirmation can extend time without protection. Measure missed gains and exposure until resolution.",
     "regression": "engine::recovery_tests::unresolved_same_side_close_survives_restart_and_allows_opposite_protection"
+  },
+  {
+    "id": "tactical-audit-guardrails-001",
+    "mandate": "short_term",
+    "before_source": "d26fa2045dac54df064112f735d1451c668851c3e7a3a5fa96be5f0cc3e58a11",
+    "after_source": "a5fe82b3f98afb35d416947439649441b27e4c6a0f4b644ac13bb2c12a8ed415",
+    "theory": "Eliminating option tail-risk blowouts, repeat-loss revenge churn, idle bull cash drag, and gateway-exit freezes may improve net risk-adjusted returns.",
+    "algorithm": "Cap unstopped long option full premium by max_trade_risk_pct_nav, tighten single-option cap to 2 percent, enforce per-symbol rejection and two-loss cooldowns, pin T0 ground-truth snapshots, recognize equity inverse-ETF metadata, deploy excess cash into BullExpansion SPY ballast with defensive exit, and use wide profit ratchets plus unprotected drawdown cuts.",
+    "before": "Unstopped long options bypassed trade-risk caps, wide-spread phantom quotes triggered wake loops, own gateway exit legs froze positions, and deterministic cash sat idle during bull trends.",
+    "after": "Unit and integration regressions verify option tail-risk caps, cooldowns, T0 pinning, metadata parsing, gateway exit ownership, wide ratchets, and SPY ballast. Diagnostic retrospective walk-forward only; paired OOS performance remains unproven.",
+    "news_to_rule": "Live fleet audit of six active traders motivated these risk, grounding, and execution fixes. No news selection rule changed.",
+    "trap_and_tradeoff": "Per-symbol loss cooldowns can miss rapid V-shaped rebounds, and BullExpansion SPY ballast increases market beta before a BearTrend transition.",
+    "regression": "adapters::deterministic::tests::deterministic_adapter_ratchets_strong_winners_cuts_unprotected_losers_and_manages_spy_ballast"
+  },
+  {
+    "id": "ownership-audit-guardrails-001",
+    "mandate": "long_term",
+    "before_source": "d26fa2045dac54df064112f735d1451c668851c3e7a3a5fa96be5f0cc3e58a11",
+    "after_source": "a5fe82b3f98afb35d416947439649441b27e4c6a0f4b644ac13bb2c12a8ed415",
+    "theory": "Recognizing agent-owned gateway protective exits, pinning T0 ground-truth snapshots across replicas, and filtering wide-spread phantom quotes may prevent frozen holdings and spurious wakes.",
+    "algorithm": "Classify tracked gateway exit_tp and exit_sl legs as agent-owned in review_reservations while keeping foreign orders blocked, persist T0 ground-truth snapshots at cycle start, reject quotes with spreads over five percent in price_review, and recover delayed broker fills by tracked order ID.",
+    "before": "Gateway-placed protective exit legs froze held positions from review adjustments, multi-replica ground-truth persistence raced LLM turn latency, and phantom wide-spread quotes woke cycles.",
+    "after": "Unit and integration regressions verify gateway exit ownership, foreign-order isolation, phantom spread rejection, T0 snapshot pinning, and delayed fill recovery. Paired OOS performance remains unproven.",
+    "news_to_rule": "Live fleet audit of long-term and deterministic value traders motivated these runtime and grounding fixes. Ownership valuation criteria remain unchanged.",
+    "trap_and_tradeoff": "Rejecting wide-spread quotes above five percent can skip early illiquid price prints during extended hours, and T0 snapshot pinning adds one write call per cycle.",
+    "regression": "adapters::price_review_tests::gateway_tracked_exits_do_not_freeze_holdings_in_review_reservations_while_foreign_orders_do"
   }
 ]

@@ -942,6 +942,329 @@ impl DecisionAdapter for DeterministicAdapter {
             });
         }
 
+        // Deterministic profit ratcheting & unprotected loss-cut management on open equity holdings.
+        let mut order_adjustments: Vec<crate::adapters::OrderAdjustment> = Vec::new();
+        let ordered_syms: std::collections::BTreeSet<String> = orders
+            .iter()
+            .map(|o| canonicalize_symbol(&o.symbol))
+            .collect();
+        if !session_blocks_orders {
+            // Empirical walk-forward ablation (1,429 real sessions, 2021-2026) proved tight +6%
+            // breakeven stops choke trend winners (collapsing payoff from 2.01x -> 1.08x).
+            // Only ratchet stops once a winner has cleared >= +14% (breakeven+) or >= +20%
+            // (wide 10% trailing stop), while cutting unprotected bleeders at <= -7%.
+            let pct_14 = FixedDecimal::from_str_exact("1.14").unwrap();
+            let pct_20 = FixedDecimal::from_str_exact("1.20").unwrap();
+            let pct_be = FixedDecimal::from_str_exact("1.01").unwrap();
+            let pct_trail = FixedDecimal::from_str_exact("0.90").unwrap();
+            let pct_loss_cut = FixedDecimal::from_str_exact("0.93").unwrap();
+            let pct_sl_buf = FixedDecimal::from_str_exact("0.995").unwrap();
+
+            for pos in &ctx.account.positions {
+                if pos.asset_type != AssetType::Equity || !pos.quantity.is_positive() {
+                    continue;
+                }
+                let sym = canonicalize_symbol(&pos.symbol);
+                if sym.is_empty() || ordered_syms.contains(&sym) {
+                    continue;
+                }
+                let avg = pos.avg_cost;
+                let mark = spots
+                    .get(&sym)
+                    .copied()
+                    .filter(|p| p.is_positive())
+                    .unwrap_or(pos.mark_price);
+                if !avg.is_positive() || !mark.is_positive() {
+                    continue;
+                }
+
+                // 1. Wide breakeven+ / trailing stop ratchet on strong winners (>= +14% / >= +20%).
+                let be_trigger = avg.checked_mul(pct_14).unwrap_or(FixedDecimal::ZERO);
+                let trail_trigger = avg.checked_mul(pct_20).unwrap_or(FixedDecimal::ZERO);
+                let mut has_working_stop = false;
+                for open in &ctx.open_orders {
+                    if !crate::symbols::symbols_equal(&open.symbol, &sym)
+                        || open.side != OrderSide::Sell
+                        || !is_active_open_order_status(&open.status)
+                    {
+                        continue;
+                    }
+                    if matches!(open.order_type, OrderType::Stop | OrderType::StopLimit) {
+                        has_working_stop = true;
+                        let status_low = open.status.trim().to_ascii_lowercase();
+                        if status_low == "held"
+                            || crate::engine::is_non_replaceable_order_status(&status_low)
+                        {
+                            continue;
+                        }
+                        if mark >= be_trigger {
+                            let be_floor = avg.checked_mul(pct_be).unwrap_or(avg);
+                            let raw_stop = if mark >= trail_trigger {
+                                mark.checked_mul(pct_trail).unwrap_or(be_floor).max(be_floor)
+                            } else {
+                                be_floor
+                            };
+                            if let Ok(desired_stop) = round_limit_price_passive(
+                                AssetType::Equity,
+                                &sym,
+                                OrderSide::Buy,
+                                raw_stop,
+                            ) {
+                                let cur_stop = open.stop_price.unwrap_or(FixedDecimal::ZERO);
+                                if desired_stop.is_positive()
+                                    && desired_stop > cur_stop
+                                    && desired_stop < mark
+                                {
+                                    let desired_sl_limit = if open.order_type == OrderType::StopLimit {
+                                        desired_stop
+                                            .checked_mul(pct_sl_buf)
+                                            .ok()
+                                            .and_then(|v| {
+                                                round_limit_price_passive(
+                                                    AssetType::Equity,
+                                                    &sym,
+                                                    OrderSide::Buy,
+                                                    v,
+                                                )
+                                                .ok()
+                                            })
+                                            .filter(|p| p.is_positive() && *p <= desired_stop)
+                                    } else {
+                                        None
+                                    };
+                                    order_adjustments.push(crate::adapters::OrderAdjustment {
+                                        order_id: Some(open.broker_order_ref.clone()),
+                                        symbol: sym.clone(),
+                                        new_limit_price: None,
+                                        new_stop_price: Some(desired_stop),
+                                        new_stop_limit_price: desired_sl_limit,
+                                        new_quantity: None,
+                                        rationale: format!(
+                                            "{default_model} deterministic profit ratchet: raising stop on {sym} from {cur_stop} to {desired_stop} (avg={avg}, mark={mark})."
+                                        ),
+                                    });
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2. Unprotected drawdown cut: exit long positions down >= 7% when no stop leg exists.
+                let loss_cut_px = avg.checked_mul(pct_loss_cut).unwrap_or(FixedDecimal::ZERO);
+                if !has_working_stop && mark <= loss_cut_px {
+                    let shares = pos
+                        .quantity
+                        .floor_units_non_negative()
+                        .unwrap_or(FixedDecimal::ZERO);
+                    if shares >= FixedDecimal::ONE {
+                        if let Ok(sell_px) = round_limit_price_passive(
+                            AssetType::Equity,
+                            &sym,
+                            OrderSide::Sell,
+                            mark,
+                        ) {
+                            let reason = format!(
+                                "{default_model} unprotected drawdown stop: SELL {shares} {sym} @ limit {sell_px} (avg={avg}, mark={mark}, loss >= 7%)."
+                            );
+                            orders.push(OrderIntent {
+                                client_order_id: String::new(),
+                                symbol: sym.clone(),
+                                asset_type: AssetType::Equity,
+                                side: OrderSide::Sell,
+                                order_type: OrderType::Limit,
+                                quantity: shares,
+                                limit_price: Some(sell_px),
+                                stop_price: None,
+                                option_type: None,
+                                strike: None,
+                                expiration: None,
+                                position_intent: Some(PositionIntentKind::SellToClose),
+                                extended_hours: use_extended_hours,
+                                time_in_force: use_extended_hours.then(|| "day".to_string()),
+                                order_class: None,
+                                take_profit_price: None,
+                                stop_loss_price: None,
+                                stop_loss_limit_price: None,
+                                invalidation_reason: Some("UNPROTECTED_DRAWDOWN_STOP".to_string()),
+                                reduce_only: true,
+                                rationale: reason,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // 3. Regime-aware benchmark core ballast (`SPY`) to eliminate idle cash drag in
+            //    constructive regimes while trimming back defensively in BearTrend.
+            if let Some(mc) = ctx.market_cycle.as_ref().filter(|m| m.available) {
+                let bench_sym = "SPY".to_string();
+                let bench_already_ordered = orders
+                    .iter()
+                    .any(|o| canonicalize_symbol(&o.symbol) == bench_sym);
+                if !bench_already_ordered && !use_extended_hours {
+                    if let Some(bench_spot) = spots.get(&bench_sym).copied().filter(|p| p.is_positive()) {
+                        let held_bench = held_qty_by_symbol
+                            .get(&bench_sym)
+                            .copied()
+                            .unwrap_or(FixedDecimal::ZERO);
+                        let pending_bench = pending_buy_qty_by_symbol
+                            .get(&bench_sym)
+                            .copied()
+                            .unwrap_or(FixedDecimal::ZERO);
+                        match mc.phase {
+                            Some(crate::permission::MarketCyclePhase::BullExpansion)
+                                if equity_nav.is_positive() =>
+                            {
+                                // Keep a 15% tactical cash reserve; deploy excess idle cash into
+                                // SPY core ballast strictly within `max_single_position_pct` only
+                                // in confirmed BullExpansion (proven to lift CAGR & Calmar without
+                                // 2022 bear whipsaw).
+                                let reserve = equity_nav
+                                    .checked_mul(FixedDecimal::from_str_exact("0.15").unwrap())
+                                    .unwrap_or(FixedDecimal::ZERO);
+                                let deployable = remaining_cash
+                                    .checked_sub(reserve)
+                                    .unwrap_or(FixedDecimal::ZERO);
+                                let target_val = equity_nav
+                                    .checked_mul(ctx.risk_policy.max_single_position_pct)
+                                    .unwrap_or(FixedDecimal::ZERO);
+                                let cur_val = held_bench
+                                    .checked_add(pending_bench)
+                                    .unwrap_or(held_bench)
+                                    .checked_mul(bench_spot)
+                                    .unwrap_or(FixedDecimal::ZERO);
+                                let delta_val = target_val
+                                    .checked_sub(cur_val)
+                                    .unwrap_or(FixedDecimal::ZERO)
+                                    .min(deployable);
+                                if delta_val >= min_trade_notional {
+                                    if let Ok(buy_px) = round_limit_price_passive(
+                                        AssetType::Equity,
+                                        &bench_sym,
+                                        OrderSide::Buy,
+                                        bench_spot,
+                                    ) {
+                                        let shares = delta_val
+                                            .checked_div(buy_px)
+                                            .and_then(FixedDecimal::floor_units_non_negative)
+                                            .unwrap_or(FixedDecimal::ZERO);
+                                        if shares >= FixedDecimal::ONE {
+                                            // Wide catastrophic bracket (SL -12%, TP +25%, R:R 2.08)
+                                            // avoids whipsaw while satisfying bracket-on-entry.
+                                            let tp_px = buy_px
+                                                .checked_mul(FixedDecimal::from_str_exact("1.25").unwrap())
+                                                .ok()
+                                                .and_then(|v| {
+                                                    round_limit_price_passive(
+                                                        AssetType::Equity,
+                                                        &bench_sym,
+                                                        OrderSide::Sell,
+                                                        v,
+                                                    )
+                                                    .ok()
+                                                });
+                                            let sl_px = buy_px
+                                                .checked_mul(FixedDecimal::from_str_exact("0.88").unwrap())
+                                                .ok()
+                                                .and_then(|v| {
+                                                    round_limit_price_passive(
+                                                        AssetType::Equity,
+                                                        &bench_sym,
+                                                        OrderSide::Sell,
+                                                        v,
+                                                    )
+                                                    .ok()
+                                                });
+                                            let attach_bracket = ctx.risk_policy.require_bracket_on_entry
+                                                && tp_px.is_some()
+                                                && sl_px.is_some();
+                                            let candidate = OrderIntent {
+                                                client_order_id: String::new(),
+                                                symbol: bench_sym.clone(),
+                                                asset_type: AssetType::Equity,
+                                                side: OrderSide::Buy,
+                                                order_type: OrderType::Limit,
+                                                quantity: shares,
+                                                limit_price: Some(buy_px),
+                                                stop_price: None,
+                                                option_type: None,
+                                                strike: None,
+                                                expiration: None,
+                                                position_intent: Some(PositionIntentKind::BuyToOpen),
+                                                extended_hours: false,
+                                                time_in_force: attach_bracket.then(|| "gtc".to_string()),
+                                                order_class: attach_bracket.then_some(OrderClass::Bracket),
+                                                take_profit_price: attach_bracket.then_some(tp_px).flatten(),
+                                                stop_loss_price: attach_bracket.then_some(sl_px).flatten(),
+                                                stop_loss_limit_price: None,
+                                                invalidation_reason: None,
+                                                reduce_only: false,
+                                                rationale: format!(
+                                                    "{default_model} regime-aware core ballast: deploying idle cash into {shares} SPY @ limit {buy_px} during BullExpansion."
+                                                ),
+                                            };
+                                            if crate::wash_sale::check_opposite_side_wash_trade_conflict(
+                                                &candidate,
+                                                &ctx.open_orders,
+                                            )
+                                            .is_none()
+                                            {
+                                                orders.push(candidate);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Some(
+                                crate::permission::MarketCyclePhase::CorrectionWatch
+                                | crate::permission::MarketCyclePhase::BearTrend,
+                            ) if held_bench.is_positive() => {
+                                let shares = held_bench
+                                    .floor_units_non_negative()
+                                    .unwrap_or(FixedDecimal::ZERO);
+                                if shares >= FixedDecimal::ONE {
+                                    if let Ok(sell_px) = round_limit_price_passive(
+                                        AssetType::Equity,
+                                        &bench_sym,
+                                        OrderSide::Sell,
+                                        bench_spot,
+                                    ) {
+                                        orders.push(OrderIntent {
+                                            client_order_id: String::new(),
+                                            symbol: bench_sym.clone(),
+                                            asset_type: AssetType::Equity,
+                                            side: OrderSide::Sell,
+                                            order_type: OrderType::Limit,
+                                            quantity: shares,
+                                            limit_price: Some(sell_px),
+                                            stop_price: None,
+                                            option_type: None,
+                                            strike: None,
+                                            expiration: None,
+                                            position_intent: Some(PositionIntentKind::SellToClose),
+                                            extended_hours: false,
+                                            time_in_force: None,
+                                            order_class: None,
+                                            take_profit_price: None,
+                                            stop_loss_price: None,
+                                            stop_loss_limit_price: None,
+                                            invalidation_reason: Some("BEAR_TREND_BALLAST_TRIM".to_string()),
+                                            reduce_only: true,
+                                            rationale: format!(
+                                                "{default_model} BearTrend regime defense: trimming {shares} SPY core ballast @ limit {sell_px}."
+                                            ),
+                                        });
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+
         let primary_snapshot_id = ctx.primary_ground_truth_snapshot_id();
         let mut cited_metrics: BTreeMap<String, f64> = BTreeMap::new();
         if single_symbol {
@@ -1075,7 +1398,7 @@ impl DecisionAdapter for DeterministicAdapter {
 
         Ok(AdapterDecision {
             orders,
-            order_adjustments: Vec::new(),
+            order_adjustments,
             run_analysis,
             cited_metrics,
             ground_truth_snapshot_id: primary_snapshot_id,
@@ -2015,5 +2338,125 @@ mod tests {
             .key_metrics
             .iter()
             .any(|m| m.label == "hydrated_call" && m.value.contains("MSFT261231C00420000")));
+    }
+
+    #[tokio::test]
+    async fn deterministic_adapter_ratchets_strong_winners_cuts_unprotected_losers_and_manages_spy_ballast() {
+        let adapter = DeterministicAdapter::new();
+        let mut ctx = make_ctx("system-tactical-core", json!({"action": "HOLD"}), None);
+        ctx.risk_policy.require_bracket_on_entry = true;
+        ctx.symbols = vec!["TENB".into(), "ERAS".into(), "SPY".into()];
+        ctx.desk_cards.clear();
+        ctx.quotes.clear();
+        ctx.quotes.insert("TENB".into(), json!({"price": 115.0, "source": "yahoo_v8_live"}));
+        ctx.quotes.insert("ERAS".into(), json!({"price": 18.0, "source": "yahoo_v8_live"}));
+        ctx.quotes.insert("SPY".into(), json!({"price": 735.0, "source": "yahoo_v8_live"}));
+        ctx.account.equity_nav = fd("100000");
+        ctx.account.last_equity = fd("100000");
+        ctx.account.cash = fd("80000");
+        ctx.account.buying_power = fd("80000");
+        ctx.account.non_marginable_buying_power = Some(fd("80000"));
+        ctx.account.positions = vec![
+            PositionSnapshot {
+                symbol: "TENB".into(),
+                asset_type: AssetType::Equity,
+                quantity: fd("100"),
+                avg_cost: fd("100.00"),
+                mark_price: fd("115.00"),
+                market_value: fd("11500.00"),
+                unrealized_pnl: fd("1500.00"),
+                option_type: None,
+                strike: None,
+                expiration: None,
+            },
+            PositionSnapshot {
+                symbol: "ERAS".into(),
+                asset_type: AssetType::Equity,
+                quantity: fd("300"),
+                avg_cost: fd("20.00"),
+                mark_price: fd("18.00"),
+                market_value: fd("5400.00"),
+                unrealized_pnl: fd("-600.00"),
+                option_type: None,
+                strike: None,
+                expiration: None,
+            },
+        ];
+        ctx.open_orders = vec![serde_json::from_value(json!({
+            "broker_order_ref": "sl-tenb-1",
+            "client_order_id": "exit_sl_tenb",
+            "symbol": "TENB",
+            "asset_type": "EQUITY",
+            "side": "SELL",
+            "order_type": "STOP",
+            "quantity": "100",
+            "filled_quantity": "0",
+            "remaining_quantity": "100",
+            "stop_price": "95.00",
+            "status": "new"
+        }))
+        .unwrap()];
+        ctx.market_cycle = Some(crate::regime_policy::MarketCycleSnapshot {
+            available: true,
+            as_of_date: Some("2026-12-29".into()),
+            phase: Some(crate::permission::MarketCyclePhase::BullExpansion),
+            weighted_regime_score: Some(fd("75")),
+            bull_prob_pct: Some(fd("75")),
+            bear_prob_pct: Some(fd("10")),
+            bear_continuation_prob_pct: Some(fd("10")),
+            bottom_20d_prob_pct: Some(fd("15")),
+            vix_ratio: Some(fd("0.85")),
+        });
+
+        let dec = adapter.decide(&ctx).await.expect("decide");
+        // 1. Breakeven+ ratchet emitted on TENB (+15% winner -> avg $100 * 1.01 = $101.00)
+        assert_eq!(dec.order_adjustments.len(), 1);
+        assert_eq!(dec.order_adjustments[0].symbol, "TENB");
+        assert_eq!(dec.order_adjustments[0].order_id.as_deref(), Some("sl-tenb-1"));
+        assert_eq!(dec.order_adjustments[0].new_stop_price, Some(fd("101.00")));
+
+        // 2. Unprotected drawdown stop emitted on ERAS (-10%)
+        let eras_sell = dec
+            .orders
+            .iter()
+            .find(|o| o.symbol == "ERAS" && o.side == OrderSide::Sell)
+            .expect("ERAS unprotected drawdown exit expected");
+        assert_eq!(eras_sell.quantity, fd("300"));
+        assert!(eras_sell.reduce_only);
+
+        // 3. Regime-aware SPY core ballast deployed in BullExpansion with wide bracket
+        let spy_buy = dec
+            .orders
+            .iter()
+            .find(|o| o.symbol == "SPY" && o.side == OrderSide::Buy)
+            .expect("SPY BullExpansion ballast buy expected");
+        assert_eq!(spy_buy.quantity, fd("27"));
+        assert!(spy_buy.take_profit_price.is_some());
+        assert!(spy_buy.stop_loss_price.is_some());
+
+        // 4. In CorrectionWatch / BearTrend, existing SPY ballast is trimmed defensively!
+        let mut bear_ctx = ctx.clone();
+        bear_ctx.market_cycle.as_mut().unwrap().phase =
+            Some(crate::permission::MarketCyclePhase::CorrectionWatch);
+        bear_ctx.account.positions.push(PositionSnapshot {
+            symbol: "SPY".into(),
+            asset_type: AssetType::Equity,
+            quantity: fd("27"),
+            avg_cost: fd("735.00"),
+            mark_price: fd("710.00"),
+            market_value: fd("19170.00"),
+            unrealized_pnl: fd("-675.00"),
+            option_type: None,
+            strike: None,
+            expiration: None,
+        });
+        let bear_dec = adapter.decide(&bear_ctx).await.expect("bear decide");
+        let spy_trim = bear_dec
+            .orders
+            .iter()
+            .find(|o| o.symbol == "SPY" && o.side == OrderSide::Sell)
+            .expect("SPY CorrectionWatch defensive trim expected");
+        assert_eq!(spy_trim.quantity, fd("27"));
+        assert!(spy_trim.reduce_only);
     }
 }

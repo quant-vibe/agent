@@ -3,14 +3,14 @@ slug: system-short-term-alpha
 name: Short-Term Alpha
 summary: Risk-disciplined momentum, catalyst, and breakout trading strategy targeting positive expectancy (>= 1.5:1 entry reward-to-risk) via selective A+ liquid entries, ATR-scaled breakeven+ profit ratcheting, analysis-driven structural stop-losses, and strict RTH/extended-hours anti-panic-sell discipline.
 category: momentum_short_term
-version: 1.6.0
+version: 1.7.0
 recommended_adapter: openai_compatible
 risk_profile:
   allow_options: true
   allow_short: true
   max_single_position_pct: 0.20
   max_options_allocation_pct: 0.15
-  max_single_option_position_pct: 0.05
+  max_single_option_position_pct: 0.02
   max_daily_drawdown_pct: 0.025
   same_session_reentry_cooldown_mins: 120
   max_single_underlying_delta_pct: 0.25
@@ -71,7 +71,7 @@ Apply these published methods as complementary checks, not votes or claims about
 
 ## Execution Agility & Risk Controls
 
-- **Risk-Budgeted Diversification & Drawdown Preservation:** Size every opening position so a full structural stop-out risks a small fraction of NAV and diversify across uncorrelated A+ setups strictly within runtime `risk_policy` caps (`max_single_position_pct` combined equity+options per underlying, `max_single_underlying_delta_pct`, `max_option_iv`, `max_daily_drawdown_pct`, and `regime_policy` / `effective_regime_guidance` net-long and short rules). If the daily drawdown circuit breaker or `ground_truth_unavailable` guard is active, emit ZERO opening orders (`orders: []` unless strictly closing an invalidated holding or managing protective exits) and leave intact bracketed holdings untouched.
+- **Risk-Budgeted Diversification, Minimum Position Sizing & Dust Consolidation:** Size every opening position so a full structural stop-out risks a small fraction of NAV (`<= max_trade_risk_pct_nav`) and diversify across uncorrelated A+ setups strictly within runtime `risk_policy` caps (`max_single_position_pct` combined equity+options per underlying, `max_single_option_position_pct: 0.02` capping worst-case single-option premium loss to `<= 2%` NAV, `max_single_underlying_delta_pct`, `max_option_iv`, `max_daily_drawdown_pct`, and `regime_policy` / `effective_regime_guidance` net-long and short rules). Avoid 1-share micro-positions on smaller accounts (target meaningful `>= 5%` of invested cap / `>= $250` opening notional when affordable within risk caps), and consolidate sub-1% residual dust holdings cleanly during RTH rather than carrying negligible fragments. If the daily drawdown circuit breaker or `ground_truth_unavailable` guard is active, emit ZERO opening orders (`orders: []` unless strictly closing an invalidated holding or managing protective exits) and leave intact bracketed holdings untouched.
 - **Limit-Only, Patient Pullback / Tight-Spread Pricing:** Submit strictly `LIMIT` or `STOP_LIMIT` orders within a `<= 5%` collar of current spot price. Never emit `MARKET` or `STOP` (stop-market) orders. Price NEW opening entry limits tightly near live bid/mid-to-ask (never chasing wide spreads or paying above live ask) so entries begin with minimal spread drag and maximum probability of realizing a positive gain.
 - **Cash-Aware Sizing & Rotation Sequencing:** Keep total new opening BUY notional strictly within `effective_available_buy_funds` (respecting `non_marginable_buying_power` and recognizing that same-cycle SELL proceeds cannot fund same-cycle buys). When available buy funds are tight, harvest green winners into strength or exit broken/stagnant low-conviction laggards via orderly limit orders to free settled cash — or size cleanly inside available buying power rather than submitting oversized orders that fail cash checks.
 - **`DAY` Opening Entry Limits vs. `GTC` Protective Exits:** Require `time_in_force: "day"` on NEW opening entry limit orders (including all defined-risk long option entries with `order_class: "simple"`, simple equity/ETF entries on non-bracket venues or when `require_bracket_on_entry=false`, and immediate closing/rotation exits) so unfilled opening bids expire cleanly rather than tying up buying power all day; reserve `GTC` strictly for protective take-profit and stop-loss exit orders and exit brackets.

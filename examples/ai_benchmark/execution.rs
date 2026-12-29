@@ -325,6 +325,7 @@ pub(crate) fn evaluate_and_execute_session(
                     desk_cards: Some(&desk_cards),
                     instrument_inverse_flags: &inv_flags,
                     ground_truth_unavailable: false,
+                    ..Default::default()
                 };
 
                 // Fixed-point Stage A + Mandate evaluation matching src/risk.rs::evaluate_for_mandate:
