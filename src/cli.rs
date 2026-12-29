@@ -803,7 +803,7 @@ fn load_and_apply_ui_overrides(cfg: &mut AgentConfig) {
     }
 }
 
-fn cycle_sleep_with_error_backoff(base: Duration, consecutive_errors: u32) -> Duration {
+pub(crate) fn cycle_sleep_with_error_backoff(base: Duration, consecutive_errors: u32) -> Duration {
     if consecutive_errors == 0 {
         return base;
     }
@@ -1328,6 +1328,7 @@ async fn run_daemon_loop(
     let mut price_watcher = crate::price_review::Watcher::default();
     let mut pending = crate::price_review::Events::default();
     let mut consecutive_cycle_errors: u32 = 0;
+    let mut provider_retry = crate::cycle_retry::ProviderRetry::default();
 
     loop {
         if *shutdown_rx.borrow() {
@@ -1348,6 +1349,7 @@ async fn run_daemon_loop(
         .await;
 
         if overrides.paused {
+            provider_retry.record(None);
             pending = Default::default();
             {
                 let mut rt = control.runtime_status.write().await;
@@ -1430,6 +1432,7 @@ async fn run_daemon_loop(
                     {
                     Ok(summary) => {
                         consecutive_cycle_errors = 0;
+                        provider_retry.record(None);
                         if let Some(audit) = &review {
                             audit.finish("completed", Some(&summary.run_id));
                         }
@@ -1506,6 +1509,7 @@ async fn run_daemon_loop(
                     }
                     Err(err) => {
                         consecutive_cycle_errors = consecutive_cycle_errors.saturating_add(1);
+                        provider_retry.record(Some(&err));
                         let stored = control.secret_store.stored_values_for_redaction();
                         let refs: Vec<&str> = stored.iter().map(String::as_str).collect();
                         let scrubbed = redact_secrets(&format!("{err:#}"), &refs);
@@ -1523,14 +1527,18 @@ async fn run_daemon_loop(
                         rt.last_error = Some(scrubbed);
                     }
                     }
-                } else if let Some(audit) = &review {
-                    audit.finish("skipped_locked", None);
+                } else {
+                    provider_retry.record(None);
+                    if let Some(audit) = &review {
+                        audit.finish("skipped_locked", None);
+                    }
                 }
             }
             Err(err) => {
                 let stored = control.secret_store.stored_values_for_redaction();
                 let refs: Vec<&str> = stored.iter().map(String::as_str).collect();
                 let scrubbed = redact_secrets(&format!("{err:#}"), &refs);
+                provider_retry.record(None);
                 if let Some(audit) = &review {
                     audit.finish("configuration_failed", None);
                 }
@@ -1562,9 +1570,7 @@ async fn run_daemon_loop(
             break;
         }
 
-        let base_sleep_dur =
-            crate::cycle_guards::compute_session_aware_sleep_duration(&cfg, Utc::now());
-        let sleep_dur = cycle_sleep_with_error_backoff(base_sleep_dur, consecutive_cycle_errors);
+        let sleep_dur = provider_retry.cycle_wait(&cfg, Utc::now(), consecutive_cycle_errors);
         if review.is_some() {
             tracing::info!(fallback_seconds = sleep_dur.as_secs(), news_armed = news_source.is_some(),
                 prices_armed = price_source.is_some(), news_seconds = cfg.news_review_poll_seconds,
@@ -1590,6 +1596,7 @@ async fn run_daemon_loop(
         {
             crate::cycle_wake::WaitOutcome::Shutdown => break,
             crate::cycle_wake::WaitOutcome::ConfigChanged => {
+                provider_retry.record(None);
                 pending = Default::default();
                 continue;
             }
