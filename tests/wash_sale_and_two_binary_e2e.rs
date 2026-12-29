@@ -878,6 +878,11 @@ async fn exit_manager_partial_fill_upsize_concurrent_race_and_closed_position_gu
     assert_eq!(broker.state.lock().unwrap().replaced.len(), 1);
     assert_eq!(broker.state.lock().unwrap().replaced[0].1.quantity, Some(fd("10")));
     let st_after_full = state_store.load().unwrap();
+    let replaced = &st_after_full.pending_exit_plans["entry-part-1"].exit_order_ids[0];
+    assert_eq!(st_after_full.pending_orders[replaced].close_avg_cost, Some(fd("200")));
+    assert!(!st_after_full.pending_orders.contains_key(
+        &st_after_partial.pending_exit_plans["entry-part-1"].exit_order_ids[0]
+    ));
     assert_eq!(
         st_after_full.pending_exit_plans["entry-part-1"].status,
         PendingExitPlanStatus::ExitOrderPlaced
@@ -1405,6 +1410,69 @@ async fn real_two_binary_e2e_gateway_and_agent_callbacks_replace_cross_guard_and
         matches!(rebuy_call_res, OrderSubmission::Filled(_)),
         "expected filled call re-buy under advisory wash-sale policy, got: {rebuy_call_res:?}"
     );
+
+    // The gateway exempts a verified close from approval, but an existing
+    // client-ID ticket is replayed before policy. It must never cover a short.
+    let mut short_prefs = block_prefs.clone();
+    short_prefs["allow_short_equity"] = json!(true);
+    broker.put_gateway_preferences(&short_prefs).await.unwrap();
+    let mut short = sell_amd_loss.clone();
+    short.client_order_id = "e2e-short-for-replay".into();
+    short.symbol = "NVDA".into();
+    short.rationale = "short entry for exit reservation".into();
+    let OrderSubmission::Filled(entry) = broker.submit_order(&short, Some(fd("120"))).await.unwrap()
+    else { panic!("paper short must fill"); };
+    let cid = quant_agent::exit_manager::deterministic_exit_client_order_id(
+        &entry.broker_order_ref, "auto", broker.fetch_active_capabilities().await.max_client_order_id_len,
+    );
+    short_prefs["require_approval"] = json!(true);
+    broker.put_gateway_preferences(&short_prefs).await.unwrap();
+    let mut queued_buy = buy_amd.clone();
+    queued_buy.client_order_id = cid.clone();
+    queued_buy.symbol = "MSFT".into();
+    let OrderSubmission::Pending { broker_order_ref: ticket, status, .. } =
+        broker.submit_order(&queued_buy, Some(fd("150"))).await.unwrap()
+    else { panic!("opening buy must enter gateway approval queue"); };
+    assert_eq!(status, "pending_approval");
+    let path = dir.path().join("delayed-exit.json");
+    let store = RuntimeStateStore::new(path.clone());
+    let plan = PendingExitPlan {
+        entry_order_id: entry.broker_order_ref.clone(),
+        client_order_id: short.client_order_id.clone(),
+        symbol: short.symbol.clone(), asset_type: AssetType::Equity, side: OrderSide::Sell,
+        qty: entry.quantity, entry_price: Some(entry.fill_price),
+        take_profit_price: Some(fd("110")), stop_loss_price: None, stop_loss_limit_price: None,
+        bracket_attached_natively: false, exit_order_ids: vec![],
+        status: PendingExitPlanStatus::AwaitingEntryFill,
+        created_at_utc: entry.executed_at_utc.clone(), updated_at_utc: entry.executed_at_utc.clone(),
+    };
+    store.update(|s| s.record_pending_exit_plan(plan.clone())).unwrap();
+    let event: OrderFillCallbackEvent = serde_json::from_value(json!({
+        "fill_id": entry.client_fill_id, "order_id": entry.broker_order_ref,
+        "client_order_id": short.client_order_id, "symbol": short.symbol, "side": "sell_short",
+        "filled_qty": entry.quantity.to_string(), "filled_avg_price": entry.fill_price.to_string()
+    })).unwrap();
+    let policy = RiskPolicy { auto_place_exit_orders: true, ..Default::default() };
+    let err = ExitOrderManager::on_entry_fill(broker.as_ref(), &store, &policy, &event)
+        .await.unwrap_err();
+    assert!(err.contains("gateway approval pending"), "{err}");
+    let restarted = RuntimeStateStore::new(path);
+    let saved = restarted.load().unwrap();
+    assert_eq!(saved.pending_gateway_tickets[&cid], ticket);
+    assert_eq!(saved.pending_exit_plans[&entry.broker_order_ref], plan);
+    assert!(saved.pending_orders.contains_key(&cid));
+    assert!(!saved.pending_orders.contains_key(&ticket));
+    assert!(!saved.is_callback_fill_processed(&event.fill_id));
+    let retry = ExitOrderManager::reconcile_unprotected_positions(
+        broker.as_ref(), &restarted, &policy, &broker.get_account_snapshot().await.unwrap(),
+        &broker.list_open_orders().await.unwrap(), None, false,
+    ).await;
+    assert!(retry.auto_armed_refs.is_empty());
+    assert!(retry.unprotected_holdings.iter().any(|p| p.symbol == short.symbol));
+    assert_eq!(restarted.load().unwrap().pending_orders, saved.pending_orders);
+    assert!(!broker.list_open_orders().await.unwrap().iter().any(|o| o.symbol == short.symbol));
+    broker.resolve_gateway_approval(&ticket, false, None).await.unwrap();
+    broker.put_gateway_preferences(&block_prefs).await.unwrap();
 
     let _ = cb_tx.send(true);
     let _ = cb_handle.await;

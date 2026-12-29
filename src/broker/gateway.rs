@@ -840,20 +840,15 @@ fn position_intent_to_pb(pi: Option<PositionIntentKind>) -> i32 {
     }
 }
 
+mod close_ack;
+
 fn order_status_to_str(raw: i32, raw_status: &str) -> String {
     let raw_lower = raw_status.trim().to_ascii_lowercase();
     match pb::OrderStatus::try_from(raw) {
         Ok(pb::OrderStatus::New) => "new".to_string(),
-        Ok(pb::OrderStatus::Submitted) => match raw_lower.as_str() {
-            "pending_replace"
-            | "pending_cancel"
-            | "pending_new"
-            | "held"
-            | "accepted_for_bidding"
-            | "stopped"
-            | "calculated" => raw_lower,
-            _ => "submitted".to_string(),
-        },
+        Ok(pb::OrderStatus::Submitted) if raw_lower.is_empty() => "submitted".to_string(),
+        Ok(pb::OrderStatus::Submitted) if order_status_str_to_pb(&raw_lower) == raw => raw_lower,
+        Ok(pb::OrderStatus::Submitted) => "unknown".to_string(),
         Ok(pb::OrderStatus::PartiallyFilled) => "partially_filled".to_string(),
         Ok(pb::OrderStatus::Filled) => "filled".to_string(),
         Ok(pb::OrderStatus::Canceled) => {
@@ -878,7 +873,7 @@ fn order_status_to_str(raw: i32, raw_status: &str) -> String {
             }
         }
         _ if !raw_lower.is_empty() => raw_lower,
-        _ => "submitted".to_string(),
+        _ => "unknown".to_string(),
     }
 }
 
@@ -3122,6 +3117,7 @@ impl Broker for TradeGatewayBroker {
         }
 
         let created = decode_submission(is_proto, &bytes)?;
+        close_ack::verify(&created, order)?;
         let status_str = order_status_to_str(created.status, &created.raw_status);
         let status_lower = status_str.trim().to_ascii_lowercase();
         let is_terminal = matches!(

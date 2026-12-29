@@ -930,6 +930,9 @@ impl CachedWatchlistPool {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingExitOwner(pub String, pub Option<FixedDecimal>, #[serde(default)] pub FixedDecimal);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentRuntimeState {
     #[serde(default = "default_runtime_schema")]
     pub schema_version: u32,
@@ -948,6 +951,12 @@ pub struct AgentRuntimeState {
     /// Gateway queue tickets are never used as broker order references.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pending_gateway_tickets: BTreeMap<String, String>,
+    /// Unacknowledged protective client ID -> entry key, optional partial fill and submitted quantity.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending_exit_owners: BTreeMap<String, PendingExitOwner>,
+    /// Replaced broker references point to the active record for delayed fill attribution.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub replaced_exit_refs: BTreeMap<String, String>,
     /// Durable post-fill exit plans keyed by `entry_order_id`.
     #[serde(default)]
     pub pending_exit_plans: BTreeMap<String, PendingExitPlan>,
@@ -1210,6 +1219,12 @@ impl AgentRuntimeState {
                 self.cumulative_realized_pnl_nanos = disk.cumulative_realized_pnl_nanos;
             }
         }
+        // A callback can resize an exit after this cycle loaded its snapshot.
+        // Disk has already committed the replacement under the writer lock.
+        for (old, new) in &disk.replaced_exit_refs {
+            self.pending_orders.remove(old);
+            self.replaced_exit_refs.insert(old.clone(), new.clone());
+        }
         for (broker_ref, rec) in &disk.pending_orders {
             let key = broker_ref.trim();
             if key.is_empty()
@@ -1223,6 +1238,21 @@ impl AgentRuntimeState {
         for (cid, ticket) in &disk.pending_gateway_tickets {
             if self.pending_orders.contains_key(cid) {
                 self.pending_gateway_tickets.entry(cid.clone()).or_insert_with(||ticket.clone());
+            }
+        }
+        // These reservations are created and resolved directly under the store lock.
+        // A cycle that began before a callback must not resurrect a released reservation.
+        self.pending_exit_owners.retain(|cid, _| {
+            if disk.pending_exit_owners.contains_key(cid) {
+                return true;
+            }
+            self.pending_orders.remove(cid);
+            self.pending_gateway_tickets.remove(cid);
+            false
+        });
+        for (cid, owner) in &disk.pending_exit_owners {
+            if self.pending_orders.contains_key(cid) {
+                self.pending_exit_owners.insert(cid.clone(), owner.clone());
             }
         }
         push_bounded_unique(&mut self.synced_fill_ids, &disk.synced_fill_ids);
@@ -1292,6 +1322,14 @@ impl AgentRuntimeState {
                 }
             }
         }
+        for plan in self.pending_exit_plans.values_mut() {
+            for id in &mut plan.exit_order_ids {
+                if let Some(current) = self.replaced_exit_refs.get(id) {
+                    id.clone_from(current);
+                }
+            }
+            plan.exit_order_ids = dedup_capped_ids(&plan.exit_order_ids, MAX_EXIT_ORDER_IDS_PER_PLAN);
+        }
     }
 
     /// Enforce both limits under the writer lock, including cross-process merges.
@@ -1321,6 +1359,7 @@ impl AgentRuntimeState {
             if self.pending_orders.get(cid).is_some_and(|r| r.client_order_id == *cid) {
                 self.pending_orders.remove(cid);
                 self.pending_gateway_tickets.remove(cid);
+                self.pending_exit_owners.remove(cid);
             }
         }
         self.pending_orders.insert(key.to_string(), record);
@@ -1335,6 +1374,7 @@ impl AgentRuntimeState {
                 Some(k) => {
                     self.pending_orders.remove(&k);
                     self.pending_gateway_tickets.remove(&k);
+                    self.pending_exit_owners.remove(&k);
                 }
                 None => break,
             }
@@ -1344,7 +1384,7 @@ impl AgentRuntimeState {
     /// Returns `(intent_commit_id, intent_reveal_nonce)` for a delayed fill when a matching
     /// resting-order record exists (same canonical symbol and side) and carries a commit.
     pub fn commit_for_fill(&self, fill: &BrokerFill) -> Option<(String, String)> {
-        let rec = self.pending_orders.get(fill.broker_order_ref.trim())?;
+        let rec = self.pending_orders.get(self.fill_record_key(fill.broker_order_ref.trim()))?;
         if !crate::symbols::symbols_equal(&rec.symbol, &fill.symbol) || rec.side != fill.side {
             return None;
         }
@@ -1354,10 +1394,14 @@ impl AgentRuntimeState {
         Some((rec.intent_commit_id.clone(), rec.intent_reveal_nonce.clone()))
     }
 
+    fn fill_record_key<'a>(&'a self, id: &'a str) -> &'a str {
+        self.replaced_exit_refs.get(id).map_or(id, String::as_str)
+    }
+
     /// Returns the stored `close_avg_cost` for a delayed closing fill when a matching
     /// resting-order record exists.
     pub fn close_avg_cost_for_fill(&self, fill: &BrokerFill) -> Option<FixedDecimal> {
-        let rec = self.pending_orders.get(fill.broker_order_ref.trim())?;
+        let rec = self.pending_orders.get(self.fill_record_key(fill.broker_order_ref.trim()))?;
         if !crate::symbols::symbols_equal(&rec.symbol, &fill.symbol) || rec.side != fill.side {
             return None;
         }
@@ -1368,7 +1412,7 @@ impl AgentRuntimeState {
     /// record exists (`broker_order_ref`, canonical symbol via `symbols_equal`, and `side`)
     /// and carries a non-empty rationale.
     pub fn rationale_for_fill(&self, fill: &BrokerFill) -> Option<String> {
-        let rec = self.pending_orders.get(fill.broker_order_ref.trim())?;
+        let rec = self.pending_orders.get(self.fill_record_key(fill.broker_order_ref.trim()))?;
         if !crate::symbols::symbols_equal(&rec.symbol, &fill.symbol) || rec.side != fill.side {
             return None;
         }
@@ -1407,7 +1451,7 @@ impl AgentRuntimeState {
 
     /// Applies a delayed fill of a previously-resting order to the streak exactly once.
     pub fn apply_delayed_fill_streak(&mut self, fill: &BrokerFill) {
-        let key = fill.broker_order_ref.trim().to_string();
+        let key = self.fill_record_key(fill.broker_order_ref.trim()).to_string();
         let Some(rec) = self.pending_orders.get(&key).cloned() else {
             return;
         };
@@ -1426,6 +1470,15 @@ impl AgentRuntimeState {
     /// `broker_order_ref` still hydrate AI reasoning and closing P&L.
     pub fn complete_pending_order(&mut self, broker_order_ref: &str) {
         let key = broker_order_ref.trim();
+        // A late execution can reveal the original commitment but cannot
+        // terminate the working remainder under its new broker reference.
+        if let Some(active) = self.replaced_exit_refs.get(key) {
+            if let Some(rec) = self.pending_orders.get_mut(active) {
+                rec.intent_commit_id.clear();
+                rec.intent_reveal_nonce.clear();
+            }
+            return;
+        }
         let should_remove = match self.pending_orders.get_mut(key) {
             Some(rec) => {
                 rec.intent_commit_id.clear();
@@ -1460,6 +1513,7 @@ impl AgentRuntimeState {
                 .map(|dt| dt.with_timezone(&Utc) >= cutoff)
                 .unwrap_or(false)
         });
+        self.replaced_exit_refs.retain(|_, active| self.pending_orders.contains_key(active));
         self.pending_exit_plans.retain(|_, plan| {
             if !plan.status.is_terminal() {
                 return true;

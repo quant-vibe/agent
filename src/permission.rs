@@ -1681,6 +1681,15 @@ impl VelocityLedger {
         entry: VelocityEntry,
         now_utc: DateTime<Utc>,
     ) -> Result<(), std::io::Error> {
+        self.reserve_entry(entry, now_utc).map(|_| ())
+    }
+
+    /// Only the writer that inserted an intent may submit it or undo its reservation.
+    pub(crate) fn reserve_entry(
+        &self,
+        entry: VelocityEntry,
+        now_utc: DateTime<Utc>,
+    ) -> std::io::Result<bool> {
         let _guard =
             crate::state::acquire_exclusive_lock(&self.path, crate::state::STATE_LOCK_TIMEOUT)?;
         let mut file = self.load_file()?;
@@ -1698,10 +1707,11 @@ impl VelocityLedger {
                 .iter()
                 .any(|e| e.client_order_id == entry.client_order_id)
         {
-            return Ok(());
+            return Ok(false);
         }
         file.entries.push(entry);
-        crate::state::atomic_write_json_0600(&self.path, &file)
+        crate::state::atomic_write_json_0600(&self.path, &file)?;
+        Ok(true)
     }
 
     /// Removes a previously-recorded intent entry (e.g. the broker definitively rejected the

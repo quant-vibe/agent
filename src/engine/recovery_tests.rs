@@ -109,6 +109,7 @@ async fn journal_and_gateway_failure_e2e_preserves_prior_order_and_releases_only
             "created_at_utc":now.to_rfc3339()
         }))
         .unwrap();
+        let observed = submission_recovery::ObservedOrders::capture(&state);
         state.record_pending_order(&cid, record);
         if symbol == "QQQ" {
             std::fs::rename(&parent, dir.path().join("prior")).unwrap();
@@ -117,6 +118,8 @@ async fn journal_and_gateway_failure_e2e_preserves_prior_order_and_releases_only
         let result = submission_recovery::journal_then_submit(
             &store,
             &mut state,
+            &observed,
+            false,
             &BTreeSet::new(),
             &BTreeSet::new(),
             &cid,
@@ -272,6 +275,7 @@ async fn full_journal_keeps_oldest_ticket_and_rejects_racing_submission_e2e() {
         .pending_gateway_tickets
         .insert("entry-0".into(), "oldest".into());
     store.save(&state).unwrap();
+    let observed = submission_recovery::ObservedOrders::capture(&state);
     state.record_pending_order("cycle", record("cycle"));
     store
         .update(|s| s.record_pending_order("manual", record("manual")))
@@ -296,6 +300,8 @@ async fn full_journal_keeps_oldest_ticket_and_rejects_racing_submission_e2e() {
     let result = submission_recovery::journal_then_submit(
         &store,
         &mut state,
+        &observed,
+        false,
         &BTreeSet::new(),
         &BTreeSet::new(),
         "cycle",
@@ -400,4 +406,493 @@ fn active_exit_capacity_retains_plans_until_verified_zero_fill_cancellation_e2e(
         after.pending_exit_plans.len(),
         crate::state::MAX_PENDING_ORDER_RECORDS
     );
+}
+
+fn pending_close(cid: &str, symbol: &str, side: OrderSide) -> PendingOrderRecord {
+    serde_json::from_value(serde_json::json!({
+        "client_order_id":cid, "symbol":symbol, "side":side,
+        "created_at_utc":Utc::now().to_rfc3339(), "close_avg_cost":FixedDecimal::ONE,
+    }))
+    .unwrap()
+}
+
+#[test]
+fn unresolved_same_side_close_survives_restart_and_allows_opposite_protection() {
+    use submission_recovery::{conflicts, ObservedOrders};
+    for (side, opposite) in [
+        (OrderSide::Buy, OrderSide::Sell),
+        (OrderSide::Sell, OrderSide::Buy),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RuntimeStateStore::new(dir.path().join("orders.json"));
+        let first = pending_close("first", "BRK-B", side);
+        ObservedOrders::capture(&store.load().unwrap())
+            .reserve_approval(&store, first.clone(), true, None)
+            .unwrap();
+        store
+            .update(|disk| {
+                disk.pending_gateway_tickets
+                    .insert("first".into(), "approval".into());
+            })
+            .unwrap();
+        let restarted = RuntimeStateStore::new(store.path());
+        let state = restarted.load().unwrap();
+        let observed = ObservedOrders::capture(&state);
+        assert!(conflicts(&state, "BRK.B", side, true));
+        assert!(conflicts(&state, "BRK.B", opposite, false));
+        assert!(!conflicts(&state, "BRK.B", opposite, true));
+        assert!(!conflicts(&state, "BRK.A", side, true));
+        for (candidate, reducing) in [(side, true), (opposite, false)] {
+            let next = pending_close("next", "BRK.B", candidate);
+            let err = observed
+                .reserve_approval(&restarted, next, reducing, None)
+                .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        }
+        let protection = pending_close("protection", "BRK.B", opposite);
+        observed
+            .reserve_approval(&restarted, protection, true, None)
+            .unwrap();
+        let saved = restarted.load().unwrap();
+        assert_eq!(saved.pending_orders.len(), 2);
+        assert_eq!(saved.pending_orders["first"], first);
+        assert_eq!(saved.pending_gateway_tickets["first"], "approval");
+        assert!(saved.pending_orders.contains_key("protection"));
+    }
+}
+
+#[tokio::test]
+async fn concurrent_approval_and_daemon_reserve_only_one_close_e2e() {
+    use submission_recovery::ObservedOrders;
+    let dir = tempfile::tempdir().unwrap();
+    let store = RuntimeStateStore::new(dir.path().join("orders.json"));
+    let ledger = VelocityLedger::new(dir.path().join("velocity.json"));
+    let mut cycle = store.load().unwrap();
+    let observed = ObservedOrders::capture(&cycle);
+    let manual_store = RuntimeStateStore::new(store.path());
+    let manual_observed = ObservedOrders::capture(&manual_store.load().unwrap());
+    let order: OrderIntent = serde_json::from_value(serde_json::json!({
+        "client_order_id":"cycle","symbol":"BRK.B","side":OrderSide::Sell,
+        "asset_type":AssetType::Equity,"order_type":OrderType::Limit,
+        "quantity":FixedDecimal::ONE,"limit_price":FixedDecimal::ONE,"reduce_only":true,
+        "rationale":"close"
+    }))
+    .unwrap();
+    cycle.record_pending_order("cycle", pending_close("cycle", &order.symbol, order.side));
+    ledger
+        .record_entry(
+            VelocityEntry {
+                agent_id: "desk".into(),
+                timestamp_utc: Utc::now().to_rfc3339(),
+                execution_env: ExecutionEnv::Paper,
+                symbol: order.symbol.clone(),
+                notional_usd: FixedDecimal::ONE,
+                risk_effect: PermissionRiskEffect::RiskReducing,
+                client_order_id: order.client_order_id.clone(),
+            },
+            Utc::now(),
+        )
+        .unwrap();
+
+    // A winning daemon reaches a real, bound but non-listening gateway port.
+    // A losing daemon must return the journal conflict without attempting HTTP.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let broker = TradeGatewayBroker::new(
+        format!("http://{}", socket.local_addr().unwrap()),
+        None,
+        ExecutionEnv::Paper,
+        true,
+        false,
+        false,
+    )
+    .unwrap();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let start = barrier.clone();
+    let manual = tokio::task::spawn_blocking(move || {
+        let pending = pending_close("approval", "BRK-B", OrderSide::Sell);
+        start.wait();
+        manual_observed.reserve_approval(&manual_store, pending, true, None)
+    });
+    barrier.wait();
+    let automated = submission_recovery::journal_then_submit(
+        &store,
+        &mut cycle,
+        &observed,
+        true,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        "cycle",
+        Some(&ledger),
+        broker.submit_order(&order, order.limit_price),
+    )
+    .await;
+    let approved = manual.await.unwrap();
+    let disk = store.load().unwrap();
+    assert_eq!(disk.pending_orders.len(), 1);
+    let entries = ledger.load_entries().unwrap();
+    match approved {
+        Ok(()) => {
+            assert_eq!(
+                automated.unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            assert!(disk.pending_orders.contains_key("approval"));
+            assert!(!cycle.pending_orders.contains_key("cycle"));
+            assert!(entries.is_empty());
+        }
+        Err(err) => {
+            assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+            assert!(matches!(automated, Ok(Err(BrokerError::Transport(_)))));
+            assert!(disk.pending_orders.contains_key("cycle"));
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].client_order_id, "cycle");
+        }
+    }
+}
+
+#[test]
+fn approval_rechecks_broker_binding_and_instant_fill_after_preflight() {
+    use submission_recovery::ObservedOrders;
+    let dir = tempfile::tempdir().unwrap();
+    let store = RuntimeStateStore::new(dir.path().join("orders.json"));
+    let observed = ObservedOrders::capture(&store.load().unwrap());
+    let pending = pending_close("manual", "SPY", OrderSide::Buy);
+    let attempt = || observed.reserve_approval(&store, pending.clone(), true, None);
+    store
+        .update(|s| {
+            s.record_pending_order("broker-id", pending_close("daemon", "SPY", OrderSide::Buy));
+        })
+        .unwrap();
+    assert_eq!(
+        attempt().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    store
+        .update(|s| {
+            s.pending_orders.remove("broker-id");
+            s.mark_locally_recorded(&["instant-fill".into()]);
+        })
+        .unwrap();
+    assert_eq!(
+        attempt().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let refreshed = store.load().unwrap();
+    assert!(refreshed.pending_orders.is_empty());
+    ObservedOrders::capture(&refreshed)
+        .reserve_approval(&store, pending, true, None)
+        .unwrap();
+    assert!(store.load().unwrap().pending_orders.contains_key("manual"));
+}
+
+#[tokio::test]
+async fn daemon_rejects_late_manual_close_without_releasing_the_winning_reservation() {
+    use submission_recovery::ObservedOrders;
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let broker = TradeGatewayBroker::new(
+        format!("http://{}", socket.local_addr().unwrap()),
+        None,
+        ExecutionEnv::Paper,
+        true,
+        false,
+        false,
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = RuntimeStateStore::new(dir.path().join("orders.json"));
+    let ledger = VelocityLedger::new(dir.path().join("velocity.json"));
+    let before = store.load().unwrap();
+    let observed = ObservedOrders::capture(&before);
+    let reserve = |cid: &str| {
+        ledger
+            .reserve_entry(
+                VelocityEntry {
+                    agent_id: "desk".into(),
+                    timestamp_utc: Utc::now().to_rfc3339(),
+                    execution_env: ExecutionEnv::Paper,
+                    symbol: "BRK.B".into(),
+                    notional_usd: FixedDecimal::ONE,
+                    risk_effect: PermissionRiskEffect::RiskReducing,
+                    client_order_id: cid.into(),
+                },
+                Utc::now(),
+            )
+            .unwrap()
+    };
+    assert!(reserve("manual"));
+    observed
+        .reserve_approval(
+            &store,
+            pending_close("manual", "BRK-B", OrderSide::Sell),
+            true,
+            None,
+        )
+        .unwrap();
+    for (cid, expected) in [
+        ("manual", std::io::ErrorKind::AlreadyExists),
+        ("cycle", std::io::ErrorKind::WouldBlock),
+        ("rebound", std::io::ErrorKind::WouldBlock),
+    ] {
+        if cid == "rebound" {
+            store
+                .update(|s| {
+                    let prior = s.pending_orders.remove("manual").unwrap();
+                    s.record_pending_order("broker-ref", prior);
+                })
+                .unwrap();
+        }
+        assert_eq!(reserve(cid), cid != "manual");
+        let order: OrderIntent = serde_json::from_value(serde_json::json!({
+            "client_order_id":cid,"symbol":"BRK.B","side":OrderSide::Sell,
+            "asset_type":AssetType::Equity,"order_type":OrderType::Limit,
+            "quantity":FixedDecimal::ONE,"limit_price":FixedDecimal::ONE,"reduce_only":true,
+            "rationale":"close"
+        }))
+        .unwrap();
+        let mut cycle = before.clone();
+        let mut rejected = Vec::new();
+        let eligible = observed
+            .before_reconcile(
+                &store,
+                &VelocityLedger::new(dir.path().join("fresh.json")),
+                &broker,
+                &[],
+                &BTreeMap::from([(cid.to_owned(), PermissionRiskEffect::RiskReducing)]),
+                vec![order.clone()],
+                &mut rejected,
+            )
+            .await
+            .unwrap();
+        assert!(eligible.is_empty());
+        assert_eq!(rejected[0].code, "UNRESOLVED_SUBMISSION");
+        cycle.record_pending_order(cid, pending_close(cid, &order.symbol, order.side));
+        let error = submission_recovery::journal_then_submit(
+            &store,
+            &mut cycle,
+            &observed,
+            true,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            cid,
+            Some(&ledger),
+            broker.submit_order(&order, order.limit_price),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), expected);
+        assert!(cycle.pending_orders.is_empty());
+        let saved = store.load().unwrap();
+        assert_eq!(saved.pending_orders.len(), 1);
+        assert_eq!(
+            saved
+                .pending_orders
+                .values()
+                .next()
+                .unwrap()
+                .client_order_id,
+            "manual"
+        );
+        let entries = ledger.load_entries().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].client_order_id, "manual");
+    }
+}
+
+#[test]
+fn replacement_requires_exact_final_cancellation() {
+    use submission_recovery::confirmed_cancellation;
+    let open: OpenOrder = serde_json::from_value(serde_json::json!({
+        "broker_order_ref":"old","client_order_id":"close","symbol":"BRK.B",
+        "side":OrderSide::Sell,"asset_type":AssetType::Equity,"order_type":OrderType::Limit,
+        "quantity":FixedDecimal::ONE,"filled_quantity":FixedDecimal::ZERO,
+        "remaining_quantity":FixedDecimal::ONE,"status":"new"
+    }))
+    .unwrap();
+    let mut status = crate::broker::OrderStatusSnapshot {
+        broker_order_ref: "old".into(),
+        client_order_id: "close".into(),
+        symbol: "BRK-B".into(),
+        status: "canceled".into(),
+        quantity: FixedDecimal::ONE,
+        filled_quantity: FixedDecimal::ZERO,
+        filled_avg_price: None,
+        filled_at_utc: None,
+    };
+    assert!(confirmed_cancellation(&open, &status));
+    for other in [
+        "done_for_day",
+        "suspended",
+        "replaced",
+        "filled",
+        "pending_cancel",
+    ] {
+        status.status = other.into();
+        assert!(!confirmed_cancellation(&open, &status));
+    }
+    status.status = "canceled".into();
+    status.quantity = FixedDecimal::from_i64(2).unwrap();
+    assert!(!confirmed_cancellation(&open, &status));
+    status.quantity = FixedDecimal::ONE;
+    status.client_order_id = "different".into();
+    assert!(!confirmed_cancellation(&open, &status));
+    status.client_order_id = "close".into();
+    status.broker_order_ref = "different".into();
+    assert!(!confirmed_cancellation(&open, &status));
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = RuntimeStateStore::new(dir.path().join("orders.json"));
+    let mut state = store
+        .update(|disk| {
+            let mut prior = pending_close("close", "BRK-B", OrderSide::Sell);
+            prior.completed = true;
+            prior.rationale = "prior close".into();
+            prior.intent_commit_id = "commit".into();
+            prior.intent_reveal_nonce = "nonce".into();
+            disk.record_pending_order("old", prior);
+        })
+        .unwrap();
+    let mut prior_cycle = state.clone();
+    status.client_order_id = "new-cid".into();
+    assert!(!submission_recovery::track_patch(
+        &store,
+        &mut state,
+        &open,
+        &status,
+        FixedDecimal::ONE
+    ));
+    assert!(store.load().unwrap().pending_orders.contains_key("old"));
+    status.status = "new".into();
+    assert!(submission_recovery::track_patch(
+        &store,
+        &mut state,
+        &open,
+        &status,
+        FixedDecimal::ONE
+    ));
+    store
+        .update(|disk| {
+            prior_cycle.merge_external_pending_orders(disk, &BTreeSet::new());
+            *disk = prior_cycle;
+        })
+        .unwrap();
+    for mut journal in [state, store.load().unwrap()] {
+        let late = crate::broker::BrokerFill {
+            client_fill_id: "late".into(),
+            broker_order_ref: "old".into(),
+            symbol: "BRK.B".into(),
+            asset_type: AssetType::Equity,
+            side: OrderSide::Sell,
+            order_type: OrderType::Limit,
+            quantity: FixedDecimal::ONE,
+            fill_price: FixedDecimal::ONE,
+            notional: FixedDecimal::ONE,
+            fee: FixedDecimal::ZERO,
+            realized_pnl: FixedDecimal::ZERO,
+            option_type: None,
+            strike: None,
+            expiration: None,
+            executed_at_utc: Utc::now().to_rfc3339(),
+            rationale: String::new(),
+        };
+        assert_eq!(
+            journal.close_avg_cost_for_fill(&late),
+            Some(FixedDecimal::ONE)
+        );
+        assert_eq!(
+            journal.rationale_for_fill(&late).as_deref(),
+            Some("prior close")
+        );
+        assert_eq!(
+            journal.commit_for_fill(&late),
+            Some(("commit".into(), "nonce".into()))
+        );
+        journal.complete_pending_order("old");
+        assert!(journal.commit_for_fill(&late).is_none());
+        assert_eq!(journal.replaced_exit_refs["old"], "different");
+        assert!(journal.has_active_pending_orders());
+        assert!(!journal.pending_orders.contains_key("old"));
+        assert_eq!(
+            journal.pending_orders["different"].client_order_id,
+            "new-cid"
+        );
+        assert_eq!(
+            journal.pending_orders["different"].close_avg_cost,
+            Some(FixedDecimal::ONE)
+        );
+    }
+}
+
+#[tokio::test]
+async fn ai_attach_transport_failure_remains_unprotected_and_cannot_repeat() {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let broker = TradeGatewayBroker::new(
+        format!("http://{}", socket.local_addr().unwrap()),
+        None,
+        ExecutionEnv::Paper,
+        true,
+        false,
+        false,
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = AgentConfig {
+        velocity_ledger_path: Some(dir.path().join("velocity.json").display().to_string()),
+        ..Default::default()
+    };
+    let store = RuntimeStateStore::from_config(&cfg);
+    let n = |x| FixedDecimal::from_i64(x).unwrap();
+    let snapshot = AccountSnapshot {
+        positions: vec![crate::risk::PositionSnapshot {
+            symbol: "SPY".into(),
+            asset_type: AssetType::Equity,
+            quantity: n(1),
+            avg_cost: n(100),
+            mark_price: n(105),
+            market_value: n(105),
+            unrealized_pnl: n(5),
+            option_type: None,
+            strike: None,
+            expiration: None,
+        }],
+        ..Default::default()
+    };
+    let adjustments = [OrderAdjustment {
+        symbol: "SPY".into(),
+        order_id: None,
+        new_limit_price: Some(n(115)),
+        new_stop_price: Some(n(95)),
+        new_quantity: None,
+        new_stop_limit_price: None,
+        rationale: "protect".into(),
+    }];
+    let caps = crate::broker::BrokerCapabilities::default();
+    let first =
+        deterministic_exit_client_order_id("ai-attach", "one-SPY", caps.max_client_order_id_len);
+    for run in ["one", "two"] {
+        let mut state = store.load().unwrap();
+        let count = execute_order_adjustments(
+            &cfg,
+            &broker,
+            &caps,
+            false,
+            &snapshot,
+            &[],
+            None,
+            &BTreeSet::new(),
+            None,
+            run,
+            &adjustments,
+            &mut state,
+        )
+        .await;
+        assert_eq!(count, 0);
+        assert!(state.pending_exit_plans.is_empty());
+        let disk = store.load().unwrap();
+        assert_eq!(disk.pending_orders.len(), 1);
+        assert_eq!(disk.pending_orders[&first].close_avg_cost, Some(n(100)));
+        assert!(disk.pending_exit_owners.contains_key(&first));
+    }
 }

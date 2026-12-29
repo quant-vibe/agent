@@ -3,6 +3,7 @@ use crate::broker::{AssetSpec, Broker, BrokerError, OrderSubmission};
 use crate::config::{AgentConfig, ExecutionEnv};
 use crate::decimal::FixedDecimal;
 use crate::dlp::{mask_sensitive_for_persistence, redact_secrets, scan_json, DlpScanMode};
+use crate::engine::submission_recovery::{check_outstanding, ObservedOrders};
 use crate::exit_manager::{ExitOrderManager, OrderFillCallbackEvent};
 use crate::permission::{
     build_order_permission_input, build_sector_by_symbol, evaluate_permission,
@@ -847,8 +848,15 @@ impl ApprovalQueue {
         }
 
         // 5. Re-fetch broker account snapshot, open orders, clock, asset spec & daily stats
+        let state_store = RuntimeStateStore::from_config(config);
+        let observed_orders = ObservedOrders::capture(&state_store.load().map_err(|_| {
+            ApprovalError::StageARejected {
+                code: "JOURNAL_UNAVAILABLE".into(),
+                reason: "cannot verify outstanding submissions".into(),
+            }
+        })?);
         let mut snapshot = broker.get_account_snapshot().await?;
-        match RuntimeStateStore::from_config(config).load() {
+        match state_store.load() {
             Ok(rt_state) => {
                 rt_state
                     .funding_ledger
@@ -1053,17 +1061,20 @@ impl ApprovalQueue {
         // Real pro-forma risk effect: net ALL working orders (approve never cancels resting orders).
         let book = ProFormaBook::new(&snapshot.positions, &open_orders, None);
         let (side_kind, risk_effect) = book.classify(&rec.order);
-        if risk_effect != PermissionRiskEffect::RiskReducing {
-            let state = RuntimeStateStore::from_config(config).load().map_err(|_| {
+        let is_risk_reducing = risk_effect == PermissionRiskEffect::RiskReducing;
+        {
+            let state = state_store.load().map_err(|_| {
                 ApprovalError::StageARejected {
                     code: "JOURNAL_UNAVAILABLE".into(),
                     reason: "cannot verify outstanding submissions".into(),
                 }
             })?;
-            if crate::engine::submission_recovery::unresolved(&state, &rec.order.symbol, None) {
+            if let Err(reason) = check_outstanding(
+                &state, broker, &open_orders, &rec.order, is_risk_reducing,
+            ).await {
                 return Err(ApprovalError::StageARejected {
                     code: "UNRESOLVED_SUBMISSION".into(),
-                    reason: "prior submission awaits broker confirmation".into(),
+                    reason,
                 });
             }
         }
@@ -1302,28 +1313,43 @@ impl ApprovalQueue {
             risk_effect,
             client_order_id: approved_order.client_order_id.clone(),
         };
-        if let Err(err) = ledger.record_entry(ledger_entry, Utc::now()) {
-            let msg = format!("failed to persist velocity ledger {}: {err}", ledger.path().display());
-            if ledger_required_for_effect(
-                config.permission_policy.as_ref(),
-                config.execution_env,
-                broker.is_live(),
-                risk_effect,
-            ) {
-                self.revert_claim(intent_id, &msg)?;
-                return Err(ApprovalError::VelocityLedgerIo(msg));
+        let ledger_persisted = match ledger.reserve_entry(ledger_entry, Utc::now()) {
+            Ok(true) => true,
+            Ok(false) => {
+                self.revert_claim(intent_id, "duplicate velocity reservation")?;
+                return Err(ApprovalError::StageARejected {
+                    code: "UNRESOLVED_SUBMISSION".into(),
+                    reason: "client ID already reserved".into(),
+                });
             }
-            tracing::warn!(error = %msg, "velocity ledger write failed (not enforced for this order)");
-        }
+            Err(err) => {
+                let msg = format!("failed to persist velocity ledger {}: {err}", ledger.path().display());
+                if ledger_required_for_effect(
+                    config.permission_policy.as_ref(),
+                    config.execution_env,
+                    broker.is_live(),
+                    risk_effect,
+                ) {
+                    self.revert_claim(intent_id, &msg)?;
+                    return Err(ApprovalError::VelocityLedgerIo(msg));
+                }
+                tracing::warn!(error = %msg, "velocity ledger write failed (not enforced for this order)");
+                false
+            }
+        };
+        let release = || {
+            if ledger_persisted {
+                if let Err(err) = ledger.remove_entry(&approved_order.client_order_id) {
+                    tracing::warn!(%err, "failed to release approval reservation");
+                }
+            }
+        };
 
         // 9. Dynamic kill-switch re-check + omni-policy Cedar guard immediately before broker POST.
         let final_kill_switch = crate::engine::is_kill_switch_active(config);
-        let is_risk_reducing = risk_effect == PermissionRiskEffect::RiskReducing;
         if final_kill_switch && !(config.kill_switch_allow_risk_reducing && is_risk_reducing) {
             let why = "kill switch engaged immediately before broker submission";
-            if let Err(err) = ledger.remove_entry(&approved_order.client_order_id) {
-                tracing::warn!(error = %err, "failed to remove unsent approval ledger entry (conservative over-count)");
-            }
+            release();
             self.revert_claim(intent_id, why)?;
             return Err(ApprovalError::StageARejected {
                 code: "KILL_SWITCH_ACTIVE".into(),
@@ -1338,9 +1364,7 @@ impl ApprovalQueue {
             is_risk_reducing,
             true,
         ) {
-            if let Err(err) = ledger.remove_entry(&approved_order.client_order_id) {
-                tracing::warn!(error = %err, "failed to remove unsent approval ledger entry (conservative over-count)");
-            }
+            release();
             self.revert_claim(intent_id, &reason)?;
             return Err(ApprovalError::StageARejected {
                 code: "OMNI_POLICY_CEDAR_DENIED".into(),
@@ -1364,7 +1388,6 @@ impl ApprovalQueue {
         } else {
             rec.explanation.trim().to_string()
         };
-        let state_store = RuntimeStateStore::from_config(config);
         let now_iso = Utc::now().to_rfc3339();
         let pending_rec = PendingOrderRecord {
             client_order_id: approved_order.client_order_id.clone(),
@@ -1405,27 +1428,20 @@ impl ApprovalQueue {
             None
         };
         let cid = approved_order.client_order_id.trim();
-        let mut saved = false;
-        let write = state_store.update(|state| {
-            if cid.is_empty() || !state.can_journal_order() || state.pending_orders.contains_key(cid)
-                || (is_opening_entry && crate::engine::submission_recovery::unresolved(
-                    state, &approved_order.symbol, None))
-            {
-                return;
+        let write = observed_orders.reserve_approval(
+            &state_store, pending_rec, is_risk_reducing, exit_plan_opt,
+        );
+        if let Err(error) = write {
+            if error.kind() != std::io::ErrorKind::AlreadyExists {
+                release();
             }
-            state.record_pending_order(cid, pending_rec);
-            if let Some(plan) = exit_plan_opt {
-                state.record_pending_exit_plan(plan);
-            }
-            saved = true;
-        });
-        if write.is_err() || !saved {
-            ledger.remove_entry(cid)?;
             self.revert_claim(intent_id, "unable to journal approval")?;
-            write?;
+            if !matches!(error.kind(), std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::WouldBlock) {
+                return Err(error.into());
+            }
             return Err(ApprovalError::StageARejected {
                 code: "UNRESOLVED_SUBMISSION".into(),
-                reason: "full journal, missing client ID or conflicting pending order".into(),
+                reason: error.to_string(),
             });
         }
         match broker.submit_order(&approved_order, Some(live_spot)).await {
@@ -1559,9 +1575,7 @@ impl ApprovalQueue {
                         state.pending_orders.remove(cid);
                         state.pending_exit_plans.remove(cid);
                     })?;
-                    if let Err(e) = ledger.remove_entry(&approved_order.client_order_id) {
-                        tracing::warn!(error = %e, "failed to remove rejected approval ledger entry (conservative over-count)");
-                    }
+                    release();
                 }
                 if let Err(e) = self.finalize(
                     intent_id,

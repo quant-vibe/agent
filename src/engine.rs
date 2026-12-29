@@ -1922,6 +1922,7 @@ pub(crate) async fn run_cycle_with_events(
         submission_recovery::recover(broker, &state_store, &mut runtime_state, &velocity_ledger)
             .await.map_err(EngineError::Io)?;
     }
+    let mut observed_orders = submission_recovery::ObservedOrders::capture(&runtime_state);
     // 2. Fetch local broker snapshot, clock, capabilities, and open orders
     let mut pre_snapshot = broker.get_account_snapshot().await?;
     let mut open_orders = broker.list_open_orders().await?;
@@ -2604,7 +2605,14 @@ pub(crate) async fn run_cycle_with_events(
         managed_hash_set.as_ref(),
     )
     .await;
-    if !reconcile_exits.auto_armed_refs.is_empty()
+    if reconcile_exits.immediate_fill {
+        pre_snapshot = broker.get_account_snapshot().await?;
+        runtime_state.funding_ledger.apply_to_pre_snapshot(
+            &mut pre_snapshot, runtime_state.cumulative_realized_pnl(),
+        );
+        open_orders = broker.list_open_orders().await?;
+        runtime_state.merge_external_pending_orders(&state_store.load().map_err(EngineError::Io)?, &BTreeSet::new());
+    } else if !reconcile_exits.auto_armed_refs.is_empty()
         || (!opts.dry_run && !reconcile_exits.unprotected_holdings.is_empty() && !open_orders.is_empty())
     {
         if let Ok(refreshed_open) = broker.list_open_orders().await {
@@ -3038,6 +3046,14 @@ pub(crate) async fn run_cycle_with_events(
 
     // 9. P0-1 & P0-2: Agent-scoped Open-Order Reconciliation (NEVER cancels foreign/manual orders;
     //    verifies terminal status + final_filled_qty on EVERY cancelled order; fails closed on poll error!)
+    let approved_orders = if !opts.dry_run && !approved_orders.is_empty() && !open_orders.is_empty() {
+        observed_orders.before_reconcile(
+            &state_store, &velocity_ledger, broker, &open_orders, &risk_effect_by_coid,
+            approved_orders, &mut rejected_orders,
+        ).await.map_err(EngineError::Io)?
+    } else {
+        approved_orders
+    };
     let reconciliation = reconcile_open_orders(
         broker,
         &risk_policy,
@@ -3128,8 +3144,10 @@ pub(crate) async fn run_cycle_with_events(
             let wa_coid = order.client_order_id.trim().to_string();
             if wa_coid.is_empty() || !runtime_state.can_journal_order()
                 || runtime_state.pending_orders.contains_key(&wa_coid)
-                || (risk_effect != PermissionRiskEffect::RiskReducing
-                    && submission_recovery::unresolved(&runtime_state, &order.symbol, None))
+                || submission_recovery::check_outstanding(
+                    &runtime_state, broker, &open_orders, order,
+                    risk_effect == PermissionRiskEffect::RiskReducing,
+                ).await.is_err()
             {
                 rejected_orders.push(RejectedOrder {
                     order: order.clone(),
@@ -3183,8 +3201,15 @@ pub(crate) async fn run_cycle_with_events(
                 risk_effect,
                 client_order_id: order.client_order_id.clone(),
             };
-            let ledger_persisted = match velocity_ledger.record_entry(ledger_entry, Utc::now()) {
-                Ok(()) => true,
+            let ledger_persisted = match velocity_ledger.reserve_entry(ledger_entry, Utc::now()) {
+                Ok(true) => true,
+                Ok(false) => {
+                    rejected_orders.push(RejectedOrder {
+                        order: order.clone(), code: "UNRESOLVED_SUBMISSION".into(),
+                        reason: "client ID already reserved".into(),
+                    });
+                    continue;
+                }
                 Err(err) if must_persist_ledger => {
                     tracing::error!(
                         symbol = %order.symbol,
@@ -3357,11 +3382,20 @@ pub(crate) async fn run_cycle_with_events(
                 }
             }
             let submission = match submission_recovery::journal_then_submit(
-                &state_store, &mut runtime_state, &completed_pending_refs, &removed_exit_plan_keys,
+                &state_store, &mut runtime_state, &observed_orders, !is_opening_entry,
+                &completed_pending_refs, &removed_exit_plan_keys,
                 &wa_coid, ledger_persisted.then_some(&velocity_ledger),
                 broker.submit_order(order, spot),
             ).await {
                 Ok(result) => result,
+                Err(error) if matches!(error.kind(),
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::WouldBlock) => {
+                    rejected_orders.push(RejectedOrder {
+                        order: order.clone(), code: "UNRESOLVED_SUBMISSION".into(),
+                        reason: error.to_string(),
+                    });
+                    continue;
+                }
                 Err(error) => {
                     rejected_orders.push(RejectedOrder {
                         order: order.clone(), code: "JOURNAL_WRITE_FAILED".into(),
@@ -3398,6 +3432,7 @@ pub(crate) async fn run_cycle_with_events(
                             .apply_fill_outcome(classify_fill_outcome(&fill, close_avg_cost));
                         runtime_state
                             .mark_locally_recorded(std::slice::from_ref(&fill.client_fill_id));
+                        observed_orders.observe_own_fill(&runtime_state);
                     }
                     if fill.side == OrderSide::Sell && fill.realized_pnl.is_negative() {
                         let loss_recs = crate::wash_sale::extract_realized_loss_records_from_fills(
@@ -4335,14 +4370,22 @@ fn write_runtime_state(
     completed_pending_refs: &BTreeSet<String>,
     removed_exit_plan_keys: &BTreeSet<String>,
 ) -> std::io::Result<()> {
-    store.update(|disk| {
-        for key in removed_exit_plan_keys {
-            disk.pending_exit_plans.remove(key);
-        }
-        let mut merged = state.clone();
-        merged.merge_external_pending_orders(disk, completed_pending_refs);
-        *disk = merged;
-    }).map(|_| ())
+    store.update(|disk| merge_runtime_state(disk, state, completed_pending_refs, removed_exit_plan_keys))
+        .map(|_| ())
+}
+
+fn merge_runtime_state(
+    disk: &mut AgentRuntimeState,
+    state: &AgentRuntimeState,
+    completed_pending_refs: &BTreeSet<String>,
+    removed_exit_plan_keys: &BTreeSet<String>,
+) {
+    for key in removed_exit_plan_keys {
+        disk.pending_exit_plans.remove(key);
+    }
+    let mut merged = state.clone();
+    merged.merge_external_pending_orders(disk, completed_pending_refs);
+    *disk = merged;
 }
 
 fn persist_runtime_state_with_removals(
@@ -5604,6 +5647,7 @@ pub async fn execute_order_adjustments_with_policy(
         .is_some_and(|ms| matches!(ms.session, MarketSession::MaintenanceBreak | MarketSession::Closed));
     let agent_prefix = agent_order_id_prefix(&config.agent_id);
     let (tracked_exit_order_ids, tracked_entry_order_ids) = order_context::tracked(runtime_state);
+    let adjustment_store = RuntimeStateStore::from_config(config);
     let is_agent_owned = order_context::ownership(
         open_orders,
         &agent_prefix,
@@ -5757,6 +5801,13 @@ pub async fn execute_order_adjustments_with_policy(
                 }
                 match broker.replace_order(oid, &replace_req).await {
                     Ok(replaced) => {
+                        if !submission_recovery::track_patch(
+                            &adjustment_store, runtime_state, existing, &replaced,
+                            replace_req.quantity.unwrap_or(existing.quantity),
+                        ) {
+                            tracing::error!(symbol = %sym, order_id = %oid, "unconfirmed replacement or journal mismatch");
+                            continue;
+                        }
                         adjusted_count += 1;
                         let now_iso = Utc::now().to_rfc3339();
                         for plan in runtime_state.pending_exit_plans.values_mut() {
@@ -5818,7 +5869,7 @@ pub async fn execute_order_adjustments_with_policy(
                             );
                             continue;
                         }
-                        let (preview_tp, preview_sl, _) = if matches!(
+                        let (preview_tp, preview_sl, preview_sl_limit) = if matches!(
                             existing.order_type,
                             crate::risk::OrderType::Stop | crate::risk::OrderType::StopLimit
                         ) {
@@ -5878,12 +5929,30 @@ pub async fn execute_order_adjustments_with_policy(
                             );
                             continue;
                         }
-                        tracing::warn!(
-                            symbol = %sym,
-                            order_id = %oid,
-                            error = %err,
-                            "replace_order failed; attempting verified cancel+replace fallback"
+                        // Check replacement eligibility and reserve before touching the resting exit.
+                        let build_replacement = |qty| build_exit_order_intent_for_side(
+                            &sym, pos.asset_type, entry_side, qty, preview_tp, preview_sl,
+                            preview_sl_limit, broker_caps, is_extended_hours,
+                            deterministic_exit_client_order_id(
+                                "ai-adj", &format!("{run_id}-{oid}"), broker_caps.max_client_order_id_len,
+                            ),
+                            if adj.rationale.is_empty() {
+                                format!("AI exit target adjustment for {sym}")
+                            } else {
+                                adj.rationale.clone()
+                            },
                         );
+                        let Ok(preview) = build_replacement(preview_qty) else { continue };
+                        let reservation = match submission_recovery::reserve_adjustment(
+                            config, &adjustment_store, runtime_state, broker, open_orders,
+                            pre_snapshot, pos, &preview,
+                        ).await {
+                            Ok(reservation) => reservation,
+                            Err(reason) => {
+                                tracing::warn!(symbol = %sym, reason, "preserving resting exit");
+                                continue;
+                            }
+                        };
                         if let Err(cancel_err) = broker.cancel_order(oid).await {
                             tracing::warn!(
                                 symbol = %sym,
@@ -5933,7 +6002,8 @@ pub async fn execute_order_adjustments_with_policy(
                                         break;
                                     }
                                     if st.is_terminal() {
-                                        cancel_settled_safely = true;
+                                        cancel_settled_safely =
+                                            submission_recovery::confirmed_cancellation(existing, &st);
                                         break;
                                     }
                                 }
@@ -6008,46 +6078,7 @@ pub async fn execute_order_adjustments_with_policy(
                             .new_quantity
                             .unwrap_or(existing.remaining_quantity)
                             .min(fresh_qty);
-                        let cid = deterministic_exit_client_order_id(
-                            "ai-adj",
-                            &format!("{run_id}-{oid}"),
-                            broker_caps.max_client_order_id_len,
-                        );
-                        let (tp, sl, sl_lim) = if matches!(
-                            existing.order_type,
-                            crate::risk::OrderType::Stop | crate::risk::OrderType::StopLimit
-                        ) {
-                            (
-                                None,
-                                adj.new_stop_price.or(existing.stop_price),
-                                adj.new_stop_limit_price
-                                    .or(adj.new_limit_price)
-                                    .or(existing.limit_price),
-                            )
-                        } else {
-                            (
-                                adj.new_limit_price.or(existing.limit_price),
-                                adj.new_stop_price.or(existing.stop_price),
-                                adj.new_stop_limit_price,
-                            )
-                        };
-                        let intent = match build_exit_order_intent_for_side(
-                            &sym,
-                            pos.asset_type,
-                            entry_side,
-                            target_qty,
-                            tp,
-                            sl,
-                            sl_lim,
-                            broker_caps,
-                            is_extended_hours,
-                            cid,
-                            if adj.rationale.is_empty() {
-                                format!("AI exit target adjustment for {sym}")
-                            } else {
-                                adj.rationale.clone()
-                            },
-                        ) {
+                        let intent = match build_replacement(target_qty) {
                             Ok(intent) => intent,
                             Err(intent_err) => {
                                 remove_cancelled_exit_order_id(runtime_state, &sym, oid);
@@ -6080,7 +6111,7 @@ pub async fn execute_order_adjustments_with_policy(
                             );
                             continue;
                         }
-                        match broker.submit_order(&intent, Some(pos.mark_price)).await {
+                        match reservation.submit(broker, &intent, pos.mark_price).await {
                             Ok(OrderSubmission::Pending {
                                 broker_order_ref,
                                 status,
@@ -6223,22 +6254,17 @@ pub async fn execute_order_adjustments_with_policy(
                         );
                         continue;
                     }
-                    if let Err(reason) = crate::cedar_guard::authorize_broker_order(
-                        config,
-                        &intent,
-                        Some(pos.mark_price),
-                        is_kill_switch_active(config),
-                        true,
-                        true,
-                    ) {
-                        tracing::warn!(
-                            symbol = %sym,
-                            reason = %reason,
-                            "Cedar guard denied attach_exit order; skipping submit"
-                        );
-                        continue;
-                    }
-                    match broker.submit_order(&intent, Some(pos.mark_price)).await {
+                    let reservation = match submission_recovery::reserve_adjustment(
+                        config, &adjustment_store, runtime_state, broker, open_orders,
+                        pre_snapshot, pos, &intent,
+                    ).await {
+                        Ok(reservation) => reservation,
+                        Err(reason) => {
+                            tracing::warn!(symbol = %sym, reason, "skipping unsafe attach_exit");
+                            continue;
+                        }
+                    };
+                    match reservation.submit(broker, &intent, pos.mark_price).await {
                         Ok(OrderSubmission::Pending {
                             broker_order_ref, ..
                         }) => {
