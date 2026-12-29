@@ -440,5 +440,31 @@
     "news_to_rule": "Broker callback and position reconciliation audits motivated the change. No news signal was added.",
     "trap_and_tradeoff": "A fully reserved position can require another callback or broker reconciliation. Missed gains and avoided losses remain unknown.",
     "regression": "exit_manager::coverage::tests::foreign_lot_cannot_resize_or_cover_a_new_entry"
+  },
+  {
+    "id": "tactical-provider-retry-001",
+    "mandate": "short_term",
+    "before_source": "37e54eae45247624a739b5ea01d87d4dd75c73f792f9f9c7720aeca3842b85a8",
+    "after_source": "41dae0b20afead5f0c4e75ef300c0025fd5dd3b26928b63cf3fcef5f39725960",
+    "theory": "Earlier recovery may reduce missed tactical reviews during short inference outages.",
+    "algorithm": "After model HTTP 503 use a jittered 5, 10, 20, then 30 minute retry with a hard 30 minute ceiling. Preserve earlier scheduled wakes.",
+    "before": "A 30 minute tactical cycle normally waited the entire interval after an unavailable provider.",
+    "after": "First retry in 270 to 330 seconds on a 30 minute schedule. No paired return measurement.",
+    "news_to_rule": "No news classification or source rules changed. Only the cycle timer responds to provider availability.",
+    "trap_and_tradeoff": "More attempts may increase inference costs and turnover. Every attempt needs fresh market and account data.",
+    "regression": "cycle_retry::tests::tactical_outage_spreads_retries_and_keeps_retrying_at_the_cap"
+  },
+  {
+    "id": "ownership-provider-retry-001",
+    "mandate": "long_term",
+    "before_source": "37e54eae45247624a739b5ea01d87d4dd75c73f792f9f9c7720aeca3842b85a8",
+    "after_source": "41dae0b20afead5f0c4e75ef300c0025fd5dd3b26928b63cf3fcef5f39725960",
+    "theory": "An ownership review may resume earlier once a temporarily unavailable model becomes reachable.",
+    "algorithm": "Recognize typed and wrapped 503 errors, limit consecutive delays to 30 minutes and reset on recovery.",
+    "before": "An hourly ownership cycle could wait an hour after a failed decision.",
+    "after": "A recognized outage schedules a fresh cycle and successful recovery restores the ordinary interval. Returns are unproven.",
+    "news_to_rule": "No changes to headline sourcing, thesis evaluation or evidence admission.",
+    "trap_and_tradeoff": "Repeated attempts may add cost and attention to noise. A shorter wait alone cannot prove better outcomes.",
+    "regression": "cycle_retry::tests::ownership_wrapped_outage_resets_to_hourly_without_replaying_other_errors"
   }
 ]
