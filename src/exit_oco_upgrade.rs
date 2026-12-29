@@ -179,7 +179,9 @@ fn update_plan_exit_ids(
             if !p.exit_order_ids.iter().any(|id| id.trim() == new_id.trim()) {
                 p.exit_order_ids.push(new_id.to_string());
             }
-            p.status = PendingExitPlanStatus::ExitOrderPlaced;
+            if p.status != PendingExitPlanStatus::PartiallyProtected {
+                p.status = PendingExitPlanStatus::ExitOrderPlaced;
+            }
         }
         p.updated_at_utc = now;
     }) {
@@ -311,7 +313,22 @@ async fn wait_for_open_orders_clear_after_cancel(
         .map_err(|e| format!("list_open_orders failed: {e}"))
 }
 
-async fn cancel_and_confirm_non_fill(broker: &dyn Broker, sym: &str, order_ref: &str) -> bool {
+pub(crate) fn matches_cancellation(order: &OpenOrder, snap: &crate::broker::OrderStatusSnapshot) -> bool {
+    crate::exit_manager::journal::confirmed_cancel(snap)
+        && !order.client_order_id.trim().is_empty()
+        && order.broker_order_ref == snap.broker_order_ref
+        && order.client_order_id == snap.client_order_id
+        && symbols_equal(&order.symbol, &snap.symbol)
+        && order.quantity == snap.quantity && order.filled_quantity.is_zero()
+}
+
+async fn cancel_and_confirm_non_fill(broker: &dyn Broker, order: &OpenOrder) -> bool {
+    let sym = &order.symbol;
+    let order_ref = &order.broker_order_ref;
+    if order.client_order_id.trim().is_empty() || !order.quantity.is_positive()
+        || !order.filled_quantity.is_zero() {
+        return false;
+    }
     if let Err(err) = broker.cancel_order(order_ref).await {
         tracing::warn!(symbol = %sym, order_id = %order_ref, error = %err, "TP-only -> OCO upgrade aborted fail-closed on cancel_order error");
         return false;
@@ -326,11 +343,8 @@ async fn cancel_and_confirm_non_fill(broker: &dyn Broker, sym: &str, order_ref: 
                     tracing::warn!(symbol = %sym, order_id = %order_ref, status = %snap.status, filled_qty = %snap.filled_quantity, "TP-only -> OCO upgrade aborted fail-closed: order filled during cancel");
                     return false;
                 }
-                if matches!(
-                    st.as_str(),
-                    "canceled" | "cancelled" | "expired" | "done_for_day" | "rejected"
-                ) {
-                    return true;
+                if snap.is_terminal() {
+                    return matches_cancellation(order, &snap);
                 }
             }
             Err(err) => {
@@ -399,6 +413,11 @@ pub(crate) async fn try_upgrade_tp_only_exit_to_oco(
         tracing::warn!(symbol = %sym, "TP-only -> OCO upgrade skipped before cancel: missing positive mark/avg_cost");
         return UpgradeOutcome::NotApplicable;
     };
+    let exit_coid = deterministic_exit_client_order_id(
+        &plan.entry_order_id,
+        &format!("oco-up-{sym}-{abs_qty}-{}", Utc::now().timestamp_millis()),
+        caps_ref.max_client_order_id_len,
+    );
     let Ok(pre_intent) = build_exit_order_intent_for_side(
         sym,
         pos.asset_type,
@@ -409,8 +428,8 @@ pub(crate) async fn try_upgrade_tp_only_exit_to_oco(
         plan.stop_loss_limit_price,
         caps_ref,
         is_extended_hours,
-        "precheck".to_string(),
-        "precheck".to_string(),
+        exit_coid.clone(),
+        format!("Cycle-start OCO upgrade replacing TP-only simple exit for {sym}"),
     ) else {
         tracing::warn!(symbol = %sym, "TP-only -> OCO upgrade skipped before cancel: exit intent invalid");
         return UpgradeOutcome::NotApplicable;
@@ -435,14 +454,29 @@ pub(crate) async fn try_upgrade_tp_only_exit_to_oco(
     let Some(tp_orders) = collect_upgradeable_tp_orders(&fresh_open, sym, close_side, &plan) else {
         return UpgradeOutcome::NotApplicable;
     };
-    let cancel_refs: Vec<String> = tp_orders
-        .iter()
-        .map(|o| o.broker_order_ref.clone())
-        .collect();
+    if !pos.avg_cost.is_positive() {
+        return UpgradeOutcome::NotApplicable;
+    }
 
+    if let Err(err) = crate::exit_manager::journal::verify_visibility(
+        fresh_state, broker, sym, close_side, &fresh_open,
+    ).await {
+        tracing::warn!(symbol = %sym, error = %err, "prior close unresolved before OCO replacement");
+        return UpgradeOutcome::AbortedFailClosed;
+    }
+    let reservation = match crate::exit_manager::journal::Reservation::reserve(
+        state_store, fresh_state, Some(&plan), &pre_intent, pos.avg_cost, None,
+    ) {
+        Ok(reservation) => reservation,
+        Err(err) => {
+            tracing::warn!(symbol = %sym, error = %err, "skipping OCO replacement before cancellation");
+            return UpgradeOutcome::AbortedFailClosed;
+        }
+    };
     let mut cancelled_ids: Vec<String> = Vec::new();
-    for order_ref in &cancel_refs {
-        if !cancel_and_confirm_non_fill(broker, sym, order_ref).await {
+    for order in tp_orders {
+        let order_ref = &order.broker_order_ref;
+        if !cancel_and_confirm_non_fill(broker, order).await {
             update_plan_exit_ids(state_store, &plan_key, &cancelled_ids, None);
             push_unprotected(
                 outcome,
@@ -526,14 +560,6 @@ pub(crate) async fn try_upgrade_tp_only_exit_to_oco(
         return UpgradeOutcome::AbortedFailClosed;
     }
 
-    let exit_coid = deterministic_exit_client_order_id(
-        &plan.entry_order_id,
-        &format!(
-            "oco-up-{sym}-{live_abs_qty}-{}",
-            Utc::now().timestamp_millis()
-        ),
-        caps_ref.max_client_order_id_len,
-    );
     let rationale = format!(
         "Cycle-start OCO upgrade replacing TP-only simple exit for {sym} ({live_abs_qty} uncovered)"
     );
@@ -616,14 +642,15 @@ pub(crate) async fn try_upgrade_tp_only_exit_to_oco(
         return UpgradeOutcome::AbortedFailClosed;
     }
 
-    match broker.submit_order(&exit_intent, Some(entry_basis)).await {
-        Ok(sub) => {
-            let broker_order_ref = match sub {
-                OrderSubmission::Pending {
-                    broker_order_ref, ..
-                } => broker_order_ref,
-                OrderSubmission::Filled(fill) => fill.broker_order_ref,
-            };
+    match reservation.submit(broker, &exit_intent, entry_basis).await {
+        Ok(OrderSubmission::Filled(fill)) => {
+            update_plan_exit_ids(state_store, &plan_key, &cancelled_ids, None);
+            tracing::info!(symbol = %sym, order_id = %fill.broker_order_ref, "OCO replacement filled immediately");
+            // Trigger the caller's position/open-order refresh without claiming a resting exit.
+            outcome.immediate_fill = true;
+            UpgradeOutcome::Upgraded
+        }
+        Ok(OrderSubmission::Pending { broker_order_ref, .. }) => {
             tracing::info!(
                 symbol = %sym,
                 cancelled_tp_ids = ?cancelled_ids,

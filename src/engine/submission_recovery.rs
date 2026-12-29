@@ -79,6 +79,7 @@ pub(super) async fn recover(
         })?;
         if bound {
             let oid = snapshot.broker_order_ref.trim();
+            state.bind_exit(cid, &snapshot);
             state.pending_gateway_tickets.remove(cid);
             state.pending_orders.remove(cid);
             state.pending_exit_plans.remove(cid);
@@ -149,6 +150,7 @@ fn clear_rejected(state: &mut AgentRuntimeState, cid: &str, ticket: &str) -> boo
     {
         return false;
     }
+    state.reject_exit(cid);
     state.pending_gateway_tickets.remove(cid);
     state.pending_orders.remove(cid);
     state.pending_exit_plans.remove(cid);
@@ -162,6 +164,267 @@ pub(crate) fn unresolved(state: &AgentRuntimeState, symbol: &str, side: Option<O
             && symbols_equal(&r.symbol, symbol)
             && side.is_none_or(|s| s == r.side)
     })
+}
+
+/// An unresolved close may already have consumed the shares. Only a close
+/// opposite an unresolved entry may proceed without waiting for its identity.
+pub(crate) fn conflicts(
+    state: &AgentRuntimeState,
+    symbol: &str,
+    side: OrderSide,
+    reducing: bool,
+) -> bool {
+    unresolved(state, symbol, reducing.then_some(side))
+}
+
+pub(super) fn track_patch(
+    store: &RuntimeStateStore,
+    state: &mut AgentRuntimeState,
+    old: &OpenOrder,
+    new: &OrderStatusSnapshot,
+    quantity: FixedDecimal,
+) -> bool {
+    use crate::exit_manager::journal::{rekey_replacement, valid_resize};
+    let Ok(remaining) = quantity.checked_sub(old.filled_quantity) else {
+        return false;
+    };
+    if !valid_resize(old, new, remaining) {
+        return false;
+    }
+    if !state.pending_orders.contains_key(&old.broker_order_ref) {
+        return rekey_replacement(state, old, new);
+    }
+    let mut changed = false;
+    let saved = store.update(|disk| {
+        changed = disk.pending_orders.contains_key(&old.broker_order_ref)
+            && rekey_replacement(disk, old, new);
+        if changed {
+            for plan in disk.pending_exit_plans.values_mut() {
+                for id in &mut plan.exit_order_ids {
+                    if *id == old.broker_order_ref {
+                        *id = new.broker_order_ref.clone();
+                    }
+                }
+            }
+        }
+    });
+    saved.is_ok() && changed && rekey_replacement(state, old, new)
+}
+
+pub(super) fn confirmed_cancellation(open: &OpenOrder, status: &OrderStatusSnapshot) -> bool {
+    crate::broker::is_final_cancellation(&status.status)
+        && !open.broker_order_ref.trim().is_empty()
+        && status.broker_order_ref == open.broker_order_ref
+        && !open.client_order_id.trim().is_empty()
+        && status.client_order_id == open.client_order_id
+        && symbols_equal(&status.symbol, &open.symbol)
+        && status.quantity.is_positive()
+        && status.quantity == open.quantity
+        && !status.filled_quantity.is_negative()
+        && status.filled_quantity == open.filled_quantity
+        && status.filled_quantity < status.quantity
+        && (!status.filled_quantity.is_zero()
+            || (status.filled_avg_price.is_none() && status.filled_at_utc.is_none()))
+}
+
+pub(crate) async fn check_outstanding(
+    state: &AgentRuntimeState,
+    broker: &dyn Broker,
+    open: &[OpenOrder],
+    order: &OrderIntent,
+    reducing: bool,
+) -> Result<(), String> {
+    if conflicts(state, &order.symbol, order.side, reducing) {
+        return Err("prior submission awaits broker confirmation".into());
+    }
+    if reducing {
+        crate::exit_manager::journal::verify_visibility(
+            state,
+            broker,
+            &order.symbol,
+            order.side,
+            open,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn reserve_adjustment<'a>(
+    config: &AgentConfig,
+    store: &'a RuntimeStateStore,
+    before: &AgentRuntimeState,
+    broker: &dyn Broker,
+    open: &[OpenOrder],
+    snapshot: &AccountSnapshot,
+    position: &crate::risk::PositionSnapshot,
+    order: &OrderIntent,
+) -> Result<crate::exit_manager::journal::Reservation<'a>, String> {
+    check_outstanding(before, broker, open, order, true).await?;
+    broker.validate_order_for_broker(order, snapshot)?;
+    crate::cedar_guard::authorize_broker_order(
+        config,
+        order,
+        Some(position.mark_price),
+        is_kill_switch_active(config),
+        true,
+        true,
+    )?;
+    crate::exit_manager::journal::Reservation::reserve(
+        store,
+        before,
+        None,
+        order,
+        position.avg_cost,
+        None,
+    )
+}
+
+/// Capture the journal before reading broker positions. A concurrent writer
+/// may already have rebound its client key by the time preflight finishes.
+pub(crate) struct ObservedOrders {
+    keys: BTreeSet<String>,
+    last_fill: Option<String>,
+}
+
+impl ObservedOrders {
+    pub(crate) fn capture(state: &AgentRuntimeState) -> Self {
+        Self {
+            keys: state.pending_orders.keys().cloned().collect(),
+            last_fill: state.locally_recorded_fill_ids.last().cloned(),
+        }
+    }
+
+    pub(super) fn observe_own_fill(&mut self, state: &AgentRuntimeState) {
+        self.last_fill = state.locally_recorded_fill_ids.last().cloned();
+    }
+
+    fn changed(
+        &self,
+        disk: &AgentRuntimeState,
+        symbol: &str,
+        side: OrderSide,
+        reducing: bool,
+    ) -> bool {
+        disk.locally_recorded_fill_ids.last() != self.last_fill.as_ref()
+            || disk.pending_orders.iter().any(|(key, r)| {
+                !self.keys.contains(key)
+                    && symbols_equal(&r.symbol, symbol)
+                    && (!reducing || r.side == side)
+            })
+    }
+
+    // Reconcile may cancel an existing protective order. Reject a conflicting
+    // proposal before constructing its cancellation queue and recheck at POST.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn before_reconcile(
+        &self,
+        store: &RuntimeStateStore,
+        ledger: &VelocityLedger,
+        broker: &dyn Broker,
+        open: &[OpenOrder],
+        effects: &BTreeMap<String, PermissionRiskEffect>,
+        orders: Vec<OrderIntent>,
+        rejected: &mut Vec<RejectedOrder>,
+    ) -> std::io::Result<Vec<OrderIntent>> {
+        let disk = store.load()?;
+        let entries = ledger.load_entries()?;
+        let mut eligible = Vec::new();
+        for order in orders {
+            let reducing =
+                effects.get(&order.client_order_id) == Some(&PermissionRiskEffect::RiskReducing);
+            let cid = order.client_order_id.trim();
+            if cid.is_empty()
+                || cid != order.client_order_id
+                || !disk.can_journal_order()
+                || disk.pending_orders.contains_key(cid)
+                || disk
+                    .pending_orders
+                    .values()
+                    .any(|r| r.client_order_id == cid)
+                || entries.iter().any(|entry| entry.client_order_id == cid)
+                || self.changed(&disk, &order.symbol, order.side, reducing)
+                || check_outstanding(&disk, broker, open, &order, reducing)
+                    .await
+                    .is_err()
+            {
+                rejected.push(RejectedOrder {
+                    order,
+                    code: "UNRESOLVED_SUBMISSION".into(),
+                    reason: "preserving existing protection pending order reconciliation".into(),
+                });
+            } else {
+                eligible.push(order);
+            }
+        }
+        Ok(eligible)
+    }
+
+    pub(crate) fn reserve_approval(
+        &self,
+        store: &RuntimeStateStore,
+        order: PendingOrderRecord,
+        reducing: bool,
+        exit: Option<PendingExitPlan>,
+    ) -> std::io::Result<()> {
+        self.reserve(store, &order, reducing, |disk| {
+            disk.record_pending_order(&order.client_order_id, order.clone());
+            if let Some(plan) = exit {
+                disk.record_pending_exit_plan(plan);
+            }
+        })
+    }
+
+    pub(crate) fn reserve(
+        &self,
+        store: &RuntimeStateStore,
+        order: &PendingOrderRecord,
+        reducing: bool,
+        commit: impl FnOnce(&mut AgentRuntimeState),
+    ) -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind};
+        let cid = order.client_order_id.trim();
+        let mut result = Ok(());
+        let saved = store.update(|disk| {
+            if cid.is_empty() || cid != order.client_order_id {
+                result = Err(Error::new(ErrorKind::InvalidInput, "invalid client ID"));
+            } else if disk.pending_orders.contains_key(cid)
+                || disk
+                    .pending_orders
+                    .values()
+                    .any(|r| r.client_order_id == cid)
+            {
+                result = Err(Error::new(
+                    ErrorKind::AlreadyExists,
+                    "client ID already reserved",
+                ));
+            } else if !disk.can_journal_order() {
+                result = Err(Error::other("pending journal has no free slot"));
+            } else if conflicts(disk, &order.symbol, order.side, reducing)
+                || self.changed(disk, &order.symbol, order.side, reducing)
+            {
+                result = Err(Error::new(
+                    ErrorKind::WouldBlock,
+                    "order state changed during preflight",
+                ));
+            } else {
+                commit(disk);
+            }
+        })?;
+        result?;
+        if !saved.pending_orders.get(cid).is_some_and(|r| {
+            !r.completed
+                && r.client_order_id == cid
+                && r.side == order.side
+                && symbols_equal(&r.symbol, &order.symbol)
+        }) {
+            return Err(Error::other(
+                "pending order identity missing after journal update",
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn independent_fill(
@@ -180,28 +443,33 @@ pub(super) fn independent_fill(
             .any(|r| r.client_order_id == status.client_order_id)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn journal_then_submit(
     store: &RuntimeStateStore,
     state: &mut AgentRuntimeState,
+    observed: &ObservedOrders,
+    reducing: bool,
     completed: &BTreeSet<String>,
     removed: &BTreeSet<String>,
     cid: &str,
     ledger: Option<&VelocityLedger>,
     submit: impl std::future::Future<Output = Result<OrderSubmission, BrokerError>>,
 ) -> std::io::Result<Result<OrderSubmission, BrokerError>> {
-    let persisted = if state
+    let persisted = if let Some(order) = state
         .pending_orders
         .get(cid)
-        .is_some_and(|r| r.client_order_id == cid && !r.completed)
+        .filter(|r| r.client_order_id == cid && !r.completed)
     {
-        write_runtime_state(store, state, completed, removed)
+        observed.reserve(store, order, reducing, |disk| {
+            merge_runtime_state(disk, state, completed, removed);
+        })
     } else {
         Err(std::io::Error::other("pending order missing from journal"))
     };
     if let Err(err) = persisted {
         state.pending_orders.remove(cid);
         state.pending_exit_plans.remove(cid);
-        if let Some(ledger) = ledger {
+        if let Some(ledger) = ledger.filter(|_| err.kind() != std::io::ErrorKind::AlreadyExists) {
             if let Err(error) = ledger.remove_entry(cid) {
                 tracing::error!(%error, "failed to release unsent order reservation");
             }
@@ -230,6 +498,7 @@ fn bind(
         || snapshot.symbol.is_empty()
         || !symbols_equal(&snapshot.symbol, &pending.symbol)
         || side != pending.side
+        || !state.matches_exit(cid, snapshot)
         || state.pending_orders.contains_key(oid)
         || state.pending_exit_plans.get(oid).is_some_and(|plan| {
             plan.client_order_id != cid
@@ -249,6 +518,7 @@ fn bind(
             return false;
         }
     }
+    state.bind_exit(cid, snapshot);
     state.pending_gateway_tickets.remove(cid);
     if let Some(mut plan) = state.pending_exit_plans.remove(cid) {
         if !state.pending_exit_plans.contains_key(oid) {

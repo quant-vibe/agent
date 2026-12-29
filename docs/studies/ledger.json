@@ -466,5 +466,31 @@
     "news_to_rule": "No changes to headline sourcing, thesis evaluation or evidence admission.",
     "trap_and_tradeoff": "Repeated attempts may add cost and attention to noise. A shorter wait alone cannot prove better outcomes.",
     "regression": "cycle_retry::tests::ownership_wrapped_outage_resets_to_hourly_without_replaying_other_errors"
+  },
+  {
+    "id": "tactical-close-guard-001",
+    "mandate": "short_term",
+    "before_source": "41dae0b20afead5f0c4e75ef300c0025fd5dd3b26928b63cf3fcef5f39725960",
+    "after_source": "d26fa2045dac54df064112f735d1451c668851c3e7a3a5fa96be5f0cc3e58a11",
+    "theory": "One durable reservation per pending close may reduce unintended trades when a manual approval races a scheduled cycle.",
+    "algorithm": "Recheck the journal under its write lock before submitting. A same-side reservation blocks another close.",
+    "before": "Two stale readers could both authorize a close before either saw an open order.",
+    "after": "One reservation succeeds in the concurrent close regression. No paired return results.",
+    "news_to_rule": "No changes to news interpretation or entry criteria.",
+    "trap_and_tradeoff": "A delayed acknowledgment can block a legitimate second close. Track both avoided duplicates and missed exits.",
+    "regression": "engine::recovery_tests::concurrent_approval_and_daemon_reserve_only_one_close_e2e"
+  },
+  {
+    "id": "ownership-close-guard-001",
+    "mandate": "long_term",
+    "before_source": "41dae0b20afead5f0c4e75ef300c0025fd5dd3b26928b63cf3fcef5f39725960",
+    "after_source": "d26fa2045dac54df064112f735d1451c668851c3e7a3a5fa96be5f0cc3e58a11",
+    "theory": "Preserving pending exits across restarts may reduce accidental sales while allowing opposite-side risk reduction.",
+    "algorithm": "Keep ambiguous closes reserved across cycles. Require a broker acknowledgment before recording resting protection.",
+    "before": "An unresolved close could be repeated on a later review and a ticket could look like protection.",
+    "after": "The restart regression blocks a same-side close while allowing an opposite-side protective action. No paired return results.",
+    "news_to_rule": "No change to news eligibility, sourcing or interpretation.",
+    "trap_and_tradeoff": "Delayed confirmation can extend time without protection. Measure missed gains and exposure until resolution.",
+    "regression": "engine::recovery_tests::unresolved_same_side_close_survives_restart_and_allows_opposite_protection"
   }
 ]

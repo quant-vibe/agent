@@ -525,7 +525,11 @@ async fn cancel_replace_fallback_handles_cancel_err_timeout_replaced_and_snapsho
     }
     let (base_url, server) = spawn_loopback_gateway(Arc::clone(&st)).await;
     let broker = build_gateway_broker(base_url);
-    let cfg = AgentConfig::default();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = AgentConfig {
+        velocity_ledger_path: Some(dir.path().join("velocity.json").display().to_string()),
+        ..Default::default()
+    };
     let caps = default_caps();
     let snap = sample_snapshot(vec![sample_position("NVDA", "10", "130")]);
 
@@ -562,7 +566,32 @@ async fn cancel_replace_fallback_handles_cancel_err_timeout_replaced_and_snapsho
         }
     }
 
+    // Another writer reserved a close after this adjustment read the position.
+    // The existing exit must survive a failed PATCH with no further cancellation.
+    let store = quant_agent::state::RuntimeStateStore::from_config(&cfg);
+    assert!(store.load().unwrap().pending_orders.is_empty());
+    store.update(|disk| {
+        disk.record_pending_order("manual", serde_json::from_value(json!({
+            "client_order_id":"manual","symbol":"NVDA","side":OrderSide::Sell,
+            "created_at_utc":Utc::now().to_rfc3339()
+        })).unwrap());
+    }).unwrap();
+    let oid = "ord-cancel-err";
+    let mut stale = sample_runtime_with_plan("NVDA", vec![oid], "145");
+    let path = "/v1/orders/ord-cancel-err";
+    let before = st.lock().unwrap().count("DELETE", path);
+    assert_eq!(before, 1);
+    let count = execute_order_adjustments(
+        &cfg, &broker, &caps, false, &snap,
+        &[sample_open_exit(oid, "NVDA", "10", "145", "accepted")],
+        None, &BTreeSet::new(), Some(&session_ctx(MarketSession::Regular, None)),
+        "competing-close", &[sample_adjustment(oid, "NVDA", "150")], &mut stale,
+    ).await;
+    assert_eq!(count, 0);
+    assert_eq!(stale.pending_exit_plans["entry-NVDA"].exit_order_ids, [oid]);
+    assert_eq!(store.load().unwrap().pending_orders.len(), 1);
     let g = st.lock().unwrap();
+    assert_eq!(g.count("DELETE", path), before);
     assert_eq!(g.count("GET", "/v1/orders/ord-timeout"), 10);
     assert_eq!(g.count("GET", "/v1/orders/ord-replaced"), 1);
     assert_eq!(g.count("POST", "/v1/orders"), 0);
@@ -655,16 +684,19 @@ async fn cancel_replace_fallback_submit_err_flat_position_and_clean_success() {
             200,
             position_json("AAPL", "10", "200"),
         );
-        g.push(
-            "POST",
-            "/v1/orders",
-            200,
-            order_json("ord-ok-new", "AAPL", "10", "new", "new"),
-        );
+        let mut replacement = order_json("ord-ok-new", "AAPL", "10", "new", "new");
+        replacement["client_order_id"] = quant_agent::exit_manager::deterministic_exit_client_order_id(
+            "ai-adj", "run-ok-ord-ok-old", default_caps().max_client_order_id_len,
+        ).into();
+        g.push("POST", "/v1/orders", 200, replacement);
     }
     let (base_url, server) = spawn_loopback_gateway(Arc::clone(&st)).await;
     let broker = build_gateway_broker(base_url);
-    let cfg = AgentConfig::default();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = AgentConfig {
+        velocity_ledger_path: Some(dir.path().join("velocity.json").display().to_string()),
+        ..Default::default()
+    };
     let caps = default_caps();
     let snap = sample_snapshot(vec![sample_position("AAPL", "10", "200")]);
     let rth = session_ctx(MarketSession::Regular, None);

@@ -907,7 +907,7 @@ async fn exit_manager_cid_skew_quantization_scale_in_clock_and_scope() {
             "/v1/orders",
             LoopbackReply::json(
                 200,
-                &json!({ "id": "lot2-exit", "client_order_id": "exit_ag_lot-2_delta", "symbol": "AAPL", "side": "sell", "order_type": "limit", "order_class": "oco", "qty": "5", "filled_qty": "0", "status": "new" }),
+                &json!({ "id": "lot2-exit", "client_order_id": "exit_ag_lot-2_delta-5-5", "symbol": "AAPL", "side": "sell", "order_type": "limit", "order_class": "oco", "qty": "5", "filled_qty": "0", "status": "new" }),
             ),
         );
     }
@@ -1002,6 +1002,14 @@ async fn exit_manager_cid_skew_quantization_scale_in_clock_and_scope() {
         .unwrap();
     assert!(matches!(out2, ExitFillOutcome::ExitOrderPlaced { .. }));
     assert_eq!(st.lock().unwrap().count("POST", "/v1/orders"), 1);
+
+    {
+        let g = st.lock().unwrap();
+        let post = g.requests.iter().find(|r| r.method == "POST").unwrap();
+        let submitted = pb::SubmitOrderRequest::decode(post.body.as_slice()).unwrap();
+        assert_eq!(submitted.client_order_id, "exit_ag_lot-2_delta-5-5");
+        assert_eq!(submitted.qty.unwrap().units, 5);
+    }
 
     // 4. reconcile_unprotected_positions_scoped skips unmanaged symbols & skips closed live positions
     let stale_snap = AccountSnapshot {
@@ -1126,7 +1134,7 @@ async fn exit_manager_upsize_adds_filled_qty_and_skips_gateway_or_manual_exits_a
             "/v1/orders/ag-ex-1",
             LoopbackReply::json(
                 200,
-                &json!({ "id": "ag-ex-2", "client_order_id": "exit_ag_ent-nvda_auto", "symbol": "NVDA", "side": "sell", "order_type": "limit", "qty": "10", "filled_qty": "2", "status": "new" }),
+                &json!({ "id": "ag-ex-2", "client_order_id": "exit_ag_ent-nvda_auto", "symbol": "NVDA", "side": "sell", "order_type": "limit", "qty": "10", "filled_qty": "2", "status": "partially_filled" }),
             ),
         );
         // 2. Gateway-owned exit_tp_* must NOT be replaced
@@ -1166,7 +1174,7 @@ async fn exit_manager_upsize_adds_filled_qty_and_skips_gateway_or_manual_exits_a
             "/v1/orders",
             LoopbackReply::json(
                 200,
-                &json!({ "id": "ag-delta-1", "client_order_id": "exit_ag_delta", "symbol": "NVDA", "side": "sell", "order_type": "limit", "qty": "5", "filled_qty": "0", "status": "new" }),
+                &json!({ "id": "ag-delta-1", "client_order_id": "exit_ag_ent-nvda_delta-5-8", "symbol": "NVDA", "side": "sell", "order_type": "limit", "qty": "5", "filled_qty": "0", "status": "new" }),
             ),
         );
         // 3. Bare "sell" with no plan when short position exists (TSLA -4) -> AwaitingAiTargetDecision (not ClosingFillRecorded)
@@ -1248,6 +1256,14 @@ async fn exit_manager_upsize_adds_filled_qty_and_skips_gateway_or_manual_exits_a
         .await
         .unwrap();
     assert_eq!(st.lock().unwrap().count("PATCH", "/v1/orders/gw-tp-1"), 0);
+
+    {
+        let g = st.lock().unwrap();
+        let post = g.requests.iter().find(|r| r.method == "POST").unwrap();
+        let submitted = pb::SubmitOrderRequest::decode(post.body.as_slice()).unwrap();
+        assert_eq!(submitted.client_order_id, "exit_ag_ent-nvda_delta-5-8");
+        assert_eq!(submitted.qty.unwrap().units, 5);
+    }
 
     // Bare "sell" with short TSLA position and no plan -> NOT ClosingFillRecorded
     let short_ev = OrderFillCallbackEvent {

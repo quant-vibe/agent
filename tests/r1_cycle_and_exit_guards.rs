@@ -467,7 +467,7 @@ async fn reconcile_unprotected_positions_supports_shorts_and_serializes_with_on_
         g.push("GET", "/v1/orders", 200, json!({ "orders": [] }));
         g.push("GET", "/v1/orders", 200, json!({
             "orders": [{
-                "id": "exit-buy-1", "client_order_id": "exit_short_1", "plugin_id": "alpaca_paper",
+                "id": "exit-buy-1", "client_order_id": "exit_ag_ent-short-1_auto", "plugin_id": "alpaca_paper",
                 "symbol": "TSLA", "broker_symbol": "TSLA", "asset_class": "us_equity", "side": "buy",
                 "order_type": "limit", "order_class": "oco", "time_in_force": "gtc",
                 "qty": "10", "filled_qty": "0", "limit_price": "180", "status": "new",
@@ -479,7 +479,7 @@ async fn reconcile_unprotected_positions_supports_shorts_and_serializes_with_on_
             "/v1/orders",
             200,
             json!({
-                "id": "exit-buy-1", "client_order_id": "exit_short_1",
+                "id": "exit-buy-1", "client_order_id": "exit_ag_ent-short-1_auto",
                 "symbol": "TSLA", "broker_symbol": "TSLA", "asset_class": "us_equity",
                 "side": "buy", "order_type": "limit", "order_class": "oco", "time_in_force": "gtc",
                 "qty": "10", "filled_qty": "0", "limit_price": "180",

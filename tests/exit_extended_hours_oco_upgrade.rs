@@ -103,11 +103,16 @@ async fn spawn_gateway(
                                 if let Ok(dec) = pb::SubmitOrderRequest::decode(raw.as_ref()) {
                                     let is_dup = g.enforce_unique_coid
                                         && !g.seen_coids.insert(dec.client_order_id.clone());
+                                    let submitted_cid = dec.client_order_id.clone();
                                     g.submitted.push(dec);
                                     if is_dup {
                                         (422, json!({ "error": "client_order_id must be unique" }))
                                     } else {
-                                        pop_route(&mut g, m, p)
+                                        let (status, mut order) = pop_route(&mut g, m, p);
+                                        if status == 200 && order.get("client_order_id").is_some() {
+                                            order["client_order_id"] = submitted_cid.into();
+                                        }
+                                        (status, order)
                                     }
                                 } else {
                                     pop_route(&mut g, m, p)
@@ -458,7 +463,10 @@ async fn on_entry_fill_and_ai_attach_preserve_gtc_oco_during_extended_hours_and_
         .unwrap();
     assert!(matches!(fill_out, ExitFillOutcome::ExitOrderPlaced { .. }));
 
-    let cfg = AgentConfig::default();
+    let cfg = AgentConfig {
+        velocity_ledger_path: Some(dir.path().join("velocity.json").display().to_string()),
+        ..Default::default()
+    };
     let caps = BrokerCapabilities {
         supports_oco_orders: true,
         supports_extended_hours: true,
@@ -565,6 +573,7 @@ async fn reconcile_upgrades_agent_owned_tp_only_simple_limit_to_atomic_gtc_oco()
 
     let (persisted, _) = store.load_or_quarantine();
     let plan = persisted.pending_exit_plans.get("ent-spxu-up").unwrap();
+    assert_eq!(persisted.pending_orders["oco-spxu-new"].close_avg_cost, Some(fd("22.00")));
     assert_eq!(plan.exit_order_ids, vec!["oco-spxu-new".to_string()]);
     assert_eq!(plan.status, PendingExitPlanStatus::ExitOrderPlaced);
 
@@ -783,7 +792,31 @@ async fn reconcile_generates_unique_client_order_id_across_repeated_rearms_after
     .await;
     assert_eq!(out1.auto_armed_refs, vec!["oco-spxu-r1".to_string()]);
 
+    let missing = ExitOrderManager::reconcile_unprotected_positions(
+        &broker, &store, &policy, &snap, &[], Some(&ms), false,
+    ).await;
+    assert!(missing.auto_armed_refs.is_empty());
+    let first = st.lock().unwrap().submitted[0].client_order_id.clone();
+    assert_eq!(st.lock().unwrap().submitted.len(), 1);
+    // Only an exact cancellation in the broker history permits a new close.
+    {
+        let disk = store.load().unwrap();
+        let prior = &disk.pending_orders["oco-spxu-r1"];
+        assert_eq!(prior.client_order_id, first);
+        assert!(!prior.completed);
+        let mut canceled = ord_json("oco-spxu-r1", "SPXU", "oco", "canceled", "0");
+        canceled["client_order_id"] = first.into();
+        let mut g = st.lock().unwrap();
+        let history = g.routes.get_mut(&("GET".into(), "/v1/orders".into())).unwrap();
+        history.front_mut().unwrap().1["orders"] = json!([canceled]);
+        // Reconciliation refreshes the live position before it re-arms the exit.
+        let positions = g.routes.get_mut(&("GET".into(), "/v1/positions".into())).unwrap();
+        positions.front_mut().unwrap().1["positions"][0]["avg_entry_price"] = "0".into();
+    }
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    // Keep a usable mark for geometry without treating it as acquisition cost.
+    let mut snap = snap;
+    snap.positions[0].avg_cost = FixedDecimal::ZERO;
     let out2 = ExitOrderManager::reconcile_unprotected_positions(
         &broker,
         &store,
@@ -795,6 +828,7 @@ async fn reconcile_generates_unique_client_order_id_across_repeated_rearms_after
     )
     .await;
     assert_eq!(out2.auto_armed_refs, vec!["oco-spxu-r2".to_string()]);
+    assert!(store.load().unwrap().pending_orders["oco-spxu-r2"].close_avg_cost.is_none());
     assert!(out2.unprotected_holdings.is_empty());
 
     let g = st.lock().unwrap();

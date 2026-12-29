@@ -1234,6 +1234,7 @@ async fn market_cycle_fetch_ground_truth_503_blocking_and_template_version_pinni
     // 2. Market cycle fetched once + prompt injected; then 503 ground truth blocks opening BUY
     //    while allowing closing SELL + order_adjustment!
     struct BrokerWithLiveQuotes {
+        receipts: std::path::PathBuf,
         inner: TestBroker,
         quotes: BTreeMap<String, LiveQuote>,
     }
@@ -1278,7 +1279,39 @@ async fn market_cycle_fetch_ground_truth_503_blocking_and_template_version_pinni
             Ok(out)
         }
         async fn submit_order(&self, order: &OrderIntent, spot_price: Option<FixedDecimal>) -> Result<OrderSubmission, BrokerError> {
-            self.inner.submit_order(order, spot_price).await
+            let result = self.inner.submit_order(order, spot_price).await?;
+            if let OrderSubmission::Filled(fill) = &result {
+                use std::io::Write;
+                let mut file = std::fs::OpenOptions::new()
+                    .create(true).append(true).open(&self.receipts).unwrap();
+                writeln!(file, "{}", serde_json::to_string(&(order, fill)).unwrap()).unwrap();
+                file.sync_all().unwrap();
+            }
+            Ok(result)
+        }
+        async fn lookup_submission(&self, cid: &str) -> Result<(OrderStatusSnapshot, OrderSide), BrokerError> {
+            // Only the exact receipt of a completed transaction can authorize an adjustment.
+            let ledger = std::fs::read_to_string(&self.receipts)
+                .map_err(|_| BrokerError::SubmissionUnknown)?;
+            for line in ledger.lines() {
+                let (intent, fill): (OrderIntent, BrokerFill) = serde_json::from_str(line).unwrap();
+                if intent.client_order_id == cid && fill.client_fill_id == cid
+                    && fill.symbol == intent.symbol && fill.quantity == intent.quantity
+                    && fill.side == intent.side
+                {
+                    return Ok((OrderStatusSnapshot {
+                        broker_order_ref: fill.broker_order_ref,
+                        client_order_id: intent.client_order_id,
+                        symbol: fill.symbol,
+                        status: "filled".into(),
+                        quantity: intent.quantity,
+                        filled_quantity: fill.quantity,
+                        filled_avg_price: Some(fill.fill_price),
+                        filled_at_utc: Some(fill.executed_at_utc),
+                    }, fill.side));
+                }
+            }
+            Err(BrokerError::SubmissionUnknown)
         }
         async fn update_mark_prices(&self, marks: &BTreeMap<String, FixedDecimal>) {
             self.inner.update_mark_prices(marks).await
@@ -1299,6 +1332,7 @@ async fn market_cycle_fetch_ground_truth_503_blocking_and_template_version_pinni
 
     let inner_broker = TestBroker::new(100_000.0, None).unwrap();
     let broker = BrokerWithLiveQuotes {
+        receipts: tmp.path().join("fills.jsonl"),
         inner: inner_broker,
         quotes: BTreeMap::from([
             (
@@ -1481,6 +1515,11 @@ async fn market_cycle_fetch_ground_truth_503_blocking_and_template_version_pinni
         summary_503.orders_rejected
     );
     assert_eq!(summary_503.orders_adjusted, 1, "order_adjustments must survive 503");
+    let receipts = std::fs::read_to_string(&broker.receipts).unwrap();
+    assert_eq!(receipts.lines().filter(|line| {
+        let (_, fill): (OrderIntent, BrokerFill) = serde_json::from_str(line).unwrap();
+        fill.symbol == "MSFT" && fill.side == OrderSide::Sell
+    }).count(), 1);
     assert_eq!(summary_503.orders_rejected.len(), 1);
     assert_eq!(summary_503.orders_rejected[0].code, "GROUND_TRUTH_UNAVAILABLE");
 

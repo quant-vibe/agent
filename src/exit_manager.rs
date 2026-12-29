@@ -35,6 +35,7 @@ use tokio::sync::{watch, Mutex as TokioMutex, Notify, Semaphore};
 use tokio::task::JoinHandle;
 
 mod coverage;
+pub(crate) mod journal;
 
 /// Sums active open exit order `remaining_quantity` for `(symbol, side)`, deduplicating sibling
 /// legs (e.g. OCO/bracket take-profit + stop-loss) sharing a canonical `oco_group_id` by taking
@@ -191,6 +192,7 @@ pub struct UnprotectedHolding {
 #[derive(Debug, Clone, Default)]
 pub struct ReconcileExitsOutcome {
     pub auto_armed_refs: Vec<String>,
+    pub immediate_fill: bool,
     pub unprotected_holdings: Vec<UnprotectedHolding>,
 }
 
@@ -1048,12 +1050,16 @@ impl ExitOrderManager {
         // Partial-fill upsize: if a single agent-managed resting exit order is already open for
         // fewer shares/contracts than `filled_qty`, upsize it in place via `replace_order`!
         let order_qty_to_place = coverage.attach;
+        if crate::engine::submission_recovery::conflicts(&initial_state, &symbol, expected_exit_side, true) {
+            return Err("prior exit still awaits broker confirmation".into());
+        }
+        journal::verify_visibility(&initial_state, broker, &symbol, expected_exit_side, &open_orders).await?;
         if matching_closing_sells.len() == 1 && coverage.can_resize {
             let existing_exit = matching_closing_sells[0];
             let target_remaining = filled_qty.min(live);
             let target_total_qty = target_remaining
                 .checked_add(existing_exit.filled_quantity)
-                .unwrap_or(target_remaining);
+                .map_err(|_| "exit replacement quantity overflow".to_string())?;
             let replace_req = crate::cycle_guards::build_replace_order_request(
                 existing_exit,
                 Some(target_total_qty),
@@ -1062,10 +1068,7 @@ impl ExitOrderManager {
                 None,
             );
             if replace_req.quantity.is_some() {
-                if let Ok(replaced) = broker
-                    .replace_order(&existing_exit.broker_order_ref, &replace_req)
-                    .await
-                {
+                    let replaced = journal::resize(broker, existing_exit, &replace_req, target_remaining).await?;
                     let fid = fill_id.to_string();
                     let new_id = replaced.broker_order_ref.clone();
                     let next_status = if is_partial_entry {
@@ -1073,7 +1076,12 @@ impl ExitOrderManager {
                     } else {
                         PendingExitPlanStatus::ExitOrderPlaced
                     };
-                    if let Err(err) = state_store.update(|st| {
+                    let mut rebound = false;
+                    state_store.update(|st| {
+                        if !journal::rekey_replacement(st, existing_exit, &replaced) {
+                            return;
+                        }
+                        rebound = true;
                         st.mark_callback_fill_processed(&fid);
                         if let Some(ref k) = plan_key {
                             if let Some(p) = st.pending_exit_plans.get_mut(k) {
@@ -1083,13 +1091,14 @@ impl ExitOrderManager {
                                 p.updated_at_utc = Utc::now().to_rfc3339();
                             }
                         }
-                    }) {
-                        tracing::error!(fill_id = %fill_id, error = %err, "failed persisting upsized exit plan");
+                    }).map_err(|e| format!("failed saving exit replacement: {e}"))?;
+                    if !rebound {
+                        return Err("exit replacement conflicts with a journal record".into());
                     }
                     return Ok((
                         ExitFillOutcome::ExitOrderPlaced {
                             exit_order_id: replaced.broker_order_ref,
-                            client_order_id: existing_exit.client_order_id.clone(),
+                            client_order_id: replaced.client_order_id,
                             order_class: existing_exit
                                 .order_class
                                 .clone()
@@ -1100,7 +1109,6 @@ impl ExitOrderManager {
                         },
                         false,
                     ));
-                }
             }
         }
 
@@ -1219,11 +1227,15 @@ impl ExitOrderManager {
             Some(filled_avg_price),
         )?;
 
-        let submission = broker
-            .submit_order(&exit_intent, Some(filled_avg_price))
+        let submission = journal::Reservation::reserve(
+            state_store, &initial_state, existing_plan.as_ref(), &exit_intent, filled_avg_price,
+            is_partial_entry.then_some(filled_qty),
+        )?
+            .submit(broker, &exit_intent, filled_avg_price)
             .await
             .map_err(|e| format!("failed placing automatic exit order for {symbol}: {e}"))?;
 
+        let immediate_fill = matches!(&submission, OrderSubmission::Filled(_));
         let (exit_order_id, final_status) = match submission {
             OrderSubmission::Pending {
                 broker_order_ref, ..
@@ -1255,7 +1267,7 @@ impl ExitOrderManager {
                 p.take_profit_price = exit_intent.take_profit_price;
                 p.stop_loss_price = exit_intent.stop_loss_price;
                 p.stop_loss_limit_price = exit_intent.stop_loss_limit_price;
-                if !exit_id_clone.is_empty() && !p.exit_order_ids.contains(&exit_id_clone) {
+                if !immediate_fill && !exit_id_clone.is_empty() && !p.exit_order_ids.contains(&exit_id_clone) {
                     p.exit_order_ids.push(exit_id_clone);
                 }
                 p.status = final_status;
@@ -1274,7 +1286,7 @@ impl ExitOrderManager {
                 stop_loss_price: exit_intent.stop_loss_price,
                 stop_loss_limit_price: exit_intent.stop_loss_limit_price,
                 bracket_attached_natively: false,
-                exit_order_ids: if exit_id_clone.is_empty() {
+                exit_order_ids: if immediate_fill || exit_id_clone.is_empty() {
                     Vec::new()
                 } else {
                     vec![exit_id_clone]
@@ -1291,6 +1303,9 @@ impl ExitOrderManager {
             tracing::error!(fill_id = %fill_id, error = %err, "failed persisting placed exit plan");
         }
 
+        if immediate_fill {
+            return Ok((ExitFillOutcome::ClosingFillRecorded, false));
+        }
         let order_class_str = exit_intent
             .order_class
             .unwrap_or_default()
@@ -1666,7 +1681,19 @@ impl ExitOrderManager {
                 continue;
             };
             let live_cov = match broker.list_open_orders().await {
-                Ok(latest_open) => covered_exit_qty_deduped(&latest_open, &sym, close_side),
+                Ok(latest_open) => {
+                    if let Err(reason) = journal::verify_visibility(
+                        &fresh_state, broker, &sym, close_side, &latest_open,
+                    ).await {
+                        outcome.unprotected_holdings.push(UnprotectedHolding {
+                            symbol: sym, asset_type: pos.asset_type, quantity: pos.quantity,
+                            uncovered_quantity: uncovered_qty, avg_cost: pos.avg_cost,
+                            mark_price: pos.mark_price, unrealized_pnl_pct: pnl_pct, reason,
+                        });
+                        continue;
+                    }
+                    covered_exit_qty_deduped(&latest_open, &sym, close_side)
+                }
                 Err(err) => {
                     tracing::warn!(
                         symbol = %sym,
@@ -1811,7 +1838,13 @@ impl ExitOrderManager {
                 });
                 continue;
             }
-            match broker.submit_order(&exit_intent, Some(entry_basis)).await {
+            let submission = match journal::Reservation::reserve(
+                state_store, &fresh_state, Some(&plan), &exit_intent, live_pos.avg_cost, None,
+            ) {
+                Ok(reservation) => reservation.submit(broker, &exit_intent, entry_basis).await,
+                Err(err) => Err(err),
+            };
+            match submission {
                 Ok(OrderSubmission::Pending {
                     broker_order_ref, ..
                 }) => {
@@ -1821,27 +1854,10 @@ impl ExitOrderManager {
                         exit_order_id = %broker_order_ref,
                         "cycle failsafe re-armed missing resting exit from recovered AI plan"
                     );
-                    let now = Utc::now().to_rfc3339();
-                    let plan_oid = plan.entry_order_id.clone();
-                    let plan_cid = plan.client_order_id.clone();
-                    let exit_id = broker_order_ref.clone();
-                    if let Err(err) = state_store.update(|st| {
-                        let key = st.find_exit_plan_key(&plan_oid, &plan_cid);
-                        if let Some(p) = key.as_deref().and_then(|k| st.pending_exit_plans.get_mut(k))
-                        {
-                            if !exit_id.is_empty() && !p.exit_order_ids.contains(&exit_id) {
-                                p.exit_order_ids.push(exit_id);
-                            }
-                            p.status = PendingExitPlanStatus::ExitOrderPlaced;
-                            p.updated_at_utc = now;
-                        }
-                    }) {
-                        tracing::error!(symbol = %sym, error = %err, "failed persisting re-armed exit plan");
-                    }
                     outcome.auto_armed_refs.push(broker_order_ref);
                 }
-                Ok(OrderSubmission::Filled(fill)) => {
-                    outcome.auto_armed_refs.push(fill.broker_order_ref);
+                Ok(OrderSubmission::Filled(_)) => {
+                    outcome.immediate_fill = true;
                 }
                 Err(err) => {
                     tracing::warn!(

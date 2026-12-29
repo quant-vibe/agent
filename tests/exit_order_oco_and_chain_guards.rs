@@ -252,8 +252,12 @@ async fn run_single_adjustment(
     adj: OrderAdjustment,
     rt: &mut AgentRuntimeState,
 ) -> usize {
+    let dir = tempfile::tempdir().unwrap();
     execute_order_adjustments(
-        &AgentConfig::default(),
+        &AgentConfig {
+            velocity_ledger_path: Some(dir.path().join("velocity.json").display().to_string()),
+            ..Default::default()
+        },
         broker,
         &default_caps(),
         true,
@@ -326,12 +330,11 @@ async fn ext_hours_preserves_oco_bracket_and_sibling_stop_while_allowing_plain_s
             200,
             json!([{ "symbol": "AAPL", "broker_symbol": "AAPL", "asset_class": "us_equity", "qty": "10", "avg_entry_price": "200", "current_price": "205", "market_value": "2050", "unrealized_pl": "50" }]),
         );
-        g.push(
-            "POST",
-            "/v1/orders",
-            200,
-            gw_order_json("ord-simple-new", "AAPL", "day", "225", "new"),
-        );
+        let mut replacement = gw_order_json("ord-simple-new", "AAPL", "day", "225", "new");
+        replacement["client_order_id"] = quant_agent::exit_manager::deterministic_exit_client_order_id(
+            "ai-adj", "run-ext-simple-ord-simple-tp", default_caps().max_client_order_id_len,
+        ).into();
+        g.push("POST", "/v1/orders", 200, replacement);
     }
 
     let (base_url, server) = spawn_loopback_server(Arc::clone(&st)).await;

@@ -285,7 +285,7 @@ async fn order_adjustments_skip_foreign_and_gateway_exits_and_preserve_sibling_p
                 200,
                 json!({
                     "id": oid,
-                    "client_order_id": format!("exit_ag_{oid}"),
+                    "client_order_id": "exit_ag_tp",
                     "symbol": "AAPL",
                     "asset_class": "us_equity",
                     "side": "sell",
@@ -320,7 +320,9 @@ async fn order_adjustments_skip_foreign_and_gateway_exits_and_preserve_sibling_p
                 200,
                 json!({
                     "id": "ord-new-1",
-                    "client_order_id": "exit_ag_new_1",
+                    "client_order_id": quant_agent::exit_manager::deterministic_exit_client_order_id(
+                        "ai-adj", "r-tp-ag-tp", BrokerCapabilities::default().max_client_order_id_len,
+                    ),
                     "symbol": "AAPL",
                     "asset_class": "us_equity",
                     "side": "sell",
@@ -336,7 +338,11 @@ async fn order_adjustments_skip_foreign_and_gateway_exits_and_preserve_sibling_p
     .await;
 
     let broker = gateway_broker(&url, false);
-    let cfg = AgentConfig::default();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = AgentConfig {
+        velocity_ledger_path: Some(dir.path().join("velocity.json").display().to_string()),
+        ..Default::default()
+    };
     let caps = BrokerCapabilities::default();
     let snap = AccountSnapshot {
         equity_nav: fd("50000"),
@@ -1516,7 +1522,13 @@ async fn full_flow_cycle_stage_a_b_cedar_write_ahead_submit_exit_arming_adjust_c
                     200,
                     json!({
                         "id": oid,
-                        "client_order_id": format!("exit_ag_{oid}"),
+                        "client_order_id": if st.replaced.iter().any(|(id, _)| id == oid) {
+                            "exit_ag_replaced".to_string()
+                        } else {
+                            st.open_orders.iter().find(|o| o["id"] == oid)
+                                .and_then(|o| o["client_order_id"].as_str())
+                                .unwrap_or_default().to_string()
+                        },
                         "symbol": "NVDA",
                         "asset_class": "us_equity",
                         "side": "sell",
@@ -1660,6 +1672,7 @@ async fn full_flow_cycle_stage_a_b_cedar_write_ahead_submit_exit_arming_adjust_c
                 for o in &mut st.open_orders {
                     if o["id"] == oid {
                         o["limit_price"] = json!("125.00");
+                        o["client_order_id"] = json!("exit_ag_replaced");
                     }
                 }
                 (
@@ -1866,6 +1879,7 @@ async fn full_flow_cycle_stage_a_b_cedar_write_ahead_submit_exit_arming_adjust_c
         reloaded2.pending_exit_plans["ord-entry-1"].take_profit_price,
         Some(fd("125.00"))
     );
+    assert_eq!(reloaded2.pending_orders["exit-oco-1"].client_order_id, "exit_ag_replaced");
     assert_eq!(
         reloaded2.pending_exit_plans["ord-entry-1"].stop_loss_price,
         Some(fd("94.00")),
