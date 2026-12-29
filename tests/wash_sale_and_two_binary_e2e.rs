@@ -1214,12 +1214,33 @@ async fn real_two_binary_e2e_gateway_and_agent_callbacks_replace_cross_guard_and
     //    PaperSim fills immediately at $4.00 -> gateway write-ahead arms resting SELL_TO_CLOSE @ $6.50
     //    -> gateway dispatches HMAC-SHA256 signed callback to agent listener!
     let opt_sym = "AAPL261218C00200000";
+    let mut gated = block_prefs.clone();
+    gated["require_approval"] = json!(true);
+    broker.put_gateway_preferences(&gated).await.unwrap();
+    let queued = make_long_call("e2e-awaiting-ticket", opt_sym, "2", "4.00", "6.50");
+    let OrderSubmission::Pending { broker_order_ref: ticket, status, .. } =
+        broker.submit_order(&queued, Some(fd("4.00"))).await.unwrap()
+    else { panic!("gateway must queue this opening order"); };
+    assert_eq!(status, "pending_approval");
+    assert_ne!(ticket, queued.client_order_id);
+    assert!(!broker.approval_rejected(&ticket, opt_sym).await);
+    assert!(broker.lookup_submission(&queued.client_order_id).await.is_err());
+    broker.resolve_gateway_approval(&ticket, false, None).await.unwrap();
+    assert!(broker.approval_rejected(&ticket, opt_sym).await);
+    assert!(!broker.approval_rejected(&ticket, "SPY").await);
+    broker.put_gateway_preferences(&block_prefs).await.unwrap();
     let opt_order = make_long_call("e2e-opt-open-1", opt_sym, "2", "4.00", "6.50");
     let sub = broker
         .submit_order(&opt_order, Some(fd("4.00")))
         .await
         .expect("option BUY_TO_OPEN should fill via gateway");
     assert!(matches!(sub, OrderSubmission::Filled(_)), "got {sub:?}");
+
+    let (status, side) = broker.lookup_submission(&opt_order.client_order_id).await.unwrap();
+    let OrderSubmission::Filled(fill) = &sub else { unreachable!() };
+    assert_eq!(status.broker_order_ref, fill.broker_order_ref);
+    assert_eq!(status.client_order_id, opt_order.client_order_id);
+    assert_eq!(side, OrderSide::Buy);
 
     // Verify gateway armed exactly ONE resting SELL_TO_CLOSE @ $6.50!
     let open_after_fill = broker.list_open_orders().await.unwrap();

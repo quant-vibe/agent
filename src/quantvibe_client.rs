@@ -659,6 +659,16 @@ impl fmt::Debug for QuantVibeClient {
     }
 }
 
+fn route_platform_client(
+    builder: reqwest::ClientBuilder, target: &reqwest::Url, policy: UploadPolicy,
+) -> reqwest::ClientBuilder {
+    if policy == UploadPolicy::LocalOnly || is_loopback_host(target) {
+        builder.no_proxy()
+    } else {
+        builder
+    }
+}
+
 impl QuantVibeClient {
     pub fn new(api_base_url: impl Into<String>, api_key: Option<String>) -> Result<Self, QuantVibeClientError> {
         Self::new_with_policy(api_base_url, api_key, UploadPolicy::Allowlist, &[])
@@ -672,17 +682,12 @@ impl QuantVibeClient {
     ) -> Result<Self, QuantVibeClientError> {
         let raw = api_base_url.into();
         let parsed = validate_upload_target(&raw, upload_policy, allowed_upload_hosts)?;
-        let loopback_target = is_loopback_host(&parsed);
-
-        let mut builder = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(format!("quant-agent/{}", env!("CARGO_PKG_VERSION")));
-        if loopback_target {
-            builder = builder.no_proxy();
-        }
-        let http = builder.build()?;
+        let http = route_platform_client(builder, &parsed, upload_policy).build()?;
         let base = raw.trim().trim_end_matches('/').to_string();
         let cleaned_key = api_key.and_then(|k| {
             let trimmed = k.trim().to_string();
@@ -698,7 +703,7 @@ impl QuantVibeClient {
             api_key: cleaned_key,
             upload_policy,
             allowed_upload_hosts: allowed_upload_hosts.to_vec(),
-            loopback_target,
+            loopback_target: is_loopback_host(&parsed),
             allow_local_anonymous_reads: false,
             agent_id: None,
             max_retries: DEFAULT_MAX_RETRIES,
@@ -1664,6 +1669,34 @@ pub(crate) mod tests {
         let mut expected = Sha256::new();
         expected.update(b"ag-1|NVDA|BUY|nonce-1");
         assert_eq!(h1, hex::encode(expected.finalize()));
+    }
+
+    #[tokio::test]
+    async fn local_uploads_never_use_ambient_proxies() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+        let direct = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = direct.local_addr().unwrap();
+        let target = validate_upload_target(
+            &format!("http://quant-ui:{}", addr.port()), UploadPolicy::LocalOnly, &[],
+        ).unwrap();
+        let builder = reqwest::Client::builder()
+            .resolve("quant-ui", addr)
+            .proxy(reqwest::Proxy::all(format!("http://{}", proxy.local_addr().unwrap())).unwrap());
+        let client = route_platform_client(builder, &target, UploadPolicy::LocalOnly).build().unwrap();
+        let send = client.post(target).body("local").send();
+        tokio::select! {
+            _ = proxy.accept() => panic!("local upload reached a proxy"),
+            result = send => panic!("upload ended before direct connection: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("no direct upload"),
+            result = async {
+                let (mut stream, _) = direct.accept().await.unwrap();
+                let mut line = [0; 6];
+                stream.read_exact(&mut line).await.unwrap();
+                line
+            } => assert_eq!(&result, b"POST /"),
+        }
     }
 
     #[test]

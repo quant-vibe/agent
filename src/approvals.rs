@@ -395,6 +395,12 @@ impl ApprovalQueue {
         metadata: ApprovalMetadata,
     ) -> Result<PendingApprovalRecord, ApprovalError> {
         let intent_id = format!("appr-{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let mut order = order;
+        if order.client_order_id.trim().is_empty() {
+            order.client_order_id = crate::engine::compute_agent_client_order_id(
+                agent_id, &intent_id, 0, &order,
+            );
+        }
         let expires_at = i64::try_from(ttl_seconds.max(1))
             .ok()
             .and_then(ChronoDuration::try_seconds)
@@ -1013,11 +1019,11 @@ impl ApprovalQueue {
                 let fallback_spot = spot_prices.get(root).map(|d| d.to_f64());
                 match client.get_options_chain(root, None).await {
                     Ok(raw) => {
-                        if let Some(chain) = crate::engine::filter_and_curate_option_chain(
-                            &raw,
-                            root,
-                            fallback_spot,
-                            today_et,
+                        let received = approval_time(now_utc, exec_started.elapsed());
+                        let max_age = crate::engine::clamp_quote_age_secs(risk_policy.max_quote_age_seconds);
+                        if let Some(chain) = crate::engine::filter_and_curate_option_chain_inner(
+                            &raw, root, fallback_spot, today_et, None, Some((received, max_age)),
+                            Some(occ_targets),
                         ) {
                             if !spot_prices.contains_key(root)
                                 && chain.spot_price.is_finite()
@@ -1033,15 +1039,6 @@ impl ApprovalQueue {
                                     .or_insert_with(|| c.clone());
                             }
                         }
-                        let exact_contracts = crate::engine::extract_option_contracts_for_symbols(
-                            &raw,
-                            root,
-                            today_et,
-                            occ_targets,
-                        );
-                        for (occ, c) in exact_contracts {
-                            option_contracts.entry(occ).or_insert(c);
-                        }
                     }
                     Err(err) if crate::engine::is_platform_unreachable(&err) => {
                         gt_fetch_failed = true;
@@ -1056,6 +1053,20 @@ impl ApprovalQueue {
         // Real pro-forma risk effect: net ALL working orders (approve never cancels resting orders).
         let book = ProFormaBook::new(&snapshot.positions, &open_orders, None);
         let (side_kind, risk_effect) = book.classify(&rec.order);
+        if risk_effect != PermissionRiskEffect::RiskReducing {
+            let state = RuntimeStateStore::from_config(config).load().map_err(|_| {
+                ApprovalError::StageARejected {
+                    code: "JOURNAL_UNAVAILABLE".into(),
+                    reason: "cannot verify outstanding submissions".into(),
+                }
+            })?;
+            if crate::engine::submission_recovery::unresolved(&state, &rec.order.symbol, None) {
+                return Err(ApprovalError::StageARejected {
+                    code: "UNRESOLVED_SUBMISSION".into(),
+                    reason: "prior submission awaits broker confirmation".into(),
+                });
+            }
+        }
         let exposure_notional = compute_order_exposure_notional(&rec.order, live_spot);
 
         // Velocity ledger + pending approvals: fail closed whenever velocity is enforced.
@@ -1210,7 +1221,7 @@ impl ApprovalQueue {
             .map(|mins| crate::risk::reconstruct_same_session_closed_symbols(&ws_fills, now_utc, mins))
             .unwrap_or_default();
         let risk_ctx = RiskEvalContext {
-            now_utc,
+            now_utc: approval_time(now_utc, exec_started.elapsed()),
             open_orders: &open_orders,
             // Approvals never cancel resting agent-owned orders, so keep ALL open orders counted.
             agent_order_prefix: None,
@@ -1273,10 +1284,7 @@ impl ApprovalQueue {
 
         // 7. Lock-protected CAS claim (Pending -> Approved) BEFORE any broker POST, advancing
         //    `now_utc` by elapsed preflight duration so TTL expiration during slow calls is caught.
-        let claim_now = ChronoDuration::from_std(exec_started.elapsed())
-            .ok()
-            .and_then(|elapsed| now_utc.checked_add_signed(elapsed))
-            .unwrap_or(DateTime::<Utc>::MAX_UTC);
+        let claim_now = approval_time(now_utc, exec_started.elapsed());
         self.claim_pending(
             intent_id,
             &recomputed_sha,
@@ -1340,24 +1348,88 @@ impl ApprovalQueue {
             });
         }
 
-        // 10. Submit to broker and record final state
+        // Record the same client-only recovery key as the autonomous path before POST.
+        let close_avg_cost = if is_risk_reducing {
+            snapshot
+                .positions
+                .iter()
+                .find(|p| symbols_equal(&p.symbol, &approved_order.symbol))
+                .map(|p| p.avg_cost)
+                .filter(|c| c.is_positive())
+        } else {
+            None
+        };
+        let rationale = if !approved_order.rationale.trim().is_empty() {
+            approved_order.rationale.trim().to_string()
+        } else {
+            rec.explanation.trim().to_string()
+        };
+        let state_store = RuntimeStateStore::from_config(config);
+        let now_iso = Utc::now().to_rfc3339();
+        let pending_rec = PendingOrderRecord {
+            client_order_id: approved_order.client_order_id.clone(),
+            symbol: approved_order.symbol.clone(),
+            side: approved_order.side,
+            intent_commit_id: String::new(),
+            intent_reveal_nonce: String::new(),
+            close_avg_cost,
+            created_at_utc: now_iso.clone(),
+            streak_applied: false,
+            rationale: rationale.clone(),
+            run_id: rec.intent_id.clone(),
+            completed: false,
+        };
+        let is_opening_entry = !is_risk_reducing;
+        let has_explicit_exit_plan = approved_order.take_profit_price.is_some()
+            || approved_order.stop_loss_price.is_some();
+        let bracket_native = approved_order.order_class == Some(OrderClass::Bracket);
+        let exit_plan_opt = if is_opening_entry && has_explicit_exit_plan {
+            Some(PendingExitPlan {
+                entry_order_id: String::new(),
+                client_order_id: approved_order.client_order_id.clone(),
+                symbol: canonicalize_symbol(&approved_order.symbol),
+                asset_type: approved_order.asset_type,
+                side: approved_order.side,
+                qty: approved_order.quantity,
+                entry_price: approved_order.limit_price.or(Some(live_spot)),
+                take_profit_price: approved_order.take_profit_price,
+                stop_loss_price: approved_order.stop_loss_price,
+                stop_loss_limit_price: approved_order.stop_loss_limit_price,
+                bracket_attached_natively: bracket_native,
+                exit_order_ids: Vec::new(),
+                status: PendingExitPlanStatus::AwaitingEntryFill,
+                created_at_utc: now_iso.clone(),
+                updated_at_utc: now_iso,
+            })
+        } else {
+            None
+        };
+        let cid = approved_order.client_order_id.trim();
+        let mut saved = false;
+        let write = state_store.update(|state| {
+            if cid.is_empty() || !state.can_journal_order() || state.pending_orders.contains_key(cid)
+                || (is_opening_entry && crate::engine::submission_recovery::unresolved(
+                    state, &approved_order.symbol, None))
+            {
+                return;
+            }
+            state.record_pending_order(cid, pending_rec);
+            if let Some(plan) = exit_plan_opt {
+                state.record_pending_exit_plan(plan);
+            }
+            saved = true;
+        });
+        if write.is_err() || !saved {
+            ledger.remove_entry(cid)?;
+            self.revert_claim(intent_id, "unable to journal approval")?;
+            write?;
+            return Err(ApprovalError::StageARejected {
+                code: "UNRESOLVED_SUBMISSION".into(),
+                reason: "full journal, missing client ID or conflicting pending order".into(),
+            });
+        }
         match broker.submit_order(&approved_order, Some(live_spot)).await {
             Ok(mut sub) => {
-                let close_avg_cost = if is_risk_reducing {
-                    snapshot
-                        .positions
-                        .iter()
-                        .find(|p| symbols_equal(&p.symbol, &approved_order.symbol))
-                        .map(|p| p.avg_cost)
-                        .filter(|c| c.is_positive())
-                } else {
-                    None
-                };
-                let rationale = if !approved_order.rationale.trim().is_empty() {
-                    approved_order.rationale.trim().to_string()
-                } else {
-                    rec.explanation.trim().to_string()
-                };
                 let broker_ref = match &mut sub {
                     OrderSubmission::Filled(f) => {
                         if f.rationale.trim().is_empty() && !rationale.is_empty() {
@@ -1369,30 +1441,8 @@ impl ApprovalQueue {
                         broker_order_ref, ..
                     } => broker_order_ref.clone(),
                 };
-                // Persist rationale & close_avg_cost atomically under a single exclusive lock for
-                // BOTH Pending and Filled manual approvals so the next engine cycle's broker fill
-                // sync hydrates TelemetryFillProto.rationale, UiFillRecord.rationale, and closing
-                // P&L without a TOCTOU race against a concurrent cycle.
-                if !broker_ref.trim().is_empty() {
-                    let state_store = RuntimeStateStore::from_config(config);
-                    let now_iso = Utc::now().to_rfc3339();
-                    let pending_rec = PendingOrderRecord {
-                        client_order_id: approved_order.client_order_id.clone(),
-                        symbol: approved_order.symbol.clone(),
-                        side: approved_order.side,
-                        intent_commit_id: String::new(),
-                        intent_reveal_nonce: String::new(),
-                        close_avg_cost,
-                        created_at_utc: now_iso.clone(),
-                        streak_applied: false,
-                        rationale,
-                        run_id: rec.intent_id.clone(),
-                        completed: false,
-                    };
-                    let is_opening_entry = !is_risk_reducing;
-                    let has_explicit_exit_plan = approved_order.take_profit_price.is_some()
-                        || approved_order.stop_loss_price.is_some();
-                    let bracket_native = approved_order.order_class == Some(OrderClass::Bracket);
+                let queued = matches!(&sub, OrderSubmission::Pending {status, ..} if status == "pending_approval");
+                if !broker_ref.trim().is_empty() && broker_ref.trim() != cid {
                     let instant_fill_opt = match &sub {
                         OrderSubmission::Filled(f) => Some((
                             f.client_fill_id.clone(),
@@ -1402,50 +1452,31 @@ impl ApprovalQueue {
                         )),
                         OrderSubmission::Pending { .. } => None,
                     };
-                    let exit_plan_opt = if is_opening_entry && has_explicit_exit_plan {
-                        Some(PendingExitPlan {
-                            entry_order_id: broker_ref.clone(),
-                            client_order_id: approved_order.client_order_id.clone(),
-                            symbol: canonicalize_symbol(&approved_order.symbol),
-                            asset_type: approved_order.asset_type,
-                            side: approved_order.side,
-                            qty: instant_fill_opt
-                                .as_ref()
-                                .map(|(_, q, _, _)| *q)
-                                .unwrap_or(approved_order.quantity),
-                            entry_price: instant_fill_opt
-                                .as_ref()
-                                .map(|(_, _, px, _)| *px)
-                                .or(approved_order.limit_price)
-                                .or(Some(live_spot)),
-                            take_profit_price: approved_order.take_profit_price,
-                            stop_loss_price: approved_order.stop_loss_price,
-                            stop_loss_limit_price: approved_order.stop_loss_limit_price,
-                            bracket_attached_natively: bracket_native,
-                            exit_order_ids: Vec::new(),
-                            status: if bracket_native && instant_fill_opt.is_some() {
-                                PendingExitPlanStatus::ProtectedByNativeBracket
-                            } else {
-                                PendingExitPlanStatus::AwaitingEntryFill
-                            },
-                            created_at_utc: now_iso.clone(),
-                            updated_at_utc: now_iso,
-                        })
-                    } else {
-                        None
-                    };
-                    if let Err(err) = state_store.update(|rt_state| {
-                        rt_state.record_pending_order(&broker_ref, pending_rec);
-                        if let Some(plan) = exit_plan_opt {
-                            rt_state.record_pending_exit_plan(plan);
+                    if let Err(err) = state_store.update(|state| {
+                        if queued {
+                            if state.pending_orders.contains_key(cid) {
+                                state.pending_gateway_tickets.insert(cid.into(), broker_ref.clone());
+                            }
+                            return;
+                        }
+                        if let Some(pending) = state.pending_orders.remove(cid) {
+                            state.record_pending_order(&broker_ref, pending);
+                        }
+                        if let Some(mut plan) = state.pending_exit_plans.remove(cid) {
+                            plan.entry_order_id = broker_ref.clone();
+                            if let Some((_, qty, price, _)) = &instant_fill_opt {
+                                plan.qty = *qty;
+                                plan.entry_price = Some(*price);
+                                if bracket_native {
+                                    plan.status = PendingExitPlanStatus::ProtectedByNativeBracket;
+                                }
+                            }
+                            if !state.pending_exit_plans.contains_key(&broker_ref) {
+                                state.record_pending_exit_plan(plan);
+                            }
                         }
                     }) {
-                        tracing::warn!(
-                            intent_id = %intent_id,
-                            broker_order_ref = %broker_ref,
-                            error = %err,
-                            "failed to record approved order rationale / exit plan in runtime state"
-                        );
+                        tracing::warn!(%err,"failed persisting approval acknowledgment, recovery required");
                     }
                     if let Some((fill_id, fill_qty, fill_px, fill_at)) = instant_fill_opt {
                         if is_opening_entry
@@ -1524,6 +1555,10 @@ impl ApprovalQueue {
             }
             Err(err) => {
                 if is_definitive_broker_rejection(&err) {
+                    state_store.update(|state| {
+                        state.pending_orders.remove(cid);
+                        state.pending_exit_plans.remove(cid);
+                    })?;
                     if let Err(e) = ledger.remove_entry(&approved_order.client_order_id) {
                         tracing::warn!(error = %e, "failed to remove rejected approval ledger entry (conservative over-count)");
                     }
@@ -1553,7 +1588,7 @@ pub fn is_definitive_broker_rejection(err: &BrokerError) -> bool {
         | BrokerError::MissingCredentials(_)
         | BrokerError::AccountUnhealthy(_)
         | BrokerError::Decimal(_) => true,
-        BrokerError::Transport(_) | BrokerError::Io(_) | BrokerError::Json(_) => false,
+        BrokerError::SubmissionUnknown | BrokerError::Transport(_) | BrokerError::Io(_) | BrokerError::Json(_) => false,
     }
 }
 
@@ -1819,8 +1854,22 @@ pub async fn notify_pending_approval_webhook(
     Ok(())
 }
 
+fn approval_time(start: DateTime<Utc>, elapsed: std::time::Duration) -> DateTime<Utc> {
+    ChronoDuration::from_std(elapsed)
+        .ok()
+        .and_then(|delta| start.checked_add_signed(delta))
+        .unwrap_or(DateTime::<Utc>::MAX_UTC)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn approval_freshness_includes_lock_and_broker_delay() {
+        let start = chrono::DateTime::parse_from_rfc3339("2026-12-21T15:00:00Z").unwrap().to_utc();
+        let evaluated = super::approval_time(start, std::time::Duration::from_secs(301));
+        assert_eq!(evaluated.to_rfc3339(), "2026-12-21T15:05:01+00:00");
+    }
+
     use super::*;
     use crate::risk::{AssetType, OrderSide, OrderType};
 

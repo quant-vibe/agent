@@ -466,6 +466,7 @@ mod tests {
                 as_of_utc: "2026-06-01T15:00:00Z".to_string(),
                 pricing_source: "live_option_chain".to_string(),
                 calls: vec![HydratedOptionContract {
+                    quote_as_of_utc: None,
                     occ_symbol: "NVDA260619C00150000".to_string(),
                     option_type: "CALL".to_string(),
                     strike: 150.0,

@@ -634,6 +634,7 @@ fn combined_underlying_resting_open_orders_and_signed_net_delta_cap() {
     opt_contracts.insert(
         occ_call.clone(),
         HydratedOptionContract {
+            quote_as_of_utc: Some(rth_utc().to_rfc3339()),
             occ_symbol: occ_call.clone(),
             option_type: "CALL".into(),
             strike: 100.0,
@@ -650,6 +651,7 @@ fn combined_underlying_resting_open_orders_and_signed_net_delta_cap() {
     opt_contracts.insert(
         occ_put.clone(),
         HydratedOptionContract {
+            quote_as_of_utc: Some(rth_utc().to_rfc3339()),
             occ_symbol: occ_put.clone(),
             option_type: "PUT".into(),
             strike: 100.0,
@@ -1088,6 +1090,41 @@ fn option_iv_ceiling_boundaries_missing_metadata_and_closing_exemption() {
         &RiskEvalContext { now_utc: rth_utc(), live_quotes: &live_quotes, ..Default::default() },
     );
     assert_eq!(ev_close.approved.len(), 1, "closing option must be IV-exempt: {:?}", ev_close.rejected);
+
+    // Feed the raw chain through hydration and Stage A with an independent fresh book.
+    for (stamp, eligible) in [
+        (None, false),
+        (Some((rth_utc() - chrono::Duration::hours(1)).to_rfc3339()), false),
+        (Some(rth_utc().to_rfc3339()), true),
+    ] {
+        let raw = json!({
+            "status": "ok", "symbol": "AMD", "spot_price": 120.0,
+            "as_of_utc": rth_utc().to_rfc3339(),
+            "contracts": [{"option_type":"CALL", "strike":120.0, "expiration":exp,
+                "bid":4.9, "ask":5.1, "delta":0.5, "iv":0.50, "volume":1200,
+                "open_interest":4500, "quote_as_of_utc":stamp}]
+        });
+        let chain = quant_agent::engine::filter_and_curate_option_chain(
+            &raw, "AMD", None, Utc::now().with_timezone(&New_York).date_naive(),
+        ).unwrap();
+        let contracts = BTreeMap::from([(occ_call.clone(), chain.calls[0].clone())]);
+        assert_eq!(contracts[&occ_call].occ_symbol, occ_call);
+        let ctx = RiskEvalContext { now_utc: rth_utc(), live_quotes: &live_quotes,
+            require_live_option_quotes: true, option_contracts: &contracts, ..Default::default() };
+        let check = |side, intent| evaluate_order_batch_with_context(
+            &policy, &acc_held, &spots,
+            vec![make_opt_order("held", &occ_call, "CALL", "120", &exp, side, "1", "5", Some(intent))],
+            &ctx,
+        );
+        let top_up = check(OrderSide::Buy, PositionIntentKind::BuyToOpen);
+        if eligible {
+            assert_eq!(top_up.approved.len(), 1, "{:?}", top_up.rejected);
+        } else {
+            assert_eq!(top_up.rejected[0].code, "STALE_OPTION_METADATA");
+        }
+        let close = check(OrderSide::Sell, PositionIntentKind::SellToClose);
+        assert_eq!(close.approved.len(), 1, "{:?}", close.rejected);
+    }
 }
 
 #[tokio::test]
@@ -1901,6 +1938,7 @@ async fn approval_queue_hydrates_option_iv_delta_regime_and_ground_truth() {
     let hi_occ_srv = occ_hi_iv.clone();
     let ok_occ_srv = occ_ok_iv.clone();
     let exp_srv = exp.clone();
+    let observed = Utc::now().to_rfc3339();
 
     let base_url = spawn_http_router(move |path_and_q| {
         let path = path_and_q.split('?').next().unwrap_or(path_and_q);
@@ -1921,8 +1959,10 @@ async fn approval_queue_hydrates_option_iv_delta_regime_and_ground_truth() {
                 json!({
                     "symbol": "NVDA",
                     "spot_price": 100.0,
+                    "as_of_utc": observed,
                     "contracts": [
                         {
+                            "quote_as_of_utc": observed,
                             "occ_symbol": hi_occ_srv,
                             "option_type": "CALL",
                             "strike": 100.0,
@@ -1936,6 +1976,7 @@ async fn approval_queue_hydrates_option_iv_delta_regime_and_ground_truth() {
                             "open_interest": 500
                         },
                         {
+                            "quote_as_of_utc": observed,
                             "occ_symbol": ok_occ_srv,
                             "option_type": "CALL",
                             "strike": 105.0,
@@ -2164,8 +2205,26 @@ async fn approval_queue_hydrates_option_iv_delta_regime_and_ground_truth() {
     let rec_ok = queue
         .enqueue("appr-guard-agent", ExecutionEnv::Paper, ord_ok, fd("3.00"), fd("300"), vec![], "ok iv".into(), 600, now)
         .unwrap();
+    // Real cross-process lock contention must age out even a previously fresh book.
+    let mut lock_path = queue.path().as_os_str().to_owned();
+    lock_path.push(".exec");
+    let lock = quant_agent::state::acquire_exclusive_lock(
+        std::path::Path::new(&lock_path), std::time::Duration::from_secs(5),
+    ).unwrap();
+    let mut short = policy.clone();
+    short.max_quote_age_seconds = 1;
+    let release = async {
+        tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+        drop(lock);
+    };
+    let (delayed, ()) = tokio::join!(
+        queue.approve_and_execute(&rec_ok.intent_id, &rec_ok.intent_sha256, false, &cfg, &client, &broker, &short, now),
+        release,
+    );
+    assert!(matches!(&delayed, Err(ApprovalError::StageARejected {code, ..})
+        if code == "STALE_QUOTE"), "{delayed:?}");
     let res_ok = queue
-        .approve_and_execute(&rec_ok.intent_id, &rec_ok.intent_sha256, false, &cfg, &client, &broker, &policy, now)
+        .approve_and_execute(&rec_ok.intent_id, &rec_ok.intent_sha256, false, &cfg, &client, &broker, &policy, Utc::now())
         .await;
     assert!(res_ok.is_ok(), "valid hydrated option in ApprovalQueue must execute: {res_ok:?}");
 

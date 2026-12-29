@@ -1693,7 +1693,7 @@ fn parse_val_decimal(field: &str, v: Option<&Value>) -> Result<FixedDecimal, Bro
         Some(Value::Object(map)) if map.contains_key("units") || map.contains_key("nanos") => {
             let parse_i64_field = |key: &str| -> Result<i64, BrokerError> {
                 match map.get(key) {
-                    None | Some(Value::Null) => Ok(0),
+                    None => Ok(0),
                     Some(Value::Number(n)) => n.as_i64().ok_or_else(|| {
                         BrokerError::OrderRejected(format!(
                             "invalid gateway decimal {key} for `{field}`: {n}"
@@ -1819,10 +1819,7 @@ fn json_order_to_pb(o: JsonOrder) -> Result<pb::Order, BrokerError> {
         time_in_force: tif_str_to_pb(&o.time_in_force),
         qty: parse_opt_val_pb_decimal("order.qty", o.qty.as_ref())?,
         notional: parse_opt_val_pb_decimal("order.notional", o.notional.as_ref())?,
-        filled_qty: Some(fixed_to_pb_decimal(parse_val_decimal(
-            "order.filled_qty",
-            o.filled_qty.as_ref(),
-        )?)?),
+        filled_qty: parse_opt_val_pb_decimal("order.filled_qty", o.filled_qty.as_ref())?,
         filled_avg_price: parse_opt_val_pb_decimal(
             "order.filled_avg_price",
             o.filled_avg_price.as_ref(),
@@ -1962,8 +1959,16 @@ fn find_pb_order_by_ref(orders: Vec<pb::Order>, clean_ref: &str) -> Option<pb::O
     None
 }
 
+fn decode_submission(is_proto: bool, bytes: &[u8]) -> Result<pb::Order, BrokerError> {
+    let order = decode_order(is_proto, bytes).map_err(|_| BrokerError::SubmissionUnknown)?;
+    let status = order_proto_to_status(order.clone()).map_err(|_| BrokerError::SubmissionUnknown)?;
+    status.verified_submission()?;
+    Ok(order)
+}
+
 fn order_proto_to_status(o: pb::Order) -> Result<OrderStatusSnapshot, BrokerError> {
-    Ok(OrderStatusSnapshot {
+    let reported = o.filled_qty.is_some();
+    OrderStatusSnapshot {
         broker_order_ref: o.id,
         client_order_id: o.client_order_id,
         symbol: canonicalize_symbol(if !o.symbol.trim().is_empty() {
@@ -1976,7 +1981,7 @@ fn order_proto_to_status(o: pb::Order) -> Result<OrderStatusSnapshot, BrokerErro
         filled_quantity: pb_decimal_to_fixed(o.filled_qty)?,
         filled_avg_price: opt_pos_pb_decimal(o.filled_avg_price)?,
         filled_at_utc: (!o.filled_at_utc.trim().is_empty()).then_some(o.filled_at_utc),
-    })
+    }.checked(reported)
 }
 
 fn position_proto_to_snapshot(p: pb::Position) -> Result<PositionSnapshot, BrokerError> {
@@ -2397,6 +2402,23 @@ impl Broker for TradeGatewayBroker {
             }
         }
         self.capabilities()
+    }
+
+    async fn approval_rejected(&self, ticket: &str, symbol: &str) -> bool {
+        self.list_gateway_approvals().await.is_ok_and(|rows| {
+            rows.iter().any(|row| !ticket.is_empty() && row.approval_id == ticket
+                && row.status == "rejected"
+                && crate::symbols::symbols_equal(&row.canonical_symbol, symbol))
+        })
+    }
+
+    async fn lookup_submission(
+        &self,
+        client_order_id: &str,
+    ) -> Result<(OrderStatusSnapshot, OrderSide), BrokerError> {
+        let order = self.get_order_by_client_id(client_order_id).await?;
+        let side = side_from_pb(order.side).ok_or_else(|| BrokerError::OrderRejected("missing order side".into()))?;
+        Ok((order_proto_to_status(order)?, side))
     }
 
     async fn get_order_status(
@@ -3074,7 +3096,7 @@ impl Broker for TradeGatewayBroker {
                 tokio::time::sleep(self.retry_backoff(0, None)).await;
                 match self.get_order_by_client_id(trimmed_coid).await {
                     Ok(recovered) => (StatusCode::OK, true, recovered.encode_to_vec()),
-                    Err(BrokerError::HttpStatus { status: 404, .. }) => {
+                    Err(BrokerError::HttpStatus { status: 404, .. }) if status == 429 => {
                         self.send_proto_body(reqwest::Method::POST, "/v1/orders", encoded)
                             .await?
                     }
@@ -3086,7 +3108,8 @@ impl Broker for TradeGatewayBroker {
 
         // HTTP 202 ACCEPTED -> queued inside `quantvibe-trade-gateway`'s Stage B operator approval queue!
         if resp_status == StatusCode::ACCEPTED {
-            let pending = decode_pending_approval(is_proto, &bytes)?;
+            let pending = decode_pending_approval(is_proto, &bytes)
+                .map_err(|_| BrokerError::SubmissionUnknown)?;
             return Ok(OrderSubmission::Pending {
                 client_order_id: order.client_order_id.clone(),
                 broker_order_ref: if pending.approval_id.trim().is_empty() {
@@ -3094,14 +3117,11 @@ impl Broker for TradeGatewayBroker {
                 } else {
                     pending.approval_id
                 },
-                status: match pending.status.trim() {
-                    "" | "pending" => "pending_approval".to_string(),
-                    other => other.to_string(),
-                },
+                status: "pending_approval".to_string(),
             });
         }
 
-        let created = decode_order(is_proto, &bytes)?;
+        let created = decode_submission(is_proto, &bytes)?;
         let status_str = order_status_to_str(created.status, &created.raw_status);
         let status_lower = status_str.trim().to_ascii_lowercase();
         let is_terminal = matches!(
@@ -3142,8 +3162,9 @@ impl Broker for TradeGatewayBroker {
             ))
         })?;
         let notional = filled_qty
-            .checked_mul(fill_price)?
-            .checked_mul(order.asset_type.contract_multiplier())?;
+            .checked_mul(fill_price)
+            .and_then(|amount| amount.checked_mul(order.asset_type.contract_multiplier()))
+            .map_err(|_| BrokerError::SubmissionUnknown)?;
         let client_fill_id = if created.id.trim().is_empty() {
             client_id
         } else {
@@ -3496,6 +3517,46 @@ impl Broker for TradeGatewayBroker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canceled_order_requires_explicit_fill_on_both_wire_formats() {
+        let mut data = serde_json::json!({
+            "id":"order", "client_order_id":"entry", "symbol":"SPY", "status":"canceled", "qty":"3"
+        });
+        let decode = |v: &Value| {
+            let order = decode_order(false, &serde_json::to_vec(v).unwrap()).unwrap();
+            let binary = decode_order(true, &order.encode_to_vec()).unwrap();
+            let result = order_proto_to_status(order);
+            assert_eq!(result.is_ok(), order_proto_to_status(binary).is_ok());
+            result
+        };
+        assert!(decode(&data).is_err());
+        let missing = decode_submission(false, &serde_json::to_vec(&data).unwrap()).unwrap_err();
+        assert!(!crate::approvals::is_definitive_broker_rejection(&missing));
+        let malformed = decode_submission(true, &[255]).unwrap_err();
+        assert!(!crate::approvals::is_definitive_broker_rejection(&malformed));
+        data["filled_qty"] = Value::Null;
+        assert!(decode(&data).is_err());
+        for invalid in [
+            serde_json::json!({"units":null}),
+            serde_json::json!({"units":0,"nanos":null}),
+            serde_json::json!({"units":null,"nanos":null}),
+        ] {
+            data["filled_qty"] = invalid;
+            let payload = serde_json::to_vec(&data).unwrap();
+            assert!(decode_order(false, &payload).is_err());
+            let err = decode_submission(false, &payload).unwrap_err();
+            assert!(!crate::approvals::is_definitive_broker_rejection(&err));
+        }
+        data["filled_qty"] = serde_json::json!({"units":0});
+        assert!(decode(&data).unwrap().filled_quantity.is_zero());
+        data["filled_qty"] = "0".into();
+        assert!(decode(&data).unwrap().filled_quantity.is_zero());
+        data["filled_at_utc"] = "2026-12-01T19:00:00Z".into();
+        assert!(decode(&data).is_err());
+        data["filled_qty"] = "1".into();
+        assert_eq!(decode(&data).unwrap().filled_quantity, FixedDecimal::ONE);
+    }
 
     #[test]
     fn trade_gateway_url_validator_enforces_ssrf_and_https_rules() {

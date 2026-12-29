@@ -13,6 +13,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum BrokerError {
+    #[error("broker submission outcome unknown, reconciliation required")]
+    SubmissionUnknown,
     #[error("live safety 4-lock gate blocked execution: {0}")]
     LiveSafetyGateBlocked(String),
     #[error("missing or mismatched broker credentials: {0}")]
@@ -91,7 +93,39 @@ pub struct OrderStatusSnapshot {
     pub filled_at_utc: Option<String>,
 }
 
+pub(crate) fn is_final_cancellation(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "canceled" | "cancelled" | "expired" | "rejected"
+    )
+}
+
 impl OrderStatusSnapshot {
+    fn verified_submission(&self) -> Result<(), BrokerError> {
+        if self.filled_quantity.is_negative()
+            || (self.filled_quantity.is_zero()
+                && self.is_terminal() && !is_final_cancellation(&self.status))
+            || (self.is_terminal() && self.filled_quantity.is_positive()
+                && !self.filled_avg_price.is_some_and(|p| p.is_positive()))
+        {
+            return Err(BrokerError::SubmissionUnknown);
+        }
+        Ok(())
+    }
+
+    fn checked(self, reported: bool) -> Result<Self, BrokerError> {
+        if is_final_cancellation(&self.status)
+            && (!reported || self.filled_quantity.is_negative()
+                || (self.filled_quantity.is_zero()
+                    && (self.filled_at_utc.is_some() || self.filled_avg_price.is_some())))
+        {
+            return Err(BrokerError::OrderRejected(
+                "missing or inconsistent cumulative fill on canceled order".into(),
+            ));
+        }
+        Ok(self)
+    }
+
     pub fn is_terminal(&self) -> bool {
         matches!(
             self.status.trim().to_ascii_lowercase().as_str(),
@@ -292,6 +326,18 @@ pub trait Broker: Send + Sync {
     /// `supports_oco_orders`) from `trade_gateway` `/v1/plugins` when available.
     async fn fetch_active_capabilities(&self) -> BrokerCapabilities {
         self.capabilities()
+    }
+
+    async fn approval_rejected(&self, _ticket: &str, _symbol: &str) -> bool {
+        false
+    }
+
+    async fn lookup_submission(
+        &self,
+        client_order_id: &str,
+    ) -> Result<(OrderStatusSnapshot, OrderSide), BrokerError> {
+        let _ = client_order_id;
+        Err(BrokerError::OrderRejected("client order lookup unavailable".into()))
     }
 
     async fn get_order_status(

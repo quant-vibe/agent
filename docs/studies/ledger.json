@@ -414,5 +414,31 @@
     "news_to_rule": "No headline motivated this change; end-to-end audit of deterministic adapter option citation paths and server option verification caps motivated removing non-ordered option mark citations; valuation and trading rules are unchanged.",
     "trap_and_tradeoff": "Omitting non-ordered option marks from deterministic cited_metrics removes unused option quotes from Dexter telemetry verification while retaining full option details in reviewed_investments.",
     "regression": "adapters::deterministic::tests::deterministic_never_cites_non_ordered_option_marks_or_leaks_synthetic_option_packs"
+  },
+  {
+    "id": "tactical-016",
+    "mandate": "short_term",
+    "before_source": "148acfb40a4c77cd8689d022819ec4e301a62e07f0ce732aba719b110e46f412",
+    "after_source": "37e54eae45247624a739b5ea01d87d4dd75c73f792f9f9c7720aeca3842b85a8",
+    "theory": "A lost broker response should leave a recoverable intent and block conflicting entries until the broker confirms its identity.",
+    "algorithm": "Persist client IDs before submission, retain approval tickets separately, rebind broker IDs on verified lookup and keep pending fills out of realized totals until identified. Recheck quote times at receipt and approval.",
+    "before": "An acknowledgment lost after submission could detach fills from their intent. An option contract could inherit a newer chain timestamp.",
+    "after": "Persistence and gateway tests exercise refusal, reloading, callback replay and delayed approval. Unproven / research only. No paired return study.",
+    "news_to_rule": "Order and market data audits motivated the change. No news signal was added.",
+    "trap_and_tradeoff": "Unresolved submissions can block entries. Untimed option feeds lose entry coverage. Opportunity cost and avoided losses remain unknown.",
+    "regression": "engine::recovery_tests::journal_and_gateway_failure_e2e_preserves_prior_order_and_releases_only_unsent"
+  },
+  {
+    "id": "ownership-016",
+    "mandate": "long_term",
+    "before_source": "148acfb40a4c77cd8689d022819ec4e301a62e07f0ce732aba719b110e46f412",
+    "after_source": "37e54eae45247624a739b5ea01d87d4dd75c73f792f9f9c7720aeca3842b85a8",
+    "theory": "The exit protecting one lot must not be increased to protect another lot.",
+    "algorithm": "Separate reserved shares from linked coverage. Match bounded client IDs, preserve gateway exit ownership and exclude unconfirmed plans from position reconciliation.",
+    "before": "A different lot or manual order could be counted as protection for a new fill, and its target could be reused.",
+    "after": "Regression tests check mixed lots, gateway partial fills, truncated IDs and stored targets on retry. Unproven / research only. No paired return study.",
+    "news_to_rule": "Broker callback and position reconciliation audits motivated the change. No news signal was added.",
+    "trap_and_tradeoff": "A fully reserved position can require another callback or broker reconciliation. Missed gains and avoided losses remain unknown.",
+    "regression": "exit_manager::coverage::tests::foreign_lot_cannot_resize_or_cover_a_new_entry"
   }
 ]

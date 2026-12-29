@@ -365,7 +365,7 @@ impl DecisionAdapter for DeterministicAdapter {
             .collect();
 
         // Deterministic ordering: SELL/TRIM/EXIT/REDUCE first, then BUY ranked by conviction &
-        // target weight (descending) rather than raw alphabetical order, then HOLD / missing cards.
+        // target weight (descending), then HOLD or missing cards.
         prepared.sort_by(|(sym_a, _, card_a), (sym_b, _, card_b)| {
             let tier = |c: &Option<ParsedDeskCard>| -> u8 {
                 match c.as_ref().map(|p| p.action.as_str()) {
@@ -1893,6 +1893,7 @@ mod tests {
         let now = Utc::now().to_rfc3339();
         let exp = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
         let synth_call = HydratedOptionContract {
+            quote_as_of_utc: None,
             occ_symbol: "SYNTH261231C00055000".to_string(),
             option_type: "CALL".to_string(),
             strike: 55.0,
@@ -1907,6 +1908,7 @@ mod tests {
             open_interest: Some(500),
         };
         let msft_call = HydratedOptionContract {
+            quote_as_of_utc: None,
             occ_symbol: "MSFT261231C00420000".to_string(),
             option_type: "CALL".to_string(),
             strike: 420.0,

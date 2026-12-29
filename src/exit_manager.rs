@@ -34,6 +34,8 @@ use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex as TokioMutex, Notify, Semaphore};
 use tokio::task::JoinHandle;
 
+mod coverage;
+
 /// Sums active open exit order `remaining_quantity` for `(symbol, side)`, deduplicating sibling
 /// legs (e.g. OCO/bracket take-profit + stop-loss) sharing a canonical `oco_group_id` by taking
 /// the maximum remaining quantity per group rather than double-counting both legs.
@@ -869,6 +871,7 @@ impl ExitOrderManager {
             let ids_clone = armed_ids.clone();
             let plan_to_save = match existing_plan {
                 Some(mut p) => {
+                    p.entry_order_id = event.order_id.clone();
                     p.status = if is_partial_entry {
                         PendingExitPlanStatus::PartiallyProtected
                     } else {
@@ -1030,247 +1033,75 @@ impl ExitOrderManager {
                     && o.remaining_quantity.is_positive()
             })
             .collect();
-        let clean_event_oid = event.order_id.trim();
-        let expected_ag_prefix = if clean_event_oid.is_empty() {
-            None
-        } else {
-            let clean_seg: String = clean_event_oid
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                        c
-                    } else {
-                        '_'
-                    }
-                })
-                .collect();
-            Some(format!("exit_ag_{clean_seg}_"))
-        };
-        let expected_legacy_prefix = expected_ag_prefix
-            .as_deref()
-            .map(|p| format!("exit_{}", p.trim_start_matches("exit_ag_")));
-        let native_child_ids: Vec<String> = matching_closing_sells
-            .iter()
-            .filter(|o| {
-                !clean_event_oid.is_empty()
-                    && o.parent_order_id
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        == Some(clean_event_oid)
-            })
-            .map(|o| o.broker_order_ref.clone())
-            .collect();
-        let plan_owned_exit_ids: Vec<String> = matching_closing_sells
-            .iter()
-            .filter(|o| {
-                if clean_event_oid.is_empty() {
-                    return false;
-                }
-                if existing_plan.as_ref().is_some_and(|p| {
-                    p.exit_order_ids
-                        .iter()
-                        .any(|id| id.trim() == o.broker_order_ref.trim())
-                }) {
-                    return true;
-                }
-                let cid = o.client_order_id.trim();
-                expected_ag_prefix
-                    .as_deref()
-                    .is_some_and(|pref| cid.starts_with(pref))
-                    || expected_legacy_prefix
-                        .as_deref()
-                        .is_some_and(|pref| cid.starts_with(pref))
-            })
-            .map(|o| o.broker_order_ref.clone())
-            .collect();
-        let covered_sell_qty = covered_exit_qty_deduped(&open_orders, &symbol, expected_exit_side);
-        let has_matching_or_unparented_close = matching_closing_sells.iter().any(|o| {
-            o.parent_order_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .is_none_or(|pid| pid == clean_event_oid)
-        });
-        let linked_covers_fill = (!native_child_ids.is_empty() || !plan_owned_exit_ids.is_empty())
-            && covered_sell_qty >= filled_qty;
-
-        if linked_covers_fill
-            || (event.has_active_child_legs
-                && (!native_child_ids.is_empty()
-                    || (has_matching_or_unparented_close && covered_sell_qty >= filled_qty)))
-            || covered_sell_qty >= live
-        {
-            let is_native_bracket = !native_child_ids.is_empty() || event.has_active_child_legs;
-            let recorded_ids: Vec<String> = if !native_child_ids.is_empty() {
-                native_child_ids
-            } else if !plan_owned_exit_ids.is_empty() {
-                plan_owned_exit_ids
-            } else {
-                matching_closing_sells
-                    .iter()
-                    .map(|o| o.broker_order_ref.clone())
-                    .collect()
-            };
-            let now = Utc::now().to_rfc3339();
-            let fid = fill_id.to_string();
-            let rec_clone = recorded_ids.clone();
-            let resolved_status = if is_partial_entry {
-                PendingExitPlanStatus::PartiallyProtected
-            } else if is_native_bracket {
-                PendingExitPlanStatus::ProtectedByNativeBracket
-            } else {
-                PendingExitPlanStatus::ExitOrderPlaced
-            };
-            let plan_to_save = match existing_plan {
-                Some(mut p) => {
-                    p.status = resolved_status;
-                    p.bracket_attached_natively = p.bracket_attached_natively || is_native_bracket;
-                    if filled_qty.is_positive() {
-                        p.qty = filled_qty;
-                    }
-                    for id in &rec_clone {
-                        if !p.exit_order_ids.contains(id) {
-                            p.exit_order_ids.push(id.clone());
-                        }
-                    }
-                    p.updated_at_utc = now;
-                    p
-                }
-                None => PendingExitPlan {
-                    entry_order_id: event.order_id.clone(),
-                    client_order_id: event.client_order_id.clone(),
-                    symbol: symbol.clone(),
-                    asset_type,
-                    side: entry_side,
-                    qty: filled_qty,
-                    entry_price: Some(filled_avg_price),
-                    take_profit_price: matching_closing_sells.iter().find_map(|o| o.limit_price),
-                    stop_loss_price: matching_closing_sells.iter().find_map(|o| o.stop_price),
-                    stop_loss_limit_price: None,
-                    bracket_attached_natively: is_native_bracket,
-                    exit_order_ids: rec_clone,
-                    status: resolved_status,
-                    created_at_utc: now.clone(),
-                    updated_at_utc: now,
-                },
-            };
-            if let Err(err) = state_store.update(|st| {
-                st.mark_callback_fill_processed(&fid);
-                st.record_pending_exit_plan(plan_to_save.clone());
-            }) {
-                tracing::error!(fill_id = %fill_id, error = %err, "failed persisting already-protected exit plan");
-            }
-            tracing::info!(
-                symbol = %symbol,
-                entry_order_id = %event.order_id,
-                exit_order_ids = ?recorded_ids,
-                "filled entry already protected by active closing exit leg(s); skipping duplicate sell"
-            );
-            return Ok((
-                ExitFillOutcome::AlreadyProtected {
-                    exit_order_ids: recorded_ids,
-                },
-                false,
-            ));
+        let coverage = coverage::for_entry(
+            &open_orders, &symbol, expected_exit_side, &event.order_id,
+            existing_plan.as_ref().map_or(&[], |plan| plan.exit_order_ids.as_slice()),
+            filled_qty, live,
+        );
+        if !coverage.attach.is_positive() {
+            let outcome = coverage.record_verified(
+                state_store, event, &open_orders, filled_qty, filled_avg_price, entry_side, asset_type,
+            )?;
+            return Ok((outcome, false));
         }
 
         // Partial-fill upsize: if a single agent-managed resting exit order is already open for
         // fewer shares/contracts than `filled_qty`, upsize it in place via `replace_order`!
-        let uncovered_live = live
-            .checked_sub(covered_sell_qty)
-            .unwrap_or(FixedDecimal::ZERO);
-        let mut order_qty_to_place = filled_qty.min(uncovered_live);
-        if matching_closing_sells.len() == 1
-            && covered_sell_qty.is_positive()
-            && covered_sell_qty < filled_qty
-        {
+        let order_qty_to_place = coverage.attach;
+        if matching_closing_sells.len() == 1 && coverage.can_resize {
             let existing_exit = matching_closing_sells[0];
-            let existing_cid = existing_exit.client_order_id.trim();
-            let is_agent_owned_exit = !is_gateway_owned_exit_cid(existing_cid)
-                && (existing_cid.starts_with("exit_")
-                    || existing_plan.as_ref().is_some_and(|p| {
-                        p.exit_order_ids
-                            .iter()
-                            .any(|id| id.trim() == existing_exit.broker_order_ref.trim())
-                    }))
-                && existing_exit
-                    .parent_order_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .is_none_or(|pid| pid == clean_event_oid);
-            if is_agent_owned_exit {
-                let target_remaining = filled_qty.min(live);
-                let target_total_qty = target_remaining
-                    .checked_add(existing_exit.filled_quantity)
-                    .unwrap_or(target_remaining);
-                let replace_req = crate::cycle_guards::build_replace_order_request(
-                    existing_exit,
-                    Some(target_total_qty),
-                    None,
-                    None,
-                    None,
-                );
-                if replace_req.quantity.is_some() {
-                    if let Ok(replaced) = broker
-                        .replace_order(&existing_exit.broker_order_ref, &replace_req)
-                        .await
-                    {
-                        let fid = fill_id.to_string();
-                        let new_id = replaced.broker_order_ref.clone();
-                        let next_status = if is_partial_entry {
-                            PendingExitPlanStatus::PartiallyProtected
-                        } else {
-                            PendingExitPlanStatus::ExitOrderPlaced
-                        };
-                        if let Err(err) = state_store.update(|st| {
-                            st.mark_callback_fill_processed(&fid);
-                            if let Some(ref k) = plan_key {
-                                if let Some(p) = st.pending_exit_plans.get_mut(k) {
-                                    p.qty = filled_qty;
-                                    p.exit_order_ids = vec![new_id.clone()];
-                                    p.status = next_status;
-                                    p.updated_at_utc = Utc::now().to_rfc3339();
-                                }
+            let target_remaining = filled_qty.min(live);
+            let target_total_qty = target_remaining
+                .checked_add(existing_exit.filled_quantity)
+                .unwrap_or(target_remaining);
+            let replace_req = crate::cycle_guards::build_replace_order_request(
+                existing_exit,
+                Some(target_total_qty),
+                None,
+                None,
+                None,
+            );
+            if replace_req.quantity.is_some() {
+                if let Ok(replaced) = broker
+                    .replace_order(&existing_exit.broker_order_ref, &replace_req)
+                    .await
+                {
+                    let fid = fill_id.to_string();
+                    let new_id = replaced.broker_order_ref.clone();
+                    let next_status = if is_partial_entry {
+                        PendingExitPlanStatus::PartiallyProtected
+                    } else {
+                        PendingExitPlanStatus::ExitOrderPlaced
+                    };
+                    if let Err(err) = state_store.update(|st| {
+                        st.mark_callback_fill_processed(&fid);
+                        if let Some(ref k) = plan_key {
+                            if let Some(p) = st.pending_exit_plans.get_mut(k) {
+                                p.qty = filled_qty;
+                                p.exit_order_ids = vec![new_id.clone()];
+                                p.status = next_status;
+                                p.updated_at_utc = Utc::now().to_rfc3339();
                             }
-                        }) {
-                            tracing::error!(fill_id = %fill_id, error = %err, "failed persisting upsized exit plan");
                         }
-                        return Ok((
-                            ExitFillOutcome::ExitOrderPlaced {
-                                exit_order_id: replaced.broker_order_ref,
-                                client_order_id: existing_exit.client_order_id.clone(),
-                                order_class: existing_exit
-                                    .order_class
-                                    .clone()
-                                    .unwrap_or_else(|| "simple".to_string()),
-                                order_type: existing_exit.order_type.as_wire_str().to_string(),
-                                take_profit_price: existing_exit.limit_price.map(|d| d.to_string()),
-                                stop_loss_price: existing_exit.stop_price.map(|d| d.to_string()),
-                            },
-                            false,
-                        ));
+                    }) {
+                        tracing::error!(fill_id = %fill_id, error = %err, "failed persisting upsized exit plan");
                     }
+                    return Ok((
+                        ExitFillOutcome::ExitOrderPlaced {
+                            exit_order_id: replaced.broker_order_ref,
+                            client_order_id: existing_exit.client_order_id.clone(),
+                            order_class: existing_exit
+                                .order_class
+                                .clone()
+                                .unwrap_or_else(|| "simple".to_string()),
+                            order_type: existing_exit.order_type.as_wire_str().to_string(),
+                            take_profit_price: existing_exit.limit_price.map(|d| d.to_string()),
+                            stop_loss_price: existing_exit.stop_price.map(|d| d.to_string()),
+                        },
+                        false,
+                    ));
                 }
-                // Replace unsupported/failed on this entry's exit -> only cover uncovered delta
-                // without double-counting shares already covered by this entry's resting exit.
-                order_qty_to_place = filled_qty
-                    .checked_sub(covered_sell_qty)
-                    .unwrap_or(FixedDecimal::ZERO)
-                    .min(uncovered_live);
             }
-        }
-        if !order_qty_to_place.is_positive() {
-            let ids: Vec<String> = matching_closing_sells
-                .iter()
-                .map(|o| o.broker_order_ref.clone())
-                .collect();
-            let fid = fill_id.to_string();
-            if let Err(err) = state_store.update(|st| st.mark_callback_fill_processed(&fid)) {
-                tracing::error!(fill_id = %fill_id, error = %err, "failed marking zero-delta fill processed");
-            }
-            return Ok((ExitFillOutcome::AlreadyProtected { exit_order_ids: ids }, false));
         }
 
         // 4. Resolve target & stop prices strictly from the AI's stored `PendingExitPlan`.
@@ -1328,7 +1159,7 @@ impl ExitOrderManager {
                 (None, true, false)
             }
         };
-        let cid_tag = if covered_sell_qty.is_positive() {
+        let cid_tag = if !matching_closing_sells.is_empty() {
             format!("delta-{order_qty_to_place}-{filled_qty}")
         } else {
             "auto".to_string()
@@ -1526,6 +1357,10 @@ impl ExitOrderManager {
 
         let mut outcomes = Vec::new();
         for plan in awaiting {
+            // Client-only intentions are resolved by the cycle before reconciliation.
+            if plan.entry_order_id.trim().is_empty() {
+                continue;
+            }
             let snap = match broker.get_order_status(&plan.entry_order_id).await {
                 Ok(s) => s,
                 Err(err) => {
@@ -1758,9 +1593,9 @@ impl ExitOrderManager {
                 .pending_exit_plans
                 .values()
                 .filter(|p| {
-                    symbols_equal(&p.symbol, &sym)
+                    fresh_state.can_reconcile_plan(p)
+                        && symbols_equal(&p.symbol, &sym)
                         && p.side == entry_side
-                        && !p.status.is_terminal()
                         && (p.take_profit_price.is_some() || p.stop_loss_price.is_some())
                 })
                 .max_by(|a, b| crate::state::cmp_rfc3339_opt(&a.updated_at_utc, &b.updated_at_utc))

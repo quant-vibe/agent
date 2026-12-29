@@ -1481,7 +1481,7 @@ async fn approvals_sha_ttl_408_pending_webhook_and_execution_guards() {
     ] {
         std::fs::write(&q2_path, orig_json.replace(needle, repl)).unwrap();
         let err = q2
-            .approve_and_execute(&rec_t.intent_id, &rec_t.intent_sha256, false, &cfg, &client, &broker_paper, &policy, now)
+            .approve_and_execute(&rec_t.intent_id, &rec_t.intent_sha256, false, &cfg, &client, &broker_paper, &policy, Utc::now())
             .await
             .unwrap_err();
         assert!(matches!(err, ApprovalError::Sha256Mismatch(_)), "tamper {needle}: {err:?}");
@@ -1491,7 +1491,7 @@ async fn approvals_sha_ttl_408_pending_webhook_and_execution_guards() {
     // 7. Expired GT pack spot fallback fails closed with MissingLiveSpot.
     state.lock().unwrap().gt_expired = true;
     let err_gt = q2
-        .approve_and_execute(&rec_t.intent_id, &rec_t.intent_sha256, false, &cfg, &client, &broker_paper, &policy, now)
+        .approve_and_execute(&rec_t.intent_id, &rec_t.intent_sha256, false, &cfg, &client, &broker_paper, &policy, Utc::now())
         .await
         .unwrap_err();
     assert!(matches!(err_gt, ApprovalError::MissingLiveSpot(_)), "{err_gt:?}");
@@ -1501,7 +1501,7 @@ async fn approvals_sha_ttl_408_pending_webhook_and_execution_guards() {
     cfg.manage_only_configured_symbols = true;
     cfg.symbols.clear();
     let err_empty = q2
-        .approve_and_execute(&rec_t.intent_id, &rec_t.intent_sha256, false, &cfg, &client, &broker_paper, &policy, now)
+        .approve_and_execute(&rec_t.intent_id, &rec_t.intent_sha256, false, &cfg, &client, &broker_paper, &policy, Utc::now())
         .await
         .unwrap_err();
     assert!(
@@ -1515,7 +1515,7 @@ async fn approvals_sha_ttl_408_pending_webhook_and_execution_guards() {
     //    even when RiskPolicy omits max_order_notional_usd.
     cfg.risk_overrides.max_daily_gross_notional_usd = Some(50.0);
     let err_cedar = q2
-        .approve_and_execute(&rec_t.intent_id, &rec_t.intent_sha256, false, &cfg, &client, &broker_paper, &policy, now)
+        .approve_and_execute(&rec_t.intent_id, &rec_t.intent_sha256, false, &cfg, &client, &broker_paper, &policy, Utc::now())
         .await
         .unwrap_err();
     assert!(
@@ -1528,8 +1528,9 @@ async fn approvals_sha_ttl_408_pending_webhook_and_execution_guards() {
     //     slow preflight is caught by claim_pending.
     let q_exp_path = tmp.path().join("approvals_exp.json");
     let q_exp = ApprovalQueue::new(&q_exp_path);
+    let expiry_start = Utc::now();
     let rec_exp = q_exp
-        .enqueue("ag", ExecutionEnv::Paper, o1.clone(), fd("100"), fd("100"), vec![], "x".into(), 1, now)
+        .enqueue("ag", ExecutionEnv::Paper, o1.clone(), fd("100"), fd("100"), vec![], "x".into(), 1, expiry_start)
         .unwrap();
     // Pre-lock the sibling `.exec.lock` to verify approve_and_execute respects it across handles.
     let exec_lock_path = tmp.path().join("approvals_exp.json.exec.lock");
@@ -1559,7 +1560,7 @@ async fn approvals_sha_ttl_408_pending_webhook_and_execution_guards() {
             &client,
             &broker_paper,
             &policy,
-            now + ChronoDuration::milliseconds(900),
+            expiry_start + ChronoDuration::milliseconds(900),
         )
         .await
         .unwrap_err();
@@ -1577,7 +1578,7 @@ async fn approvals_sha_ttl_408_pending_webhook_and_execution_guards() {
         .enqueue("ag", ExecutionEnv::Paper, short_ord, fd("100"), fd("500"), vec![], "short".into(), 600, now)
         .unwrap();
     let (done_s, _) = q2
-        .approve_and_execute(&rec_s.intent_id, &rec_s.intent_sha256, false, &cfg, &client, &broker_paper, &policy, now)
+        .approve_and_execute(&rec_s.intent_id, &rec_s.intent_sha256, false, &cfg, &client, &broker_paper, &policy, Utc::now())
         .await
         .unwrap();
     assert_eq!(done_s.status, PendingApprovalStatus::Submitted);
@@ -1607,7 +1608,7 @@ async fn approvals_sha_ttl_408_pending_webhook_and_execution_guards() {
     )
     .unwrap();
     let err_ds = q_live
-        .approve_and_execute(&rec_l.intent_id, &rec_l.intent_sha256, true, &cfg_live, &client, &broker_live, &policy, now)
+        .approve_and_execute(&rec_l.intent_id, &rec_l.intent_sha256, true, &cfg_live, &client, &broker_live, &policy, Utc::now())
         .await
         .unwrap_err();
     assert!(
@@ -1636,7 +1637,7 @@ async fn approvals_sha_ttl_408_pending_webhook_and_execution_guards() {
         .enqueue("ag", ExecutionEnv::Paper, buy_2, fd("100"), fd("200"), vec![], "cap".into(), 600, now)
         .unwrap();
     let err_cap = q2
-        .approve_and_execute(&rec_cap.intent_id, &rec_cap.intent_sha256, false, &cfg, &client, &broker_paper, &policy, now)
+        .approve_and_execute(&rec_cap.intent_id, &rec_cap.intent_sha256, false, &cfg, &client, &broker_paper, &policy, Utc::now())
         .await
         .unwrap_err();
     assert!(
@@ -1683,7 +1684,7 @@ async fn approvals_sha_ttl_408_pending_webhook_and_execution_guards() {
     ws_policy.wash_sale_policy = quant_agent::wash_sale::WashSalePolicy::Warn;
     // Gateway /v1/orders POST isn't registered -> returns broker HTTP 404 only AFTER wash-sale dedup & Stage A pass.
     let res_ws = q2
-        .approve_and_execute(&rec_ws.intent_id, &rec_ws.intent_sha256, false, &cfg, &client, &gw_broker, &ws_policy, now)
+        .approve_and_execute(&rec_ws.intent_id, &rec_ws.intent_sha256, false, &cfg, &client, &gw_broker, &ws_policy, Utc::now())
         .await;
     assert!(!matches!(res_ws, Err(ApprovalError::StageARejected { .. })), "{res_ws:?}");
 

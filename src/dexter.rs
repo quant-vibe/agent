@@ -911,6 +911,7 @@ mod tests {
         pack.expires_at_utc = "2026-06-01T16:00:00Z".to_string();
         pack.hydrated_options = vec![
             HydratedOptionContract {
+                quote_as_of_utc: None,
                 occ_symbol: "NVDA260619C00150000".to_string(),
                 option_type: "CALL".to_string(),
                 strike: 150.0,
@@ -925,6 +926,7 @@ mod tests {
                 open_interest: Some(4500),
             },
             HydratedOptionContract {
+                quote_as_of_utc: None,
                 occ_symbol: "NVDA260619P00145000".to_string(),
                 option_type: "PUT".to_string(),
                 strike: 145.0,
