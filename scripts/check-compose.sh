@@ -11,6 +11,9 @@ for file in docker-compose.yml docker-compose.byoa.yml; do
     exit 1
   fi
   config=$(render)
+  if [[ -n "${EXPECTED_QUANT_AGENT_IMAGE:-}" ]]; then
+    jq -e --arg expected "$EXPECTED_QUANT_AGENT_IMAGE" '.services["quant-agent"].image == $expected' <<<"$config"
+  fi
   jq -e '.services["quant-agent"] as $a | .services["quantvibe-trade-gateway"] as $g |
     $a.build == null and $g.build == null and
     $a.environment.TRADE_GATEWAY_TOKEN == "configuration-check-only" and
