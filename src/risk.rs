@@ -2148,6 +2148,9 @@ pub struct RiskEvalContext<'a> {
     pub instrument_inverse_flags: &'a BTreeMap<String, bool>,
     /// True when platform ground-truth fetch failed (`503`/5xx/unreachable) for this cycle.
     pub ground_truth_unavailable: bool,
+    /// Active per-symbol opening cooldowns (`symbol -> (rejection_code, cooldown_until_utc)`),
+    /// e.g. `SYMBOL_REJECTION_COOLDOWN` or `SYMBOL_CONSECUTIVE_LOSS_COOLDOWN`.
+    pub symbol_cooldowns: &'a BTreeMap<String, (String, DateTime<Utc>)>,
 }
 
 impl Default for RiskEvalContext<'static> {
@@ -2156,6 +2159,7 @@ impl Default for RiskEvalContext<'static> {
         static EMPTY_QUOTES: BTreeMap<String, LiveQuote> = BTreeMap::new();
         static EMPTY_OPT_CONTRACTS: BTreeMap<String, HydratedOptionContract> = BTreeMap::new();
         static EMPTY_INV_FLAGS: BTreeMap<String, bool> = BTreeMap::new();
+        static EMPTY_SYM_COOLDOWNS: BTreeMap<String, (String, DateTime<Utc>)> = BTreeMap::new();
         Self {
             now_utc: Utc::now(),
             open_orders: &[],
@@ -2181,6 +2185,7 @@ impl Default for RiskEvalContext<'static> {
             desk_cards: None,
             instrument_inverse_flags: &EMPTY_INV_FLAGS,
             ground_truth_unavailable: false,
+            symbol_cooldowns: &EMPTY_SYM_COOLDOWNS,
         }
     }
 }
@@ -4295,6 +4300,23 @@ pub(crate) fn evaluate_for_mandate(
         }
 
         if !is_risk_reducing {
+            if let Some((cool_code, until)) = ctx
+                .symbol_cooldowns
+                .get(&order.symbol)
+                .or_else(|| {
+                    let root = symbol_underlying_root(&order.symbol);
+                    ctx.symbol_cooldowns.get(&root)
+                })
+                .filter(|(_, until)| *until > ctx.now_utc)
+            {
+                let msg = format!(
+                    "opening order on {} blocked by active cooldown ({cool_code}) until {}",
+                    order.symbol,
+                    until.to_rfc3339()
+                );
+                rejected.push(reject(order, cool_code, &msg));
+                continue;
+            }
             if let Some(max_risk_pct) = policy.max_trade_risk_pct_nav {
                 if !max_risk_pct.is_positive() {
                     rejected.push(reject(
@@ -4351,6 +4373,35 @@ pub(crate) fn evaluate_for_mandate(
                                 order,
                                 "ARITHMETIC_ERROR",
                                 "max_trade_risk_pct_nav computation overflow",
+                            ));
+                            continue;
+                        }
+                    }
+                } else if order.asset_type == AssetType::Option && order.side == OrderSide::Buy {
+                    // Unstopped long options risk 100% of total premium paid (including overnight gaps).
+                    let full_premium_res = order
+                        .quantity
+                        .checked_mul(effective_price)
+                        .and_then(|v| v.checked_mul(order.asset_type.contract_multiplier()));
+                    let max_risk_usd_res = equity_nav.checked_mul(max_risk_pct);
+                    match (full_premium_res, max_risk_usd_res) {
+                        (Ok(premium_risk_usd), Ok(max_risk_usd)) => {
+                            if premium_risk_usd > max_risk_usd {
+                                rejected.push(reject(
+                                    order,
+                                    "MAX_TRADE_RISK_EXCEEDED",
+                                    &format!(
+                                        "unstopped long option full premium risk {premium_risk_usd} exceeds max_trade_risk_pct_nav cap {max_risk_usd} ({max_risk_pct} of equity {equity_nav})"
+                                    ),
+                                ));
+                                continue;
+                            }
+                        }
+                        _ => {
+                            rejected.push(reject(
+                                order,
+                                "ARITHMETIC_ERROR",
+                                "max_trade_risk_pct_nav option premium overflow",
                             ));
                             continue;
                         }
@@ -6964,7 +7015,7 @@ mod tests {
     fn short_term_alpha_post_mortem_guardrails_block_option_oversize_underlying_stack_spread_and_usd_daily_loss() {
         let tpl = crate::templates::get_bundled_template("system-short-term-alpha")
             .expect("bundled short-term-alpha template must exist");
-        assert_eq!(tpl.version, "1.6.0");
+        assert_eq!(tpl.version, "1.7.0");
         assert!(!tpl.body_markdown.contains("100% realized win rate"));
         assert!(tpl.body_markdown.contains(">= 1.5:1"));
         assert!(tpl.body_markdown.contains("RTH Anti-Panic-Sell Discipline"));
@@ -6975,7 +7026,7 @@ mod tests {
         assert_eq!(tpl.risk_profile.max_trade_risk_pct_nav, Some(0.015));
         assert!((tpl.risk_profile.max_single_position_pct - 0.20).abs() < 1e-9);
         assert!((tpl.risk_profile.max_options_allocation_pct - 0.15).abs() < 1e-9);
-        assert_eq!(tpl.risk_profile.max_single_option_position_pct, Some(0.05));
+        assert_eq!(tpl.risk_profile.max_single_option_position_pct, Some(0.02));
         assert_eq!(tpl.risk_profile.max_daily_drawdown_pct, Some(0.025));
         assert_eq!(tpl.risk_profile.max_orders_per_cycle, 5);
 
@@ -7083,16 +7134,16 @@ mod tests {
         assert_eq!(e_stack.rejected[0].code, "MAX_SINGLE_POSITION_EXCEEDED");
         assert!(e_stack.rejected[0].reason.contains("combined underlying exposure for APP"));
 
-        // 3. Single option contract exceeding 5% NAV ($12,300 > $5,000) -> MAX_SINGLE_OPTION_POSITION_EXCEEDED
+        // 3. Single option contract exceeding 2% NAV ($2,500 > $2,000) -> MAX_SINGLE_OPTION_POSITION_EXCEEDED
         let e_single_opt = evaluate_order_batch(
             &policy,
             &base_snap,
             &spots,
-            vec![mk_opt("o-big", &nvda_occ, "12", "5.00", "150", "10.00", "4.00")],
+            vec![mk_opt("o-big", &nvda_occ, "5", "5.00", "150", "10.00", "4.00")],
         );
         assert_eq!(e_single_opt.rejected[0].code, "MAX_SINGLE_OPTION_POSITION_EXCEEDED");
 
-        // 4. Clean 4% NAV option on uncorrelated NVDA with tight 4% spread -> APPROVED
+        // 4. Clean 2% NAV option on uncorrelated NVDA with tight 4% spread -> APPROVED
         let mut tight_quotes = BTreeMap::new();
         tight_quotes.insert(
             nvda_occ.clone(),
@@ -7131,7 +7182,7 @@ mod tests {
             &policy,
             &base_snap,
             &spots,
-            vec![mk_opt("o-ok", &nvda_occ, "8", "5.00", "150", "10.00", "3.75")],
+            vec![mk_opt("o-ok", &nvda_occ, "4", "5.00", "150", "10.00", "3.75")],
             &tight_ctx,
         );
         assert_eq!(e_ok.approved.len(), 1, "rejected: {:?}", e_ok.rejected);

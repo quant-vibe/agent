@@ -1287,6 +1287,8 @@ struct PipelineRuntime {
     cumulative_realized_pnl: FixedDecimal,
     pending_exit_plans: BTreeMap<String, crate::state::PendingExitPlan>,
     now_override: Option<DateTime<Utc>>,
+    symbol_cooldowns: BTreeMap<String, (String, DateTime<Utc>)>,
+    telemetry_enabled: bool,
 }
 
 /// Resolves the active approval `RiskPolicy` using `ExecutionEnv::Live` / `broker.is_live()`
@@ -2285,7 +2287,12 @@ pub(crate) async fn run_cycle_with_events(
                 continue;
             }
             if !ground_truth_sub_blocked {
-                match client.get_ground_truth(&sym_upper).await {
+                let gt_res = if !opts.dry_run && telemetry_enabled {
+                    client.fetch_and_persist_ground_truth(&sym_upper).await
+                } else {
+                    client.get_ground_truth(&sym_upper).await
+                };
+                match gt_res {
                     Ok(pack) => {
                         gt_402_streak = 0;
                         gt_last_402_pack = None;
@@ -2378,7 +2385,12 @@ pub(crate) async fn run_cycle_with_events(
     {
         let bench = canonicalize_symbol(&config.benchmark_symbol);
         if !bench.is_empty() && !symbols.contains(&bench) {
-            match client.get_ground_truth(&bench).await {
+            let gt_res = if !opts.dry_run && telemetry_enabled {
+                client.fetch_and_persist_ground_truth(&bench).await
+            } else {
+                client.get_ground_truth(&bench).await
+            };
+            match gt_res {
                 Ok(pack) => {
                     ground_truth.insert(bench, pack);
                 }
@@ -2755,6 +2767,9 @@ pub(crate) async fn run_cycle_with_events(
     let kill_switch_active = is_kill_switch_active(config);
     let live_4lock_confirmed = opts.allow_live
         && (config.confirm_live_trading || env_is_truthy("QUANTVIBE_CONFIRM_LIVE_TRADING"));
+    let active_symbol_cooldowns = runtime_state.active_symbol_cooldowns(
+        effective_now_override.unwrap_or_else(Utc::now),
+    );
     let mut pipeline_rt = PipelineRuntime {
         kill_switch_active,
         turbo_revoked,
@@ -2774,6 +2789,8 @@ pub(crate) async fn run_cycle_with_events(
         cumulative_realized_pnl: runtime_state.cumulative_realized_pnl(),
         pending_exit_plans: runtime_state.pending_exit_plans.clone(),
         now_override: effective_now_override,
+        symbol_cooldowns: active_symbol_cooldowns.clone(),
+        telemetry_enabled: !opts.dry_run && telemetry_enabled,
     };
 
     let mut eval = evaluate_decision_pipeline(
@@ -3017,8 +3034,19 @@ pub(crate) async fn run_cycle_with_events(
         ground_truth: Some(&temp_ctx.ground_truth),
         desk_cards: Some(&temp_ctx.desk_cards),
         ground_truth_unavailable,
+        symbol_cooldowns: &active_symbol_cooldowns,
         ..Default::default()
     };
+
+    if !opts.dry_run {
+        for rej in &rejected_orders {
+            runtime_state.record_symbol_rejection_cooldown(
+                &rej.order.symbol,
+                &rej.code,
+                now_utc,
+            );
+        }
+    }
 
     // 8. Local DLP pre-flight scan BEFORE any telemetry push or broker commit
     if telemetry_enabled {
@@ -3777,7 +3805,40 @@ pub(crate) async fn run_cycle_with_events(
         } else {
             Some(agent_prefix.as_str())
         };
-        match broker.list_recent_fills(fill_prefix).await {
+        let mut recent_fills_res = broker.list_recent_fills(fill_prefix).await;
+        // Fallback for broker fill streams (e.g. Alpaca `/v2/account/activities/FILL`) that omit
+        // `client_order_id`: recover fills strictly matched by tracked `broker_order_ref` in
+        // `pending_orders` or `pending_exit_plans` without ever leaking foreign account fills.
+        if let Ok(ref mut prefixed_fills) = recent_fills_res {
+            if fill_prefix.is_some()
+                && (!runtime_state.pending_orders.is_empty()
+                    || !runtime_state.pending_exit_plans.is_empty())
+            {
+                if let Ok(unfiltered) = broker.list_recent_fills(None).await {
+                    let seen_ids: HashSet<String> = prefixed_fills
+                        .iter()
+                        .map(|f| f.client_fill_id.clone())
+                        .collect();
+                    for f in unfiltered {
+                        if seen_ids.contains(&f.client_fill_id) {
+                            continue;
+                        }
+                        let oref = f.broker_order_ref.trim();
+                        let tracked_ref = !oref.is_empty()
+                            && (runtime_state.pending_orders.contains_key(oref)
+                                || runtime_state.replaced_exit_refs.contains_key(oref)
+                                || runtime_state.pending_exit_plans.values().any(|p| {
+                                    p.entry_order_id.trim() == oref
+                                        || p.exit_order_ids.iter().any(|eid| eid.trim() == oref)
+                                }));
+                        if tracked_ref {
+                            prefixed_fills.push(f);
+                        }
+                    }
+                }
+            }
+        }
+        match recent_fills_res {
             Ok(recent_fills) => {
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
                 for mut f in recent_fills {
@@ -4548,7 +4609,12 @@ async fn evaluate_decision_pipeline(
             }
             if !gt_sub_blocked && !platform_unreachable && !temp_ctx.ground_truth.contains_key(sym)
             {
-                match client.get_ground_truth(sym).await {
+                let gt_res = if rt.telemetry_enabled {
+                    client.fetch_and_persist_ground_truth(sym).await
+                } else {
+                    client.get_ground_truth(sym).await
+                };
+                match gt_res {
                     Ok(pack) => {
                         temp_ctx.ground_truth.insert(sym.clone(), pack);
                     }
@@ -4915,6 +4981,7 @@ async fn evaluate_decision_pipeline(
         ground_truth: Some(&temp_ctx.ground_truth),
         desk_cards: Some(&temp_ctx.desk_cards),
         ground_truth_unavailable: effective_gt_unavailable,
+        symbol_cooldowns: &rt.symbol_cooldowns,
         ..Default::default()
     };
 
@@ -5738,12 +5805,18 @@ pub async fn execute_order_adjustments_with_policy(
                     tracing::warn!(symbol = %sym, order_id = %oid, "skipping order_adjustment: resting order not found");
                     continue;
                 };
-                if !is_agent_owned(existing) {
+                let is_tracked_gw_exit = order_context::is_agent_tracked_gateway_exit(
+                    existing,
+                    runtime_state,
+                    &tracked_exit_order_ids,
+                    &tracked_entry_order_ids,
+                );
+                if !is_agent_owned(existing) && !is_tracked_gw_exit {
                     tracing::warn!(
                         symbol = %sym,
                         order_id = %oid,
                         client_order_id = %existing.client_order_id,
-                        "skipping order_adjustment: resting order is foreign or gateway-owned"
+                        "skipping order_adjustment: resting order is foreign/manual"
                     );
                     continue;
                 }
@@ -6724,6 +6797,7 @@ async fn reconcile_open_orders(
             desk_cards: base_risk_ctx.desk_cards,
             instrument_inverse_flags: base_risk_ctx.instrument_inverse_flags,
             ground_truth_unavailable: base_risk_ctx.ground_truth_unavailable,
+            symbol_cooldowns: base_risk_ctx.symbol_cooldowns,
         };
         let re_eval = evaluate_for_mandate(
             risk_policy,

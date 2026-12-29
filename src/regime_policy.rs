@@ -740,13 +740,23 @@ fn check_inverse_flag_in_json(v: &Value) -> Option<bool> {
             return Some(f < 0.0);
         }
     }
-    for key in ["asset_class", "entity_type"] {
+    for key in ["asset_class", "entity_type", "instrument_type"] {
         if let Some(s) = v.get(key).and_then(Value::as_str) {
             let low = s.trim().to_ascii_lowercase();
             if low == "inverse_etf" {
                 return Some(true);
-            } else if low == "equity" {
+            } else if matches!(
+                low.as_str(),
+                "equity" | "us_equity" | "stock" | "common_stock"
+            ) {
                 return Some(false);
+            }
+        }
+    }
+    for nested in ["decision_card", "quote"] {
+        if let Some(obj) = v.get(nested).filter(|n| n.is_object()) {
+            if let Some(flag) = check_inverse_flag_in_json(obj) {
+                return Some(flag);
             }
         }
     }

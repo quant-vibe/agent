@@ -23,7 +23,9 @@ use std::{
 };
 
 const COOLDOWN: chrono::Duration = chrono::Duration::minutes(3);
+const SYMBOL_LARGE_MOVE_COOLDOWN: chrono::Duration = chrono::Duration::minutes(15);
 const MAX_AGE: i64 = 300;
+const MAX_REVIEW_QUOTE_SPREAD_RATIO: f64 = 0.05;
 
 pub(crate) const GUIDANCE: &str = "For each price_review.watched symbol with a fresh quote, set meaningful price alerts in its run_analysis.reviewed_investments entry. Include key_metrics with label review_above (breakout above current price) and/or review_below (pullback or invalidation below current price), value an absolute positive decimal price string. Choose evidence-based levels for your investment horizon. Ownership alerts require a valuation or thesis review. Avoid reacting to routine short-term noise. Omit unsupported levels. Each review replaces prior levels. These are review alerts only, separate from orders, stops and targets. Check price_review.hits first, verify against fresh evidence and reassess the thesis before acting. A hit alone never justifies a trade.\n\n";
 
@@ -145,6 +147,22 @@ fn observation(symbol: &str, v: &Value, now: DateTime<Utc>, age: i64) -> Option<
         .ok()?;
     let price = extract_quote_price(v)?;
     price.to_decimal_value().ok()?;
+    // Reject phantom wide-spread quotes (e.g. thin paper IEX 5%–14% bid-ask flicker)
+    // so spread noise never triggers spurious LargeMove LLM wakes.
+    if let (Some(bid), Some(ask)) = (
+        v.get("bid").or_else(|| v.get("bid_price")).and_then(Value::as_f64),
+        v.get("ask").or_else(|| v.get("ask_price")).and_then(Value::as_f64),
+    ) {
+        if bid.is_finite() && ask.is_finite() && bid > 0.0 && ask > 0.0 {
+            if ask < bid {
+                return None;
+            }
+            let mid = (bid + ask) * 0.5;
+            if mid > 0.0 && ((ask - bid) / mid) > MAX_REVIEW_QUOTE_SPREAD_RATIO {
+                return None;
+            }
+        }
+    }
     Some(Observation {
         price,
         at,
@@ -465,11 +483,25 @@ impl Scope {
 pub(crate) struct Watcher {
     health: crate::review_log::Health,
     last: Option<DateTime<Utc>>,
+    last_symbol_large_move: BTreeMap<String, DateTime<Utc>>,
 }
 
 impl Watcher {
     fn ready(&self, now: DateTime<Utc>) -> bool {
         self.last.is_none_or(|at| now - at >= COOLDOWN)
+    }
+
+    pub(crate) fn filter_symbol_cooldowns(&self, hits: Vec<Hit>, now: DateTime<Utc>) -> Vec<Hit> {
+        hits.into_iter()
+            .filter(|h| {
+                if h.reason != Reason::LargeMove {
+                    return true;
+                }
+                self.last_symbol_large_move
+                    .get(&h.symbol)
+                    .is_none_or(|at| now - *at >= SYMBOL_LARGE_MOVE_COOLDOWN)
+            })
+            .collect()
     }
 
     fn finish_confirm_round(&mut self, confirmed: &[Hit], candidates: usize, now: DateTime<Utc>) {
@@ -480,6 +512,11 @@ impl Watcher {
         // Always stamp cooldown after a confirm round (whether triggered or all filtered out /
         // membership fetch failed) so persistent candidate hits cannot hammer the watchlist API.
         self.last = Some(now);
+        for h in confirmed {
+            if h.reason == Reason::LargeMove {
+                self.last_symbol_large_move.insert(h.symbol.clone(), now);
+            }
+        }
         if !confirmed.is_empty() {
             self.health.record("prices", "triggered", confirmed.len());
         }
@@ -519,7 +556,8 @@ impl Watcher {
                 continue;
             };
             scope.establish_missing_baselines(&quotes, Utc::now());
-            let (hits, usable) = scope.scan(&quotes, Utc::now());
+            let (raw_hits, usable) = scope.scan(&quotes, Utc::now());
+            let hits = self.filter_symbol_cooldowns(raw_hits, Utc::now());
             if hits.is_empty() {
                 let state = if usable == 0 {
                     "no_fresh_quotes"
@@ -833,6 +871,58 @@ mod tests {
         watcher.finish_confirm_round(&[], 1, later);
         assert!(!watcher.ready(later + chrono::Duration::seconds(15)));
         assert!(watcher.ready(later + COOLDOWN));
+    }
+
+    #[test]
+    fn observation_rejects_wide_spread_phantom_quotes_and_watcher_enforces_per_symbol_large_move_cooldown() {
+        let now = Utc::now();
+        let wide = json!({
+            "symbol": "TENB",
+            "price": 59.50,
+            "bid": 55.50,
+            "ask": 63.50,
+            "source": "alpaca_iex",
+            "as_of_utc": now.to_rfc3339()
+        });
+        assert!(
+            observation("TENB", &wide, now, 300).is_none(),
+            "13.4% phantom spread quote must be rejected from price review observations"
+        );
+
+        let tight = json!({
+            "symbol": "TENB",
+            "price": 59.50,
+            "bid": 59.45,
+            "ask": 59.55,
+            "source": "yahoo_v8_live",
+            "as_of_utc": now.to_rfc3339()
+        });
+        assert!(
+            observation("TENB", &tight, now, 300).is_some(),
+            "0.17% tight spread quote must be accepted"
+        );
+
+        let mut w = Watcher::default();
+        let hit = Hit {
+            symbol: "DRI".into(),
+            reason: Reason::LargeMove,
+            baseline: Price::from_str_exact("245.50").unwrap(),
+            level: None,
+            observed: Price::from_str_exact("253.78").unwrap(),
+            as_of_utc: now,
+        };
+        w.finish_confirm_round(std::slice::from_ref(&hit), 1, now);
+        assert!(
+            w.filter_symbol_cooldowns(vec![hit.clone()], now + chrono::Duration::minutes(5))
+                .is_empty(),
+            "repeated LargeMove within 15m must be suppressed"
+        );
+        assert_eq!(
+            w.filter_symbol_cooldowns(vec![hit], now + chrono::Duration::minutes(16))
+                .len(),
+            1,
+            "LargeMove after 15m cooldown must be permitted"
+        );
     }
 }
 

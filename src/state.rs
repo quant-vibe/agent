@@ -980,8 +980,122 @@ pub struct AgentRuntimeState {
     /// Last synced Cloud watchlist & bound quant strategy pool for offline/standalone resilience.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_watchlist_pool: Option<CachedWatchlistPool>,
+    /// Per-symbol rejection cooldowns (`canonical_symbol -> (reason_code, cooldown_until_rfc3339)`),
+    /// preventing repeated failed proposals on wide-spread or regime-blocked symbols (e.g. `TENB`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub symbol_rejection_cooldowns: BTreeMap<String, SymbolCooldownEntry>,
+    /// Per-symbol consecutive realized-loss streak tracking (`canonical_symbol -> streak`),
+    /// triggering a 24h re-entry cooldown after 2 consecutive losing closes on the same symbol.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub symbol_loss_streaks: BTreeMap<String, SymbolLossStreak>,
     #[serde(default)]
     pub updated_at_utc: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SymbolCooldownEntry {
+    pub code: String,
+    pub until_utc: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SymbolLossStreak {
+    pub consecutive_losses: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooldown_until_utc: Option<String>,
+}
+
+/// Duration to cool down a symbol after repeated opening rejections (`EXCESSIVE_QUOTE_SPREAD` / `REGIME_*`).
+pub const SYMBOL_REJECTION_COOLDOWN_MINS: i64 = 60;
+/// Number of consecutive realized losses on the same symbol before enforcing a 24h cooldown.
+pub const SYMBOL_CONSECUTIVE_LOSS_THRESHOLD: u32 = 2;
+/// Cooldown window after hitting `SYMBOL_CONSECUTIVE_LOSS_THRESHOLD` consecutive losses on a symbol.
+pub const SYMBOL_CONSECUTIVE_LOSS_COOLDOWN_HOURS: i64 = 24;
+
+impl AgentRuntimeState {
+    /// Record a per-symbol rejection cooldown when an opening order fails for persistent spread or
+    /// regime metadata reasons so the agent does not thrash on the same ticker every cycle.
+    pub fn record_symbol_rejection_cooldown(&mut self, symbol: &str, code: &str, now: DateTime<Utc>) {
+        let sym = crate::symbols::canonicalize_symbol(symbol);
+        if sym.is_empty() {
+            return;
+        }
+        let coolable = code == "EXCESSIVE_QUOTE_SPREAD"
+            || code.starts_with("REGIME_");
+        if !coolable {
+            return;
+        }
+        let until = (now + ChronoDuration::minutes(SYMBOL_REJECTION_COOLDOWN_MINS)).to_rfc3339();
+        self.symbol_rejection_cooldowns.insert(
+            sym,
+            SymbolCooldownEntry {
+                code: code.to_string(),
+                until_utc: until,
+            },
+        );
+    }
+
+    /// Update per-symbol consecutive realized-loss streak on a closing fill; after 2 consecutive
+    /// losses on the same ticker, arm a 24-hour re-entry cooldown.
+    pub fn record_symbol_fill_outcome(
+        &mut self,
+        symbol: &str,
+        outcome: FillOutcome,
+        now: DateTime<Utc>,
+    ) {
+        let sym = crate::symbols::canonicalize_symbol(symbol);
+        if sym.is_empty() {
+            return;
+        }
+        match outcome {
+            FillOutcome::Loss => {
+                let entry = self.symbol_loss_streaks.entry(sym).or_default();
+                entry.consecutive_losses = entry.consecutive_losses.saturating_add(1);
+                if entry.consecutive_losses >= SYMBOL_CONSECUTIVE_LOSS_THRESHOLD {
+                    entry.cooldown_until_utc = Some(
+                        (now + ChronoDuration::hours(SYMBOL_CONSECUTIVE_LOSS_COOLDOWN_HOURS))
+                            .to_rfc3339(),
+                    );
+                }
+            }
+            FillOutcome::NonLoss => {
+                self.symbol_loss_streaks.remove(&sym);
+            }
+            FillOutcome::Neutral => {}
+        }
+    }
+
+    /// Prune expired cooldown entries and return active per-symbol cooldowns `(code, until_utc)`.
+    pub fn active_symbol_cooldowns(&mut self, now: DateTime<Utc>) -> BTreeMap<String, (String, DateTime<Utc>)> {
+        let mut active: BTreeMap<String, (String, DateTime<Utc>)> = BTreeMap::new();
+        self.symbol_rejection_cooldowns.retain(|sym, entry| {
+            match DateTime::parse_from_rfc3339(&entry.until_utc) {
+                Ok(dt) if dt.with_timezone(&Utc) > now => {
+                    active.insert(
+                        sym.clone(),
+                        ("SYMBOL_REJECTION_COOLDOWN".to_string(), dt.with_timezone(&Utc)),
+                    );
+                    true
+                }
+                _ => false,
+            }
+        });
+        for (sym, streak) in &mut self.symbol_loss_streaks {
+            if let Some(ref until) = streak.cooldown_until_utc {
+                if let Ok(dt) = DateTime::parse_from_rfc3339(until) {
+                    let utc = dt.with_timezone(&Utc);
+                    if utc > now {
+                        active
+                            .entry(sym.clone())
+                            .or_insert(("SYMBOL_CONSECUTIVE_LOSS_COOLDOWN".to_string(), utc));
+                        continue;
+                    }
+                }
+                streak.cooldown_until_utc = None;
+            }
+        }
+        active
+    }
 }
 
 fn default_runtime_schema() -> u32 {
@@ -1458,7 +1572,9 @@ impl AgentRuntimeState {
         if rec.streak_applied {
             return;
         }
-        self.apply_fill_outcome(classify_fill_outcome(fill, rec.close_avg_cost));
+        let outcome = classify_fill_outcome(fill, rec.close_avg_cost);
+        self.apply_fill_outcome(outcome);
+        self.record_symbol_fill_outcome(&fill.symbol, outcome, Utc::now());
         if let Some(r) = self.pending_orders.get_mut(&key) {
             r.streak_applied = true;
         }

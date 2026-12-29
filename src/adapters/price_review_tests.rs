@@ -264,3 +264,90 @@ fn ownership_foreign_brackets_reserve_only_their_symbol_across_prompt_paths() {
         ctx.permission_summary.as_ref().unwrap().summary_text
     );
 }
+
+#[test]
+fn gateway_tracked_exits_do_not_freeze_holdings_in_review_reservations_while_foreign_orders_do() {
+    use crate::{
+        config::ExecutionEnv,
+        decimal::FixedDecimal,
+        engine::decision_input,
+        permission::build_permission_prompt_summary,
+        risk::{AssetType, OrderSide},
+        state::{AgentRuntimeState, PendingExitPlan, PendingExitPlanStatus},
+    };
+    let mut ctx = sample_cycle_ctx();
+    ctx.permission_summary = Some(build_permission_prompt_summary(
+        None,
+        ExecutionEnv::Paper,
+        ctx.account.equity_nav,
+        &Default::default(),
+        false,
+        chrono::Utc::now(),
+    ));
+    let gw_exit: crate::broker::OpenOrder = serde_json::from_value(serde_json::json!({
+        "broker_order_ref": "gw-sl-1",
+        "client_order_id": "exit_sl_anf_1",
+        "symbol": "ANF",
+        "asset_type": "EQUITY",
+        "side": "SELL",
+        "order_type": "STOP",
+        "quantity": "40",
+        "filled_quantity": "0",
+        "remaining_quantity": "40",
+        "stop_price": "170.00",
+        "status": "new"
+    }))
+    .unwrap();
+    let manual_foreign: crate::broker::OpenOrder = serde_json::from_value(serde_json::json!({
+        "broker_order_ref": "manual-1",
+        "client_order_id": "human-manual-order",
+        "symbol": "NVDA",
+        "asset_type": "EQUITY",
+        "side": "SELL",
+        "order_type": "LIMIT",
+        "quantity": "10",
+        "filled_quantity": "0",
+        "remaining_quantity": "10",
+        "limit_price": "200.00",
+        "status": "new"
+    }))
+    .unwrap();
+    ctx.open_orders = vec![gw_exit, manual_foreign];
+
+    let mut state = AgentRuntimeState::default();
+    state.pending_exit_plans.insert(
+        "entry-anf-1".into(),
+        PendingExitPlan {
+            entry_order_id: "entry-anf-1".into(),
+            client_order_id: "qv-ag-anf".into(),
+            symbol: "ANF".into(),
+            asset_type: AssetType::Equity,
+            side: OrderSide::Buy,
+            qty: FixedDecimal::from_str_exact("40").unwrap(),
+            entry_price: Some(FixedDecimal::from_str_exact("180.00").unwrap()),
+            take_profit_price: Some(FixedDecimal::from_str_exact("210.00").unwrap()),
+            stop_loss_price: Some(FixedDecimal::from_str_exact("170.00").unwrap()),
+            stop_loss_limit_price: None,
+            bracket_attached_natively: false,
+            exit_order_ids: vec!["gw-sl-1".into()],
+            status: PendingExitPlanStatus::ExitOrderPlaced,
+            created_at_utc: chrono::Utc::now().to_rfc3339(),
+            updated_at_utc: chrono::Utc::now().to_rfc3339(),
+        },
+    );
+
+    let view = decision_input(&ctx, &state, "qv-ag-");
+    let text = &view.permission_summary.as_ref().unwrap().summary_text;
+    assert!(
+        text.contains("Do not propose any order or adjustment for NVDA"),
+        "foreign manual order on NVDA must stay strictly reserved: {text}"
+    );
+    assert!(
+        !text.contains("Do not propose any order or adjustment for ANF"),
+        "agent-tracked gateway exit on ANF must NOT freeze ANF: {text}"
+    );
+    assert!(
+        text.contains("Gateway-protected exits active for ANF"),
+        "expected gateway-protected note for ANF: {text}"
+    );
+}

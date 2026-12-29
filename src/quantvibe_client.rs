@@ -1001,6 +1001,57 @@ impl QuantVibeClient {
         }
     }
 
+    /// Fetch and immediately pin the ground-truth snapshot into `platform.db` (`POST /api/v1/platform/ground-truth/{sym}`)
+    /// at decision-cycle start (`T0`), returning the exact persisted `GroundTruthPackProto` so multi-replica
+    /// verification always resolves the `snapshot_id` even after a 2-3 minute LLM cycle.
+    /// Falls back transparently to strictly read-only `get_ground_truth` when unauthenticated or if the
+    /// replica does not support `POST` persistence (`403`/`405`/`501`/`503`).
+    pub async fn fetch_and_persist_ground_truth(
+        &self,
+        symbol: &str,
+    ) -> Result<GroundTruthPackProto, QuantVibeClientError> {
+        if !self.has_api_key() {
+            return self.get_ground_truth(symbol).await;
+        }
+        let canon = canonicalize_symbol(symbol);
+        if canon.is_empty() {
+            return self.get_ground_truth(symbol).await;
+        }
+        let path = format!("/api/v1/platform/ground-truth/{}", encode_segment(&canon));
+        let empty_body = serde_json::json!({});
+        match self
+            .post_json::<_, GroundTruthPackProto>(&path, &empty_body, None, false)
+            .await
+        {
+            Ok(mut pack) => {
+                if !pack.symbol.trim().is_empty() {
+                    pack.symbol = canonicalize_symbol(&pack.symbol);
+                }
+                Ok(pack)
+            }
+            Err(QuantVibeClientError::HttpStatus { status: 404, .. }) => {
+                if let Some(dash) = to_dash_alias(&canon).filter(|d| d != &canon) {
+                    let alt = format!("/api/v1/platform/ground-truth/{}", encode_segment(&dash));
+                    if let Ok(mut pack) = self
+                        .post_json::<_, GroundTruthPackProto>(&alt, &empty_body, None, false)
+                        .await
+                    {
+                        if !pack.symbol.trim().is_empty() {
+                            pack.symbol = canonicalize_symbol(&pack.symbol);
+                        }
+                        return Ok(pack);
+                    }
+                }
+                self.get_ground_truth(symbol).await
+            }
+            Err(QuantVibeClientError::HttpStatus {
+                status: 403 | 405 | 501 | 503,
+                ..
+            }) => self.get_ground_truth(symbol).await,
+            Err(err) => Err(err),
+        }
+    }
+
     /// Best-effort cross-replica snapshot persistence (`POST /api/v1/platform/ground-truth/{sym}`
     /// with `{}` JSON body and `retryable = false`). No-op when unauthenticated (`!self.has_api_key()`).
     /// On HTTP `404` only, retries once with `to_dash_alias` when distinct (`retryable = false`).
