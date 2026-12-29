@@ -355,7 +355,7 @@ Pick **one** of these two ways to set permissions cleanly:
      ```yaml
      services:
        quant-agent:
-         image: ${QUANT_AGENT_IMAGE:-docker.io/quantvibe/quant-agent:sha-faf13da@sha256:9a4494a2cac7f256db633d488e38ddc4a77553a6b78369c0f453097167682bc5}
+         image: ${QUANT_AGENT_IMAGE:-docker.io/quantvibe/quant-agent:sha-8678298@sha256:2ab028cfed639ce62d260f7215c2c16d1abb039d8d5906d1587410837a949964}
          container_name: quant-agent
          user: "1000:1000"
          depends_on:
@@ -404,7 +404,7 @@ Pick **one** of these two ways to set permissions cleanly:
          restart: unless-stopped
 
        quantvibe-trade-gateway:
-         image: ${TRADE_GATEWAY_IMAGE:-docker.io/quantvibe/quantvibe-trade-gateway:sha-cdd35e6@sha256:e4e0b5a30db1acf86c4f541530faf88b615f2f665e1c89f0ddf1215db7ea19e7}
+         image: ${TRADE_GATEWAY_IMAGE:-docker.io/quantvibe/quantvibe-trade-gateway:sha-6e2aa44@sha256:511257d41b02411de12197a2892490b49d289b549579f7747d196a244a843fd1}
          container_name: quantvibe-trade-gateway
          user: "1000:1000"
          command: ["serve", "--allow-non-loopback"]
