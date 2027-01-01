@@ -11,6 +11,7 @@ pub(crate) enum Wake {
     Startup,
     Manual,
     Timer,
+    Maintenance,
     News,
     Price,
 }

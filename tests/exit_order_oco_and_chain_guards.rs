@@ -21,7 +21,7 @@ use quant_agent::engine::{
 };
 use quant_agent::permission::MarketSession;
 use quant_agent::risk::{AccountSnapshot, AssetType, OrderSide, OrderType, PositionSnapshot};
-use quant_agent::state::{AgentRuntimeState, PendingExitPlan, PendingExitPlanStatus};
+use quant_agent::state::{AgentRuntimeState, PendingExitPlan, PendingExitPlanStatus, RuntimeStateStore};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::convert::Infallible;
@@ -253,11 +253,15 @@ async fn run_single_adjustment(
     rt: &mut AgentRuntimeState,
 ) -> usize {
     let dir = tempfile::tempdir().unwrap();
-    execute_order_adjustments(
-        &AgentConfig {
-            velocity_ledger_path: Some(dir.path().join("velocity.json").display().to_string()),
-            ..Default::default()
-        },
+    let cfg = AgentConfig {
+        velocity_ledger_path: Some(dir.path().join("velocity.json").display().to_string()),
+        ..Default::default()
+    };
+    // Confirm replacements against the same durable plans that the cycle loaded.
+    let store = RuntimeStateStore::from_config(&cfg);
+    store.save(rt).unwrap();
+    let adjusted = execute_order_adjustments(
+        &cfg,
         broker,
         &default_caps(),
         true,
@@ -270,7 +274,14 @@ async fn run_single_adjustment(
         &[adj],
         rt,
     )
-    .await
+    .await;
+    if run_id == "run-unrelated-ok" {
+        assert_eq!(
+            store.load().unwrap().pending_exit_plans["entry-AAPL"].exit_order_ids,
+            ["ord-unrelated-tp-v2"]
+        );
+    }
+    adjusted
 }
 
 #[tokio::test]

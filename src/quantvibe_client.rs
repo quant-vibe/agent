@@ -1,3 +1,6 @@
+mod snapshot_methods;
+pub(crate) use snapshot_methods::DecisionSnapshots;
+
 use crate::config::UploadPolicy;
 use crate::dlp::{redact_secrets, scan_json, scan_text, DlpScanMode, DlpScanReport};
 use crate::symbols::{canonicalize_symbol, to_dash_alias};
@@ -1010,46 +1013,8 @@ impl QuantVibeClient {
         &self,
         symbol: &str,
     ) -> Result<GroundTruthPackProto, QuantVibeClientError> {
-        if !self.has_api_key() {
-            return self.get_ground_truth(symbol).await;
-        }
-        let canon = canonicalize_symbol(symbol);
-        if canon.is_empty() {
-            return self.get_ground_truth(symbol).await;
-        }
-        let path = format!("/api/v1/platform/ground-truth/{}", encode_segment(&canon));
-        let empty_body = serde_json::json!({});
-        match self
-            .post_json::<_, GroundTruthPackProto>(&path, &empty_body, None, false)
-            .await
-        {
-            Ok(mut pack) => {
-                if !pack.symbol.trim().is_empty() {
-                    pack.symbol = canonicalize_symbol(&pack.symbol);
-                }
-                Ok(pack)
-            }
-            Err(QuantVibeClientError::HttpStatus { status: 404, .. }) => {
-                if let Some(dash) = to_dash_alias(&canon).filter(|d| d != &canon) {
-                    let alt = format!("/api/v1/platform/ground-truth/{}", encode_segment(&dash));
-                    if let Ok(mut pack) = self
-                        .post_json::<_, GroundTruthPackProto>(&alt, &empty_body, None, false)
-                        .await
-                    {
-                        if !pack.symbol.trim().is_empty() {
-                            pack.symbol = canonicalize_symbol(&pack.symbol);
-                        }
-                        return Ok(pack);
-                    }
-                }
-                self.get_ground_truth(symbol).await
-            }
-            Err(QuantVibeClientError::HttpStatus {
-                status: 403 | 405 | 501 | 503,
-                ..
-            }) => self.get_ground_truth(symbol).await,
-            Err(err) => Err(err),
-        }
+        let mut snapshots = DecisionSnapshots::Immediate;
+        snapshots.fetch(self, symbol).await
     }
 
     /// Best-effort cross-replica snapshot persistence (`POST /api/v1/platform/ground-truth/{sym}`
@@ -1063,29 +1028,7 @@ impl QuantVibeClient {
         if canon.is_empty() {
             return Ok(());
         }
-        let path = format!("/api/v1/platform/ground-truth/{}", encode_segment(&canon));
-        let empty_body = serde_json::json!({});
-        match self
-            .post_json::<_, Value>(&path, &empty_body, None, false)
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(QuantVibeClientError::HttpStatus { status: 404, .. }) => {
-                if let Some(dash) = to_dash_alias(&canon).filter(|d| d != &canon) {
-                    let alt = format!("/api/v1/platform/ground-truth/{}", encode_segment(&dash));
-                    let _ = self
-                        .post_json::<_, Value>(&alt, &empty_body, None, false)
-                        .await?;
-                    return Ok(());
-                }
-                Err(QuantVibeClientError::HttpStatus {
-                    status: 404,
-                    path,
-                    body: format!("ground truth not found for {canon}"),
-                })
-            }
-            Err(err) => Err(err),
-        }
+        self.post_ground_truth::<Value>(&canon).await.map(|_| ())
     }
 
     pub async fn get_desk_card(&self, symbol: &str) -> Result<Value, QuantVibeClientError> {

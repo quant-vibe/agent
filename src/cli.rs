@@ -1392,7 +1392,9 @@ async fn run_daemon_loop(
 
         let mut news_source = None;
         let mut price_source = None;
-        let events = std::mem::take(&mut pending);
+        let mut events = std::mem::take(&mut pending);
+        provider_retry.classify(&mut events.wake, std::time::Instant::now());
+        let maintenance = events.wake == crate::review_log::Wake::Maintenance;
         let review = (cfg.news_review_poll_seconds > 0 || cfg.price_review_poll_seconds > 0)
             .then(|| crate::review_log::Review::start(&events));
         match ready {
@@ -1432,9 +1434,9 @@ async fn run_daemon_loop(
                     {
                     Ok(summary) => {
                         consecutive_cycle_errors = 0;
-                        provider_retry.record(None);
+                        provider_retry.record_pass(maintenance, None);
                         if let Some(audit) = &review {
-                            audit.finish("completed", Some(&summary.run_id));
+                            audit.finish(if maintenance { "maintenance" } else { "completed" }, Some(&summary.run_id));
                         }
                         price_source = summary.price_scope.map(|scope| (client.clone(), scope));
                         news_source = summary.news_scope.map(|scope| (client.clone(), scope));
@@ -1480,12 +1482,10 @@ async fn run_daemon_loop(
                         );
                         let mut rt = control.runtime_status.write().await;
                         rt.state = "active".to_string();
-                        rt.last_cycle_utc = Some(Utc::now().to_rfc3339());
-                        rt.last_error = summary.telemetry_errors.first().cloned();
-                        rt.cycles_completed += 1;
+                        provider_retry.report_success(&mut rt, summary.telemetry_errors.first().cloned());
                         drop(rt);
 
-                        if !opts.no_telemetry
+                        if !maintenance && !opts.no_telemetry
                             && client.has_api_key()
                             && !cfg.agent_id.trim().is_empty()
                         {
@@ -1509,7 +1509,7 @@ async fn run_daemon_loop(
                     }
                     Err(err) => {
                         consecutive_cycle_errors = consecutive_cycle_errors.saturating_add(1);
-                        provider_retry.record(Some(&err));
+                        provider_retry.record_pass(maintenance, Some(&err));
                         let stored = control.secret_store.stored_values_for_redaction();
                         let refs: Vec<&str> = stored.iter().map(String::as_str).collect();
                         let scrubbed = redact_secrets(&format!("{err:#}"), &refs);
@@ -1528,7 +1528,7 @@ async fn run_daemon_loop(
                     }
                     }
                 } else {
-                    provider_retry.record(None);
+                    provider_retry.skipped_pass(std::time::Instant::now());
                     if let Some(audit) = &review {
                         audit.finish("skipped_locked", None);
                     }
@@ -1538,7 +1538,10 @@ async fn run_daemon_loop(
                 let stored = control.secret_store.stored_values_for_redaction();
                 let refs: Vec<&str> = stored.iter().map(String::as_str).collect();
                 let scrubbed = redact_secrets(&format!("{err:#}"), &refs);
-                provider_retry.record(None);
+                provider_retry.record_pass(maintenance, None);
+                if maintenance {
+                    pending.wake = crate::review_log::Wake::Timer;
+                }
                 if let Some(audit) = &review {
                     audit.finish("configuration_failed", None);
                 }
@@ -1570,7 +1573,9 @@ async fn run_daemon_loop(
             break;
         }
 
-        let sleep_dur = provider_retry.cycle_wait(&cfg, Utc::now(), consecutive_cycle_errors);
+        let sleep_dur = provider_retry.daemon_wait(
+            &cfg, Utc::now(), consecutive_cycle_errors, std::time::Instant::now(),
+        );
         if review.is_some() {
             tracing::info!(fallback_seconds = sleep_dur.as_secs(), news_armed = news_source.is_some(),
                 prices_armed = price_source.is_some(), news_seconds = cfg.news_review_poll_seconds,

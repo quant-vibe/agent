@@ -41,6 +41,7 @@ Validate any dataset pack strictly offline before running an AI benchmark:
 OPENAI_API_KEY=... ./scripts/run-controlled-ai-benchmark.sh run-arm \
   --dataset /path/outside-repo/frozen-dataset \
   --desk short-term-alpha \
+  --template examples/ai_benchmark/fixtures/2026-12-23/system-short-term-alpha.md \
   --baseline-file docs/studies/baselines/baseline-2026-12-23.json \
   --model gpt-4.1-mini \
   --temperature 0.0 \
@@ -58,7 +59,7 @@ OPENAI_API_KEY=... ./scripts/run-controlled-ai-benchmark.sh run-arm \
 OPENAI_API_KEY=... ./scripts/run-controlled-ai-benchmark.sh run-paired \
   --dataset /path/outside-repo/frozen-dataset \
   --desk short-term-alpha \
-  --before-template system-short-term-alpha \
+  --before-template examples/ai_benchmark/fixtures/2026-12-23/system-short-term-alpha.md \
   --after-template /path/to/candidate-short-term.md \
   --baseline-file docs/studies/baselines/baseline-2026-12-23.json \
   --before-source 698382d30c264c6d6ef5a342f206ff9a0297f78f531d468622f76e31a6a88f01 \
@@ -83,6 +84,7 @@ If multi-trial outputs diverge (`decision_trace_exact_match_rate < 1.0`), all tr
 ```sh
 ./scripts/run-controlled-ai-benchmark.sh replay-transcript \
   --dataset /path/outside-repo/frozen-dataset \
+  --template examples/ai_benchmark/fixtures/2026-12-23/system-short-term-alpha.md \
   --transcript /path/outside-repo/bench-short-term-01/transcript-trial-1.json \
   --json
 ```

@@ -524,11 +524,19 @@ fn frozen_baseline_binding_matches_committed_baseline_and_rejects_mismatch() {
         (Mandate::ShortTerm, "system-short-term-alpha"),
         (Mandate::LongTerm, "system-long-term-player"),
     ] {
-        let tpl = resolve_template(slug).unwrap();
+        // Preserve the exact inputs from the commit recorded in the baseline.
+        let path = format!("examples/ai_benchmark/fixtures/2026-12-23/{slug}.md");
+        let tpl = resolve_template(&path).unwrap();
+        assert_eq!(tpl.slug, slug);
         let binding = verify_baseline_binding(baseline_path, mandate, &tpl).unwrap();
         assert!(binding.verified_match);
         assert_eq!(binding.baseline_id, "baseline-2026-12-23");
 
+        if mandate == Mandate::ShortTerm {
+            let current = resolve_template(slug).unwrap();
+            assert_ne!(current.content_sha256, tpl.content_sha256);
+            assert!(verify_baseline_binding(baseline_path, mandate, &current).is_err());
+        }
         let mut modified = tpl.clone();
         modified.content_sha256 = "0".repeat(64);
         assert!(verify_baseline_binding(baseline_path, mandate, &modified).is_err());
