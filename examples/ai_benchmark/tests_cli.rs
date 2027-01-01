@@ -330,6 +330,7 @@ async fn cli_validation_run_paired_baseline_and_wrapper_script_guards() {
     let dir = TempDir::new().unwrap();
     write_real_frozen_dataset(dir.path(), false);
     let ds = dir.path().to_str().unwrap();
+    let frozen_template = "examples/ai_benchmark/fixtures/2026-12-23/system-short-term-alpha.md";
 
     // 1. validate-dataset via run_cli succeeds.
     let cli = Cli::try_parse_from([
@@ -407,6 +408,8 @@ async fn cli_validation_run_paired_baseline_and_wrapper_script_guards() {
         "short-term-alpha",
         "--after-template",
         "system-short-term-alpha",
+        "--before-template",
+        frozen_template,
         "--baseline-file",
         "docs/studies/baselines/baseline-2026-12-23.json",
         "--before-source",
@@ -489,6 +492,8 @@ async fn cli_validation_run_paired_baseline_and_wrapper_script_guards() {
         "short-term-alpha",
         "--after-template",
         "system-short-term-alpha",
+        "--before-template",
+        frozen_template,
         "--baseline-file",
         "docs/studies/baselines/baseline-2026-12-23.json",
         "--before-source",
@@ -518,6 +523,8 @@ async fn cli_validation_run_paired_baseline_and_wrapper_script_guards() {
         "short-term-alpha",
         "--after-template",
         "system-short-term-alpha",
+        "--before-template",
+        frozen_template,
         "--baseline-file",
         "docs/studies/baselines/baseline-2026-12-23.json",
         "--before-source",
@@ -558,7 +565,10 @@ async fn cli_validation_run_paired_baseline_and_wrapper_script_guards() {
     .await;
     let env_name = "QV_TEST_BENCH_CLI_KEY_PAIRED";
     std::env::set_var(env_name, "canary-cli-paired");
-    let paired_out = out_parent.path().join("cli-paired-ok");
+    let paired_parent = out_parent.path().join("analyst's runs");
+    fs::create_dir(&paired_parent).unwrap();
+    let paired_out = paired_parent.join("cli-paired-ok");
+    let candidate_template = "templates/system-short-term-alpha.md";
     let ok_paired = Cli::try_parse_from([
         "ai_benchmark",
         "run-paired",
@@ -567,7 +577,9 @@ async fn cli_validation_run_paired_baseline_and_wrapper_script_guards() {
         "--desk",
         "short-term-alpha",
         "--after-template",
-        "system-short-term-alpha",
+        candidate_template,
+        "--before-template",
+        frozen_template,
         "--baseline-file",
         "docs/studies/baselines/baseline-2026-12-23.json",
         "--before-source",
@@ -602,6 +614,8 @@ async fn cli_validation_run_paired_baseline_and_wrapper_script_guards() {
     let exec_doc: Value =
         serde_json::from_slice(&fs::read(paired_out.join("execution.json")).unwrap()).unwrap();
     let cmd = exec_doc["command"].as_str().unwrap();
+    assert!(cmd.contains(&format!("--before-template {frozen_template} ")));
+    assert!(cmd.contains(&format!("--after-template {candidate_template} ")));
     for expected_flag in [
         "--dataset ",
         "--openai-base-url ",
@@ -615,6 +629,38 @@ async fn cli_validation_run_paired_baseline_and_wrapper_script_guards() {
     }
     assert!(!cmd.contains("canary-cli-paired"));
 
+    // Pass the saved argument list through a shell, then run the parsed CLI against loopback.
+    let quoted = std::process::Command::new("bash")
+        .arg("-c")
+        .arg(format!(r"printf '%s\0' {cmd}"))
+        .output()
+        .unwrap();
+    assert!(quoted.status.success());
+    let argv = String::from_utf8(quoted.stdout).unwrap();
+    let rerun = Cli::try_parse_from(argv.split_terminator('\0')).unwrap();
+    let crate::Command::RunPaired {
+        before_source,
+        after_source,
+        attempted_variants,
+        out_dir,
+        ..
+    } = &rerun.command
+    else {
+        panic!("expected run-paired");
+    };
+    assert_eq!(before_source.as_deref(), Some(before_src));
+    assert_eq!(after_source.as_ref(), Some(&after_src));
+    assert_eq!(*attempted_variants, Some(1));
+    assert_eq!(out_dir.parent(), Some(paired_parent.as_path()));
+    assert!(!out_dir.exists());
+    let rerun_execution = out_dir.join("execution.json");
+    crate::run_cli_with_repo_root(rerun, Some(cand_repo.path()))
+        .await
+        .unwrap();
+    let repeated: Value = serde_json::from_slice(&fs::read(rerun_execution).unwrap()).unwrap();
+    assert_ne!(repeated["run_id"], exec_doc["run_id"]);
+    assert_eq!(repeated["study_sha256"], exec_doc["study_sha256"]);
+
     // 3e. Explicit --trials 1 withholds study.json / execution.json.
     let single_out = out_parent.path().join("cli-paired-t1");
     let single_paired = Cli::try_parse_from([
@@ -626,6 +672,8 @@ async fn cli_validation_run_paired_baseline_and_wrapper_script_guards() {
         "short-term-alpha",
         "--after-template",
         "system-short-term-alpha",
+        "--before-template",
+        frozen_template,
         "--baseline-file",
         "docs/studies/baselines/baseline-2026-12-23.json",
         "--before-source",
@@ -655,6 +703,29 @@ async fn cli_validation_run_paired_baseline_and_wrapper_script_guards() {
         serde_json::from_slice(&fs::read(single_out.join("summary.json")).unwrap()).unwrap();
     assert_eq!(single_summary["trader_evidence_bundle_emitted"], json!(false));
 
+    let before_transcript = paired_out.join("transcript-before-trial-1.json");
+    let before_args = [
+        "ai_benchmark",
+        "replay-transcript",
+        "--dataset",
+        ds,
+        "--transcript",
+        before_transcript.to_str().unwrap(),
+    ];
+    let wrong_template = Cli::try_parse_from(before_args).unwrap();
+    let err = run_cli(wrong_template).await.unwrap_err();
+    assert!(
+        err.to_string().contains("template identity mismatch"),
+        "{err}"
+    );
+    let frozen_replay = Cli::try_parse_from(
+        before_args
+            .into_iter()
+            .chain(["--template", frozen_template]),
+    )
+    .unwrap();
+    run_cli(frozen_replay).await.unwrap();
+
     let replay_cli = Cli::try_parse_from([
         "ai_benchmark",
         "replay-transcript",
@@ -683,6 +754,12 @@ async fn cli_validation_run_paired_baseline_and_wrapper_script_guards() {
         .output()
         .unwrap();
     assert!(env_i_help.status.success());
+    let help = String::from_utf8(env_i_help.stdout).unwrap();
+    assert_eq!(
+        help.matches(&format!("--template {frozen_template}"))
+            .count(),
+        2
+    );
 
     let w_bad_path = out_parent.path().join("w-bad");
     let w_bad_str = w_bad_path.to_str().unwrap();

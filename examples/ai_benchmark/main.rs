@@ -540,16 +540,22 @@ pub(crate) async fn run_cli_with_repo_root(cli: Cli, repo_root_override: Option<
                         .as_deref()
                         .context("missing --baseline-file for provenance command")?;
                     let seed_flag = seed.map(|s| format!(" --seed {s}")).unwrap_or_default();
+                    // Keep the original evidence intact and let a new run assign its own identity.
+                    let rerun_dir =
+                        out_dir.with_file_name(format!("rerun-{}", Uuid::new_v4().simple()));
                     let command = format!(
-                        "ai_benchmark run-paired --dataset {} --desk {} --before-template {} --after-template {} --model {} --openai-base-url {} --api-key-env {} --temperature {temperature}{seed_flag} --trials {trials} --max-tool-rounds {max_tool_rounds} --timeout-secs {timeout_secs} --starting-cash {starting_cash} --baseline-file {} --attempted-variants {variants}",
+                        "ai_benchmark run-paired --dataset {} --desk {} --before-template {} --after-template {} --model {} --openai-base-url {} --api-key-env {} --temperature {temperature}{seed_flag} --trials {trials} --max-tool-rounds {max_tool_rounds} --timeout-secs {timeout_secs} --starting-cash {starting_cash} --baseline-file {} --before-source {} --after-source {} --attempted-variants {variants} --out-dir {}",
                         shell_quote_arg(&dataset.to_string_lossy()),
                         mandate.canonical_slug(),
-                        shell_quote_arg(&before_tpl.slug),
-                        shell_quote_arg(&after_tpl.slug),
+                        shell_quote_arg(&before_spec),
+                        shell_quote_arg(&after_template),
                         shell_quote_arg(&model),
                         shell_quote_arg(&openai_base_url),
                         shell_quote_arg(&api_key_env),
                         shell_quote_arg(&baseline_path.to_string_lossy()),
+                        shell_quote_arg(&bs),
+                        shell_quote_arg(&asrc),
+                        shell_quote_arg(&rerun_dir.to_string_lossy()),
                     );
                     let meta = PairedProvenanceMeta {
                         before_source: bs,

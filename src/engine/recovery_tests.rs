@@ -760,7 +760,8 @@ fn replacement_requires_exact_final_cancellation() {
         &mut state,
         &open,
         &status,
-        FixedDecimal::ONE
+        FixedDecimal::ONE,
+        None
     ));
     assert!(store.load().unwrap().pending_orders.contains_key("old"));
     status.status = "new".into();
@@ -769,7 +770,8 @@ fn replacement_requires_exact_final_cancellation() {
         &mut state,
         &open,
         &status,
-        FixedDecimal::ONE
+        FixedDecimal::ONE,
+        None
     ));
     store
         .update(|disk| {

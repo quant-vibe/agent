@@ -44,7 +44,8 @@ use crate::permission::{
     PermissionSide, PermissionVerdict, ProFormaBook, TurboModeKind, VelocityEntry, VelocityLedger,
 };
 use crate::quantvibe_client::{
-    compute_intent_commit_sha256, QuantVibeClient, QuantVibeClientError, MAX_FILLS_PER_BATCH,
+    compute_intent_commit_sha256, DecisionSnapshots, QuantVibeClient, QuantVibeClientError,
+    MAX_FILLS_PER_BATCH,
 };
 use crate::risk::{
     compute_order_exposure_notional, evaluate_for_mandate, required_price_tick,
@@ -1264,7 +1265,7 @@ pub async fn resolve_template(
         .ok_or_else(|| EngineError::Template(TemplateError::NotFound(normalized_slug)))
 }
 
-/// Mutable-free runtime switches shared by Turn 0 and the bounded adaptation retry.
+/// Runtime state shared by Turn 0 and the bounded adaptation retry.
 #[derive(Debug, Clone)]
 struct PipelineRuntime {
     kill_switch_active: bool,
@@ -1288,7 +1289,7 @@ struct PipelineRuntime {
     pending_exit_plans: BTreeMap<String, crate::state::PendingExitPlan>,
     now_override: Option<DateTime<Utc>>,
     symbol_cooldowns: BTreeMap<String, (String, DateTime<Utc>)>,
-    telemetry_enabled: bool,
+    snapshots: DecisionSnapshots,
 }
 
 /// Resolves the active approval `RiskPolicy` using `ExecutionEnv::Live` / `broker.is_live()`
@@ -1848,6 +1849,7 @@ pub(crate) async fn run_cycle_with_events(
     opts: CycleOptions,
     events: crate::price_review::Events,
 ) -> Result<CycleSummary, EngineError> {
+    let maintenance = events.wake == crate::review_log::Wake::Maintenance;
     let crate::price_review::Events { mut news_review, prices, .. } = events;
     let run_id = format!("run-{}", Uuid::new_v4());
     let started_at_utc = Utc::now().to_rfc3339();
@@ -2277,6 +2279,12 @@ pub(crate) async fn run_cycle_with_events(
     let mut gt_last_402_pack: Option<String> = None;
     let mut dc_402_streak: usize = 0;
     let mut dc_last_402_pack: Option<String> = None;
+    let mut snapshots = client
+        .decision_snapshots(
+            &config.benchmark_symbol,
+            telemetry_enabled && !maintenance && !skip_non_tradeable_llm && !platform_unreachable,
+        )
+        .await;
     if !skip_non_tradeable_llm && platform_enabled && !platform_unreachable {
         for sym in &symbols {
             if platform_unreachable {
@@ -2287,11 +2295,7 @@ pub(crate) async fn run_cycle_with_events(
                 continue;
             }
             if !ground_truth_sub_blocked {
-                let gt_res = if !opts.dry_run && telemetry_enabled {
-                    client.fetch_and_persist_ground_truth(&sym_upper).await
-                } else {
-                    client.get_ground_truth(&sym_upper).await
-                };
+                let gt_res = snapshots.fetch(client, &sym_upper).await;
                 match gt_res {
                     Ok(pack) => {
                         gt_402_streak = 0;
@@ -2385,11 +2389,7 @@ pub(crate) async fn run_cycle_with_events(
     {
         let bench = canonicalize_symbol(&config.benchmark_symbol);
         if !bench.is_empty() && !symbols.contains(&bench) {
-            let gt_res = if !opts.dry_run && telemetry_enabled {
-                client.fetch_and_persist_ground_truth(&bench).await
-            } else {
-                client.get_ground_truth(&bench).await
-            };
+            let gt_res = snapshots.fetch(client, &bench).await;
             match gt_res {
                 Ok(pack) => {
                     ground_truth.insert(bench, pack);
@@ -2738,7 +2738,10 @@ pub(crate) async fn run_cycle_with_events(
     //    orders are disabled, while completing telemetry & fill sync cleanly.
     let price_baseline = review_quotes.and_then(|samples|
         crate::price_review::Baseline::capture(config, &temp_ctx, Utc::now(), samples));
-    let mut decision = if skip_non_tradeable_llm {
+    let mut decision = if maintenance {
+        tracing::info!(run_id = %run_id, "provider cooldown, completing broker maintenance without a model call");
+        closed_session_stand_pat_decision(active_session)
+    } else if skip_non_tradeable_llm {
         tracing::info!(
             run_id = %run_id,
             session = %active_session,
@@ -2790,7 +2793,7 @@ pub(crate) async fn run_cycle_with_events(
         pending_exit_plans: runtime_state.pending_exit_plans.clone(),
         now_override: effective_now_override,
         symbol_cooldowns: active_symbol_cooldowns.clone(),
-        telemetry_enabled: !opts.dry_run && telemetry_enabled,
+        snapshots,
     };
 
     let mut eval = evaluate_decision_pipeline(
@@ -2809,7 +2812,7 @@ pub(crate) async fn run_cycle_with_events(
         open_orders,
         pre_snapshot,
         managed_set.as_ref(),
-        &pipeline_rt,
+        &mut pipeline_rt,
         &prefetched_asset_specs,
         None,
     )
@@ -2891,7 +2894,7 @@ pub(crate) async fn run_cycle_with_events(
             eval.open_orders,
             eval.pre_snapshot,
             managed_set.as_ref(),
-            &pipeline_rt,
+            &mut pipeline_rt,
             &prefetched_asset_specs,
             Some(&orig_convictions),
         )
@@ -4028,19 +4031,19 @@ pub(crate) async fn run_cycle_with_events(
         sanitize_run_analysis_floats(&mut decision.run_analysis);
 
         let skip_closed_run_telemetry =
-            skip_non_tradeable_llm && orders_proposed == 0 && fills_executed.is_empty();
+            (maintenance || skip_non_tradeable_llm) && orders_proposed == 0 && fills_executed.is_empty();
         if skip_closed_run_telemetry {
             tracing::info!(
                 run_id = %run_id,
                 session = %active_session,
-                "skipping telemetry/runs push outside tradeable market session (snapshot and config delivery tracked separately)"
+                "skipping telemetry/runs push for a cycle without a decision (snapshot and config delivery tracked separately)"
             );
         } else {
             // Best-effort cross-replica ground-truth persistence strictly AFTER DLP and ONLY when
             // telemetry is enabled: ensures server-side ingest on another replica can verify any `gt_`
             // snapshot ID or cited ground-truth metrics without altering `snapshot_id` or failing
             // the cycle on older replicas that return 403/404/405/501/503.
-            if platform_enabled && !platform_unreachable {
+            if platform_enabled && !platform_unreachable && pipeline_rt.snapshots.can_persist() {
                 let mut persist_syms: BTreeSet<String> = BTreeSet::new();
                 let snap_id = decision.ground_truth_snapshot_id.trim();
                 if snap_id.starts_with("gt_") {
@@ -4084,10 +4087,7 @@ pub(crate) async fn run_cycle_with_events(
                 for sym in persist_syms {
                     if let Err(err) = client.persist_ground_truth(&sym).await {
                         match err {
-                            QuantVibeClientError::HttpStatus {
-                                status: 403 | 405 | 501 | 503,
-                                ..
-                            } => {
+                            ref failure if pipeline_rt.snapshots.stop_on_failure(failure) => {
                                 tracing::debug!(
                                     symbol = %sym,
                                     error = %err,
@@ -4269,7 +4269,7 @@ pub(crate) async fn run_cycle_with_events(
         template_slug: template.slug,
         template_version: template.version,
         template_sha256: template.content_sha256,
-        adapter: adapter.name().to_string(),
+        adapter: if maintenance { "maintenance" } else { adapter.name() }.to_string(),
         broker: broker.name().to_string(),
         dry_run: opts.dry_run,
         telemetry_pushed: telemetry_enabled && telemetry_errors.is_empty(),
@@ -4552,7 +4552,7 @@ async fn evaluate_decision_pipeline(
     mut open_orders: Vec<OpenOrder>,
     mut pre_snapshot: AccountSnapshot,
     managed_set: Option<&BTreeSet<String>>,
-    rt: &PipelineRuntime,
+    rt: &mut PipelineRuntime,
     prefetched_asset_specs: &BTreeMap<String, AssetSpec>,
     conviction_upper_bounds: Option<&BTreeMap<String, i32>>,
 ) -> Result<PipelineEvaluation, EngineError> {
@@ -4609,11 +4609,7 @@ async fn evaluate_decision_pipeline(
             }
             if !gt_sub_blocked && !platform_unreachable && !temp_ctx.ground_truth.contains_key(sym)
             {
-                let gt_res = if rt.telemetry_enabled {
-                    client.fetch_and_persist_ground_truth(sym).await
-                } else {
-                    client.get_ground_truth(sym).await
-                };
+                let gt_res = rt.snapshots.fetch(client, sym).await;
                 match gt_res {
                     Ok(pack) => {
                         temp_ctx.ground_truth.insert(sym.clone(), pack);
@@ -5464,6 +5460,8 @@ mod order_context;
 pub(crate) mod submission_recovery;
 #[cfg(test)]
 mod recovery_tests;
+#[cfg(all(test, feature = "live-harness-e2e"))]
+mod maintenance_tests;
 pub(crate) use order_context::decision_input;
 
 fn is_foreign_order_conflict(
@@ -5805,13 +5803,11 @@ pub async fn execute_order_adjustments_with_policy(
                     tracing::warn!(symbol = %sym, order_id = %oid, "skipping order_adjustment: resting order not found");
                     continue;
                 };
-                let is_tracked_gw_exit = order_context::is_agent_tracked_gateway_exit(
-                    existing,
-                    runtime_state,
-                    &tracked_exit_order_ids,
-                    &tracked_entry_order_ids,
-                );
-                if !is_agent_owned(existing) && !is_tracked_gw_exit {
+                let Ok(plan_key) = order_context::adjustment_plan(existing, runtime_state, &agent_prefix) else {
+                    tracing::warn!(symbol = %sym, order_id = %oid, "skipping ambiguous or inconsistent exit adjustment");
+                    continue;
+                };
+                if !is_agent_owned(existing) && plan_key.is_none() {
                     tracing::warn!(
                         symbol = %sym,
                         order_id = %oid,
@@ -5877,14 +5873,15 @@ pub async fn execute_order_adjustments_with_policy(
                         if !submission_recovery::track_patch(
                             &adjustment_store, runtime_state, existing, &replaced,
                             replace_req.quantity.unwrap_or(existing.quantity),
+                            plan_key.as_deref().map(|key| (key, agent_prefix.as_str())),
                         ) {
                             tracing::error!(symbol = %sym, order_id = %oid, "unconfirmed replacement or journal mismatch");
                             continue;
                         }
                         adjusted_count += 1;
                         let now_iso = Utc::now().to_rfc3339();
-                        for plan in runtime_state.pending_exit_plans.values_mut() {
-                            if symbols_equal(&plan.symbol, &sym) && !plan.status.is_terminal() {
+                        if let Some(key) = plan_key.as_ref() {
+                            if let Some(plan) = runtime_state.pending_exit_plans.get_mut(key) {
                                 if let Some(slot) =
                                     plan.exit_order_ids.iter_mut().find(|id| id.as_str() == oid)
                                 {
@@ -6192,10 +6189,8 @@ pub async fn execute_order_adjustments_with_policy(
                             }) => {
                                 adjusted_count += 1;
                                 let now_iso = Utc::now().to_rfc3339();
-                                for plan in runtime_state.pending_exit_plans.values_mut() {
-                                    if symbols_equal(&plan.symbol, &sym)
-                                        && !plan.status.is_terminal()
-                                    {
+                                if let Some(key) = plan_key.as_ref() {
+                                    if let Some(plan) = runtime_state.pending_exit_plans.get_mut(key) {
                                         if let Some(slot) = plan
                                             .exit_order_ids
                                             .iter_mut()

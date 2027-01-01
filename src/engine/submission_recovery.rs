@@ -183,6 +183,7 @@ pub(super) fn track_patch(
     old: &OpenOrder,
     new: &OrderStatusSnapshot,
     quantity: FixedDecimal,
+    link: Option<(&str, &str)>,
 ) -> bool {
     use crate::exit_manager::journal::{rekey_replacement, valid_resize};
     let Ok(remaining) = quantity.checked_sub(old.filled_quantity) else {
@@ -191,24 +192,47 @@ pub(super) fn track_patch(
     if !valid_resize(old, new, remaining) {
         return false;
     }
-    if !state.pending_orders.contains_key(&old.broker_order_ref) {
+    let journaled = state.pending_orders.contains_key(&old.broker_order_ref);
+    if !journaled && link.is_none() {
         return rekey_replacement(state, old, new);
     }
     let mut changed = false;
     let saved = store.update(|disk| {
-        changed = disk.pending_orders.contains_key(&old.broker_order_ref)
-            && rekey_replacement(disk, old, new);
-        if changed {
-            for plan in disk.pending_exit_plans.values_mut() {
-                for id in &mut plan.exit_order_ids {
-                    if *id == old.broker_order_ref {
-                        *id = new.broker_order_ref.clone();
-                    }
-                }
+        if let Some((key, prefix)) = link {
+            // A fill callback may have closed or changed the plan during PATCH.
+            let Ok(Some(current)) = super::order_context::adjustment_plan(old, disk, prefix) else {
+                return;
+            };
+            if current != key {
+                return;
             }
         }
+        if disk.pending_orders.contains_key(&old.broker_order_ref) != journaled
+            || !rekey_replacement(disk, old, new)
+        {
+            return;
+        }
+        if let Some(plan) = link.and_then(|(key, _)| disk.pending_exit_plans.get_mut(key)) {
+            if let Some(id) = plan.exit_order_ids.iter_mut().find(|id| **id == old.broker_order_ref) {
+                id.clone_from(&new.broker_order_ref);
+            } else if !plan.exit_order_ids.contains(&new.broker_order_ref) {
+                plan.exit_order_ids.push(new.broker_order_ref.clone());
+            }
+        }
+        changed = true;
     });
-    saved.is_ok() && changed && rekey_replacement(state, old, new)
+    let Ok(mut locked) = saved else {
+        return false;
+    };
+    // Keep the subsequent cycle save from undoing a concurrent callback.
+    if let Some((key, _)) = link {
+        if let Some(current) = locked.pending_exit_plans.remove(key) {
+            state.pending_exit_plans.insert(key.to_owned(), current);
+        } else {
+            state.pending_exit_plans.remove(key);
+        }
+    }
+    changed && rekey_replacement(state, old, new)
 }
 
 pub(super) fn confirmed_cancellation(open: &OpenOrder, status: &OrderStatusSnapshot) -> bool {

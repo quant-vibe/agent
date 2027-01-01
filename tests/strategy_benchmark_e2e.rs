@@ -14,43 +14,40 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-fn cargo_bin_path(name: &str, is_example: bool) -> std::path::PathBuf {
-    // Derive target/debug from the running test executable path (`.../deps/<test-bin>`).
-    let exe = std::env::current_exe().expect("current_exe");
-    let debug_dir = exe
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("target debug dir");
-    let candidate = if is_example {
-        debug_dir.join("examples").join(name)
-    } else {
-        debug_dir.join(name)
-    };
-    if candidate.exists() {
-        return candidate;
-    }
-    // Compile the requested binary on demand when invoked directly via `--test strategy_benchmark_e2e`.
+fn example(name: &str) -> Command {
+    // Cargo can place test executables and public artifacts in separate trees.
     let mut cmd = Command::new(env!("CARGO"));
-    cmd.arg("build")
-        .arg("--offline")
-        .arg("--locked")
-        .current_dir(env!("CARGO_MANIFEST_DIR"));
-    if is_example {
-        cmd.args(["--example", name]);
-    } else {
-        cmd.args(["--bin", name]);
-    }
-    let status = cmd.status().expect("cargo build helper binary");
+    cmd.current_dir(env!("CARGO_MANIFEST_DIR")).args([
+        "run",
+        "--quiet",
+        "--offline",
+        "--locked",
+        "--example",
+        name,
+        "--",
+    ]);
+    cmd
+}
+
+#[test]
+fn benchmark_pipeline_runs_with_a_separate_test_artifact_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let runner = tmp.path().join("deps").join("benchmark-test");
+    fs::create_dir(runner.parent().unwrap()).unwrap();
+    fs::copy(std::env::current_exe().unwrap(), &runner).unwrap();
+    let result = Command::new(runner)
+        .args([
+            "--exact",
+            "strategy_benchmark_builds_valid_mcp_dataset_and_runs_quant_agent_benchmark_e2e",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&result.stdout);
     assert!(
-        status.success(),
-        "failed building required binary `{name}` (is_example={is_example})"
+        result.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&result.stderr)
     );
-    assert!(
-        candidate.exists(),
-        "expected compiled binary at {}",
-        candidate.display()
-    );
-    candidate
 }
 
 fn write_xnys_bars(dir: &Path, num_sessions: usize) {
@@ -103,10 +100,6 @@ fn write_xnys_bars(dir: &Path, num_sessions: usize) {
 
 #[test]
 fn strategy_benchmark_builds_valid_mcp_dataset_and_runs_quant_agent_benchmark_e2e() {
-    let strategy_bin = cargo_bin_path("strategy_benchmark", true);
-    let ai_bench_bin = cargo_bin_path("ai_benchmark", true);
-    let agent_bin = cargo_bin_path("quant-agent", false);
-
     let tmp = tempfile::tempdir().expect("tempdir");
     let bars_dir = tmp.path().join("bars");
     let dataset_dir = tmp.path().join("dataset-v1");
@@ -114,7 +107,7 @@ fn strategy_benchmark_builds_valid_mcp_dataset_and_runs_quant_agent_benchmark_e2
     write_xnys_bars(&bars_dir, 140);
 
     // 1. Build a checksummed `controlled-mcp-dataset-v1` pack from raw OHLCV JSON bars.
-    let build_out = Command::new(&strategy_bin)
+    let build_out = example("strategy_benchmark")
         .args([
             "build-dataset",
             "--bars-dir",
@@ -139,7 +132,7 @@ fn strategy_benchmark_builds_valid_mcp_dataset_and_runs_quant_agent_benchmark_e2
     assert!(dataset_dir.join("inputs.sha256").is_file());
 
     // 2. Validate the built dataset pack strictly offline via the real `ai_benchmark` binary.
-    let val_out = Command::new(&ai_bench_bin)
+    let val_out = example("ai_benchmark")
         .args([
             "validate-dataset",
             "--dataset",
@@ -159,7 +152,7 @@ fn strategy_benchmark_builds_valid_mcp_dataset_and_runs_quant_agent_benchmark_e2
     assert_eq!(val_json["session_count"].as_u64(), Some(15));
 
     // 3. Run the strictly causal paired walk-forward (1x & 2x friction + block bootstrap).
-    let wf_out = Command::new(&strategy_bin)
+    let wf_out = example("strategy_benchmark")
         .args([
             "walk-forward",
             "--bars-dir",
@@ -192,8 +185,13 @@ fn strategy_benchmark_builds_valid_mcp_dataset_and_runs_quant_agent_benchmark_e2
     for arm in ["incumbent", "candidate"] {
         let series_path = wf_dir.join(format!("benchmark-input-{arm}.json"));
         assert!(series_path.is_file(), "missing {}", series_path.display());
-        let qa_out = Command::new(&agent_bin)
-            .args(["benchmark", "--input", series_path.to_str().unwrap(), "--json"])
+        let qa_out = Command::new(env!("CARGO_BIN_EXE_quant-agent"))
+            .args([
+                "benchmark",
+                "--input",
+                series_path.to_str().unwrap(),
+                "--json",
+            ])
             .output()
             .expect("run quant-agent benchmark");
         assert!(
@@ -202,9 +200,16 @@ fn strategy_benchmark_builds_valid_mcp_dataset_and_runs_quant_agent_benchmark_e2
             String::from_utf8_lossy(&qa_out.stderr)
         );
         let qa_json: Value = serde_json::from_slice(&qa_out.stdout).expect("parse qa json");
-        assert_eq!(qa_json["traders"][0]["trader_id"].as_str(), Some("system-short-term-alpha"));
+        assert_eq!(
+            qa_json["traders"][0]["trader_id"].as_str(),
+            Some("system-short-term-alpha")
+        );
         assert_eq!(qa_json["traders"][0]["sample_count"].as_u64(), Some(90));
-        assert!(qa_json["traders"][0]["net_compounded_return_pct"].as_f64().is_some());
-        assert!(qa_json["traders"][0]["stress_2x_compounded_return_pct"].as_f64().is_some());
+        assert!(qa_json["traders"][0]["net_compounded_return_pct"]
+            .as_f64()
+            .is_some());
+        assert!(qa_json["traders"][0]["stress_2x_compounded_return_pct"]
+            .as_f64()
+            .is_some());
     }
 }

@@ -33,23 +33,45 @@ fn is_gateway_owned_exit(open: &OpenOrder) -> bool {
 pub(super) fn is_agent_tracked_gateway_exit(
     open: &OpenOrder,
     state: &AgentRuntimeState,
-    tracked_exit_order_ids: &HashSet<String>,
-    tracked_entry_order_ids: &HashSet<String>,
+    prefix: &str,
 ) -> bool {
-    if !is_gateway_owned_exit(open) {
-        return false;
+    is_gateway_owned_exit(open)
+        && adjustment_plan(open, state, prefix).is_ok_and(|key| key.is_some())
+}
+
+/// Resolve the original reference once before contacting the broker. Older
+/// journals can contain a duplicated exit ID across lots. A parent and a
+/// child reference pointing to different lots are equally ambiguous.
+pub(super) fn adjustment_plan(
+    open: &OpenOrder,
+    state: &AgentRuntimeState,
+    prefix: &str,
+) -> Result<Option<String>, &'static str> {
+    let group = crate::risk::oco_group_id(open);
+    let mut matches = state.pending_exit_plans.iter().filter(|(_, plan)| {
+        !plan.status.is_terminal()
+            && (plan.exit_order_ids.contains(&open.broker_order_ref)
+                || group.is_some_and(|id| {
+                    id == plan.entry_order_id || plan.exit_order_ids.iter().any(|exit| exit == id)
+                }))
+    });
+    let Some((key, plan)) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.next().is_some() {
+        return Err("conflicting protective order references");
     }
-    if tracked_exit_order_ids.contains(&open.broker_order_ref) {
-        return true;
+    if open.broker_order_ref.trim().is_empty()
+        || crate::symbols::canonicalize_symbol(&open.symbol).is_empty()
+        || plan.asset_type != open.asset_type
+        || plan.side == open.side
+        || !crate::symbols::symbols_equal(&plan.symbol, &open.symbol)
+        || (is_gateway_owned_exit(open)
+            && (prefix.is_empty() || !plan.client_order_id.starts_with(prefix)))
+    {
+        return Err("protective order does not belong to this plan");
     }
-    if crate::risk::oco_group_id(open).is_some_and(|gid| {
-        tracked_exit_order_ids.contains(gid) || tracked_entry_order_ids.contains(gid)
-    }) {
-        return true;
-    }
-    state.pending_exit_plans.values().any(|plan| {
-        !plan.status.is_terminal() && crate::symbols::symbols_equal(&plan.symbol, &open.symbol)
-    })
+    Ok(Some(key.clone()))
 }
 
 pub(super) fn ownership<'a>(
@@ -128,7 +150,7 @@ pub(crate) fn decision_input<'a>(
     let mut gateway_managed = BTreeSet::new();
     for order in ctx.open_orders.iter().filter(|o| !owned(o)) {
         if let Some(symbol) = is_candidate_ticker(&order.symbol) {
-            if is_agent_tracked_gateway_exit(order, state, &exits, &entries) {
+            if is_agent_tracked_gateway_exit(order, state, prefix) {
                 gateway_managed.insert(symbol);
                 continue;
             }
@@ -176,4 +198,256 @@ pub(crate) fn decision_input<'a>(
         }
     }
     view
+}
+
+#[cfg(test)]
+mod gateway_tests {
+    use super::*;
+    use crate::state::{PendingExitPlan, PendingExitPlanStatus, RuntimeStateStore};
+
+    fn leg_and_state() -> (OpenOrder, AgentRuntimeState) {
+        let order: OpenOrder = serde_json::from_value(serde_json::json!({
+            "broker_order_ref": "unrelated", "client_order_id": "exit_tp_gateway",
+            "symbol": "BRK-B", "asset_type": "EQUITY", "side": "SELL",
+            "order_type": "LIMIT", "quantity": "1", "filled_quantity": "0",
+            "remaining_quantity": "1", "status": "new"
+        }))
+        .unwrap();
+        let plan = PendingExitPlan {
+            entry_order_id: "entry".into(),
+            client_order_id: "local-entry".into(),
+            symbol: "BRK.B".into(),
+            asset_type: order.asset_type,
+            side: OrderSide::Buy,
+            qty: order.quantity,
+            entry_price: None,
+            take_profit_price: None,
+            stop_loss_price: None,
+            stop_loss_limit_price: None,
+            bracket_attached_natively: true,
+            exit_order_ids: vec!["owned".into()],
+            status: PendingExitPlanStatus::ExitOrderPlaced,
+            created_at_utc: chrono::Utc::now().to_rfc3339(),
+            updated_at_utc: chrono::Utc::now().to_rfc3339(),
+        };
+        let mut state = AgentRuntimeState::default();
+        state.pending_exit_plans.insert("entry".into(), plan);
+        let tmp = tempfile::tempdir().unwrap();
+        let store = RuntimeStateStore::new(tmp.path().join("orders.json"));
+        store.save(&state).unwrap();
+        (order, store.load().unwrap())
+    }
+
+    #[test]
+    fn tactical_gateway_adjustments_require_an_explicit_reference() {
+        let (mut order, state) = leg_and_state();
+        for prefix in ["exit_tp_", "exit_sl_"] {
+            order.client_order_id = format!("{prefix}gateway");
+            order.broker_order_ref = "unrelated".into();
+            order.parent_order_id = None;
+            assert!(!is_agent_tracked_gateway_exit(&order, &state, "local-"));
+            for (parent, allowed) in [("other", false), ("entry", true), ("owned", true)] {
+                order.parent_order_id = Some(parent.into());
+                assert_eq!(
+                    is_agent_tracked_gateway_exit(&order, &state, "local-"),
+                    allowed
+                );
+            }
+            order.broker_order_ref = " ".into();
+            assert!(!is_agent_tracked_gateway_exit(&order, &state, "local-"));
+            order.broker_order_ref = "owned".into();
+            order.parent_order_id = None;
+            assert!(is_agent_tracked_gateway_exit(&order, &state, "local-"));
+        }
+    }
+
+    #[test]
+    fn ownership_observing_a_gateway_fill_never_transfers_adjustment_authority() {
+        let (mut order, mut state) = leg_and_state();
+        order.parent_order_id = Some("entry".into());
+        let prefix = super::super::agent_order_id_prefix("owner");
+        state
+            .pending_exit_plans
+            .get_mut("entry")
+            .unwrap()
+            .client_order_id = format!("{prefix}entry");
+        let observer = super::super::agent_order_id_prefix("observer");
+        assert!(!is_agent_tracked_gateway_exit(&order, &state, &observer));
+        assert!(is_agent_tracked_gateway_exit(&order, &state, &prefix));
+        let mut other = state.pending_exit_plans["entry"].clone();
+        other.entry_order_id = "second".into();
+        other.exit_order_ids.clear();
+        state.pending_exit_plans.insert("second".into(), other);
+        state.pending_exit_plans.get_mut("entry").unwrap().status = PendingExitPlanStatus::Closed;
+        assert!(!is_agent_tracked_gateway_exit(&order, &state, &prefix));
+    }
+
+    #[test]
+    fn tactical_duplicate_exit_ids_cannot_authorize_replacement() {
+        let (mut order, mut state) = leg_and_state();
+        order.broker_order_ref = "owned".into();
+        let mut other = state.pending_exit_plans["entry"].clone();
+        other.entry_order_id = "other".into();
+        state.pending_exit_plans.insert("other".into(), other);
+        let tmp = tempfile::tempdir().unwrap();
+        let store = RuntimeStateStore::new(tmp.path().join("orders.json"));
+        store.save(&state).unwrap();
+        let restored = store.load().unwrap();
+        assert!(adjustment_plan(&order, &restored, "local-").is_err());
+        assert!(!is_agent_tracked_gateway_exit(&order, &restored, "local-"));
+    }
+
+    #[test]
+    fn ownership_conflicting_parent_and_child_fail_closed() {
+        let (mut order, mut state) = leg_and_state();
+        order.broker_order_ref = "owned".into();
+        order.parent_order_id = Some("other".into());
+        let mut other = state.pending_exit_plans["entry"].clone();
+        other.entry_order_id = "other".into();
+        other.exit_order_ids.clear();
+        state.pending_exit_plans.insert("other".into(), other);
+        assert!(adjustment_plan(&order, &state, "local-").is_err());
+        state.pending_exit_plans.get_mut("other").unwrap().status = PendingExitPlanStatus::Canceled;
+        assert_eq!(
+            adjustment_plan(&order, &state, "local-"),
+            Ok(Some("entry".into()))
+        );
+    }
+
+    #[test]
+    fn ownership_gateway_reference_must_match_one_active_plan() {
+        let (mut order, mut state) = leg_and_state();
+        order.broker_order_ref = "owned".into();
+        assert!(is_agent_tracked_gateway_exit(&order, &state, "local-"));
+        assert!(!is_agent_tracked_gateway_exit(&order, &state, "neighbor-"));
+        assert!(!is_agent_tracked_gateway_exit(&order, &state, ""));
+        order.asset_type = crate::risk::AssetType::Option;
+        assert!(!is_agent_tracked_gateway_exit(&order, &state, "local-"));
+        order.asset_type = crate::risk::AssetType::Equity;
+        order.side = OrderSide::Buy;
+        assert!(!is_agent_tracked_gateway_exit(&order, &state, "local-"));
+        order.side = OrderSide::Sell;
+        let mut other = state.pending_exit_plans["entry"].clone();
+        other.entry_order_id = "second".into();
+        other.exit_order_ids.clear();
+        state.pending_exit_plans.insert("second".into(), other);
+        state.pending_exit_plans.get_mut("entry").unwrap().symbol = "SPY".into();
+        assert!(!is_agent_tracked_gateway_exit(&order, &state, "local-"));
+        state.pending_exit_plans.get_mut("entry").unwrap().symbol = "BRK.B".into();
+        for status in [
+            PendingExitPlanStatus::Canceled,
+            PendingExitPlanStatus::Closed,
+        ] {
+            state.pending_exit_plans.get_mut("entry").unwrap().status = status;
+            assert!(!is_agent_tracked_gateway_exit(&order, &state, "local-"));
+        }
+    }
+
+    fn journal_replacement(change: &str) {
+        use crate::decimal::FixedDecimal;
+        let (mut order, mut state) = leg_and_state();
+        order.broker_order_ref = "owned".into();
+        let pending = serde_json::from_value(serde_json::json!({
+            "client_order_id":order.client_order_id, "symbol":order.symbol,
+            "side":order.side, "created_at_utc":chrono::Utc::now().to_rfc3339(),
+        }))
+        .unwrap();
+        state.record_pending_order("owned", pending);
+        let ack = crate::broker::OrderStatusSnapshot {
+            broker_order_ref: "replacement".into(),
+            client_order_id: order.client_order_id.clone(),
+            symbol: order.symbol.clone(),
+            status: "accepted".into(),
+            quantity: FixedDecimal::ONE,
+            filled_quantity: FixedDecimal::ZERO,
+            filled_avg_price: None,
+            filled_at_utc: None,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let store = RuntimeStateStore::new(tmp.path().join("orders.json"));
+        store.save(&state).unwrap();
+        store
+            .update(|current| match change {
+                "removed" => {
+                    current.pending_exit_plans.clear();
+                }
+                "closed" => {
+                    current.pending_exit_plans.get_mut("entry").unwrap().status =
+                        PendingExitPlanStatus::Closed;
+                }
+                "duplicate" => {
+                    let mut plan = current.pending_exit_plans["entry"].clone();
+                    plan.entry_order_id = "another".into();
+                    current.pending_exit_plans.insert("another".into(), plan);
+                }
+                "sibling" => {
+                    current
+                        .pending_exit_plans
+                        .get_mut("entry")
+                        .unwrap()
+                        .exit_order_ids
+                        .push("sibling".into());
+                }
+                "unchanged" => {}
+                _ => unreachable!(),
+            })
+            .unwrap();
+        let before = store.load().unwrap();
+        let saved = super::super::submission_recovery::track_patch(
+            &store,
+            &mut state,
+            &order,
+            &ack,
+            FixedDecimal::ONE,
+            Some(("entry", "local-")),
+        );
+        let after = store.load().unwrap();
+        if change == "sibling" {
+            assert!(saved);
+            assert_eq!(
+                state.pending_exit_plans["entry"].exit_order_ids,
+                ["replacement", "sibling"]
+            );
+        } else if change == "unchanged" {
+            assert!(saved);
+            assert_eq!(
+                after.pending_exit_plans["entry"].exit_order_ids,
+                ["replacement"]
+            );
+            assert!(after.pending_orders.contains_key("replacement"));
+            assert!(!after.pending_orders.contains_key("owned"));
+        } else {
+            assert!(!saved);
+            assert_eq!(after.pending_exit_plans, before.pending_exit_plans);
+            assert_eq!(after.pending_orders, before.pending_orders);
+            assert!(state.pending_orders.contains_key("owned"));
+        }
+        super::super::write_runtime_state(&store, &state, &BTreeSet::new(), &BTreeSet::new())
+            .unwrap();
+        let reloaded = store.load().unwrap();
+        assert_eq!(reloaded.pending_exit_plans, after.pending_exit_plans);
+        assert_eq!(reloaded.pending_orders, after.pending_orders);
+    }
+
+    #[test]
+    fn tactical_cycle_save_preserves_withdrawal() {
+        journal_replacement("removed");
+    }
+
+    #[test]
+    fn ownership_cycle_save_retains_concurrent_sibling() {
+        journal_replacement("sibling");
+    }
+
+    #[test]
+    fn tactical_recheck_rejects_stale_or_ambiguous_disk_claims() {
+        for change in ["closed", "duplicate"] {
+            journal_replacement(change);
+        }
+    }
+
+    #[test]
+    fn ownership_rekeys_the_plan_and_pending_order_together() {
+        journal_replacement("unchanged");
+    }
 }

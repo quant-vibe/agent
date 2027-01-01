@@ -196,6 +196,7 @@ Examples:
   # 2. Run 3 fresh real-AI trials for short-term-alpha anchored to the frozen incumbent baseline
   OPENAI_API_KEY=... ./scripts/run-controlled-ai-benchmark.sh run-arm \
     --dataset /path/to/frozen-dataset --desk short-term-alpha \
+    --template examples/ai_benchmark/fixtures/2026-12-23/system-short-term-alpha.md \
     --baseline-file docs/studies/baselines/baseline-2026-12-23.json \
     --model gpt-4.1-mini --temperature 0.0 --seed 42 --trials 3 \
     --out-dir /path/outside-repo/run-01
@@ -203,6 +204,7 @@ Examples:
   # 3. Audit a recorded transcript byte-for-byte offline (zero network / zero API key)
   ./scripts/run-controlled-ai-benchmark.sh replay-transcript \
     --dataset /path/to/frozen-dataset \
+    --template examples/ai_benchmark/fixtures/2026-12-23/system-short-term-alpha.md \
     --transcript /path/outside-repo/run-01/transcript-trial-1.json --json
 EOF
 }

@@ -846,6 +846,9 @@ fn order_status_to_str(raw: i32, raw_status: &str) -> String {
     let raw_lower = raw_status.trim().to_ascii_lowercase();
     match pb::OrderStatus::try_from(raw) {
         Ok(pb::OrderStatus::New) => "new".to_string(),
+        // Replacement acknowledgements carry the accepted venue status
+        // together with the submitted wire enum.
+        Ok(pb::OrderStatus::Submitted) if raw_lower == "accepted" => raw_lower,
         Ok(pb::OrderStatus::Submitted) if raw_lower.is_empty() => "submitted".to_string(),
         Ok(pb::OrderStatus::Submitted) if order_status_str_to_pb(&raw_lower) == raw => raw_lower,
         Ok(pb::OrderStatus::Submitted) => "unknown".to_string(),
@@ -3512,6 +3515,21 @@ impl Broker for TradeGatewayBroker {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn submitted_replacement_accepts_explicit_acknowledgement_only() {
+        let submitted = super::pb::OrderStatus::Submitted as i32;
+        for (raw, expected) in [
+            (" ACCEPTED ", "accepted"),
+            ("", "submitted"),
+            ("pending_replace", "pending_replace"),
+            ("filled", "unknown"),
+            ("canceled", "unknown"),
+            ("accepted later", "unknown"),
+        ] {
+            assert_eq!(super::order_status_to_str(submitted, raw), expected);
+        }
+    }
+
     use super::*;
 
     #[test]
